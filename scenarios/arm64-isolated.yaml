@@ -1,0 +1,36 @@
+version: 1
+name: arm64-isolated
+description: >-
+  Bind an isolatedProcess service in an arm64-v8a app and verify the service
+  runs in a different process with an isolated uid and ARM native code.
+app: fixtures/build/apps/arm64-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities: [lifecycle, ui.text, ui.offscreen, jni, native-loader]
+services:
+  - id: media.playback
+    profile: real
+  - id: hw.camera
+    profile: stub
+expectation: pass
+budgets: {memory_mib: 1536, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.arm64probe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {class: android.widget.TextView, text: {contains: "ACOSPROBE isolated"}}
+      timeout_ms: 60000
+  - assert_text:
+      selector: {class: android.widget.TextView, text: {contains: "ACOSPROBE isolated"}}
+      text: {contains: "abi=aarch64"}
+  - assert_text:
+      selector: {class: android.widget.TextView, text: {contains: "ACOSPROBE isolated"}}
+      text: {contains: "separate=1"}
+  - assert_text:
+      selector: {class: android.widget.TextView, text: {contains: "ACOSPROBE isolated"}}
+      text: {contains: "isolated=1"}
+  - assert_no_crash: {}

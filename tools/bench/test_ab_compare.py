@@ -34,7 +34,7 @@ def samples(origin, slots, per_slot, jitter=0.3, seed=1):
 
 
 def doc(metrics, commit="0" * 40):
-    return {"schema": "acos-bench-baseline/2", "commit": commit,
+    return {"schema": "raydo-bench-baseline/2", "commit": commit,
             "utc": "2026-11-15T00:00:00Z", "metrics": metrics}
 
 
@@ -146,7 +146,7 @@ class CliTest(unittest.TestCase):
         return str(path)
 
     def test_old_schema_docs_still_parse(self):
-        old = {"schema": "acos-bench-baseline/2", "commit": "a" * 40,
+        old = {"schema": "raydo-bench-baseline/2", "commit": "a" * 40,
                "metrics": {"m4_launch_fast_ms": {
                    "category": "latency", "unit": "ms", "p50": 170.0, "n": 20,
                    "rep_p50": [155.0, 171.0, 187.0]}}}

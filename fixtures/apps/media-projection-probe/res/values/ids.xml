@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <item name="title" type="id" />
+    <item name="status" type="id" />
+    <item name="request" type="id" />
+    <item name="reuse" type="id" />
+    <item name="encoder" type="id" />
+    <item name="input_surface" type="id" />
+    <item name="persistent_surface" type="id" />
+    <item name="bytebuf" type="id" />
+    <item name="rec_surface" type="id" />
+    <item name="rec_camera" type="id" />
+    <item name="record_screen" type="id" />
+    <item name="record_mic" type="id" />
+    <item name="record_playback" type="id" />
+    <item name="rec_seq" type="id" />
+    <item name="rec_par" type="id" />
+    <item name="swatch" type="id" />
+</resources>

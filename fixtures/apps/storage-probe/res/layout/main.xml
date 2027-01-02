@@ -20,6 +20,20 @@
         android:textSize="16sp"
         android:text="idle" />
 
+    <TextView
+        android:id="@+id/download_status"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:paddingTop="8dp"
+        android:textSize="16sp"
+        android:text="download idle" />
+
+    <Button
+        android:id="@+id/btn_download"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="Download from local server" />
+
     <Button
         android:id="@+id/btn_roundtrip"
         android:layout_width="wrap_content"

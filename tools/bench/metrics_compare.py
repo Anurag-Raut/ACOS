@@ -65,11 +65,11 @@ AGENT_POLICIES = {
 }
 
 BINARY_POLICIES = {
-    "binary_size_bytes.acos": {"warn_rel": 0.10, "warn_abs": 0.0, "fail_rel": None, "fail_abs": None},
-    "binary_size_bytes.acos-art": {"warn_rel": 0.10, "warn_abs": 0.0, "fail_rel": None, "fail_abs": None},
-    "binary_size_bytes.acos-mcp": {"warn_rel": 0.10, "warn_abs": 0.0, "fail_rel": None, "fail_abs": None},
-    "binary_size_bytes.acos-netd": {"warn_rel": 0.10, "warn_abs": 0.0, "fail_rel": None, "fail_abs": None},
-    "binary_size_bytes.acos-webview": {"warn_rel": 0.10, "warn_abs": 0.0, "fail_rel": None, "fail_abs": None},
+    "binary_size_bytes.raydo": {"warn_rel": 0.10, "warn_abs": 0.0, "fail_rel": None, "fail_abs": None},
+    "binary_size_bytes.raydo-art": {"warn_rel": 0.10, "warn_abs": 0.0, "fail_rel": None, "fail_abs": None},
+    "binary_size_bytes.raydo-mcp": {"warn_rel": 0.10, "warn_abs": 0.0, "fail_rel": None, "fail_abs": None},
+    "binary_size_bytes.raydo-netd": {"warn_rel": 0.10, "warn_abs": 0.0, "fail_rel": None, "fail_abs": None},
+    "binary_size_bytes.raydo-webview": {"warn_rel": 0.10, "warn_abs": 0.0, "fail_rel": None, "fail_abs": None},
 }
 
 
@@ -703,7 +703,7 @@ def compare_reports(base_doc, cand_doc, **kwargs):
         overall = "PASS"
         exit_code = 0
     return {
-        "schema": "acos-metrics-compare/1",
+        "schema": "raydo-metrics-compare/1",
         "overall_verdict": overall,
         "verdict": overall,
         "exit_code": exit_code,
@@ -720,13 +720,13 @@ def compare_reports(base_doc, cand_doc, **kwargs):
         "metrics": rows,
         "baseline": {
             "schema": (base_doc or {}).get("schema"),
-            "acos_version": (base_doc or {}).get("acos_version"),
+            "raydo_version": (base_doc or {}).get("raydo_version"),
             "commit": (base_doc or {}).get("commit"),
             "tier": (base_doc or {}).get("tier"),
         },
         "candidate": {
             "schema": (cand_doc or {}).get("schema"),
-            "acos_version": (cand_doc or {}).get("acos_version"),
+            "raydo_version": (cand_doc or {}).get("raydo_version"),
             "commit": (cand_doc or {}).get("commit"),
             "tier": (cand_doc or {}).get("tier"),
         },
@@ -759,7 +759,7 @@ def format_table(result):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Compare ACOS metrics reports")
+    parser = argparse.ArgumentParser(description="Compare Raydo metrics reports")
     parser.add_argument("--baseline", "--base", dest="baseline", required=True)
     parser.add_argument("--candidate", "--cand", dest="candidate", required=True)
     parser.add_argument("--out", help="write the comparison JSON here")

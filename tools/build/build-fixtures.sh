@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Build the ACOS pure-Java DEX fixture corpus.
+# Build the Raydo pure-Java DEX fixture corpus.
 #
 # For every fixtures/dexprogs/<name>/ program this script:
 #   1. compiles it with the host JDK (javac --release 11),
@@ -26,9 +26,9 @@ D8="$BUILD_TOOLS/d8"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
 # Run the whole build under the host memory/time guard (ADR-0018).
-if [ -z "${ACOS_GUARDED:-}" ]; then
+if [ -z "${RAYDO_GUARDED:-}" ]; then
     exec "$ROOT/tools/guard/guarded.sh" --mem 6G --time 1800 -- \
-        env ACOS_GUARDED=1 "$0" "$@"
+        env RAYDO_GUARDED=1 "$0" "$@"
 fi
 
 SRC_DIR="$ROOT/fixtures/dexprogs"

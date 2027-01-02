@@ -2,7 +2,7 @@
 #
 # fetch-qemu-aarch64.sh -- extract qemu-aarch64 user-locally (no root).
 #
-# ACOS requires no `sudo` and no system install. This downloads the Arch
+# Raydo requires no `sudo` and no system install. This downloads the Arch
 # `qemu-user` package and extracts `usr/bin/qemu-aarch64` (plus its host
 # libraries are taken from the running Arch host) under `<repo>/.cache/qemu-user`.
 # Nothing is installed and no system path is touched.
@@ -13,15 +13,15 @@
 #   tools/fetch/fetch-qemu-aarch64.sh
 #
 # Env overrides:
-#   ACOS_QEMU_VERSION   package version (default 11.1.3-1)
-#   ACOS_QEMU_SHA256    package sha256 (must match the version)
-#   ACOS_QEMU_DIR       extraction root (default <repo>/.cache/qemu-user)
+#   RAYDO_QEMU_VERSION   package version (default 11.1.3-1)
+#   RAYDO_QEMU_SHA256    package sha256 (must match the version)
+#   RAYDO_QEMU_DIR       extraction root (default <repo>/.cache/qemu-user)
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-VERSION="${ACOS_QEMU_VERSION:-11.1.3-1}"
-SHA="${ACOS_QEMU_SHA256:-4f2f543840e6b970b50aaa42fa327f69d371dfa4b71e2030d5bf47e47e614656}"
-DEST="${ACOS_QEMU_DIR:-$ROOT/.cache/qemu-user}"
+VERSION="${RAYDO_QEMU_VERSION:-11.1.3-1}"
+SHA="${RAYDO_QEMU_SHA256:-4f2f543840e6b970b50aaa42fa327f69d371dfa4b71e2030d5bf47e47e614656}"
+DEST="${RAYDO_QEMU_DIR:-$ROOT/.cache/qemu-user}"
 PKG_URL="https://geo.mirror.pkgbuild.com/extra/os/x86_64/qemu-user-${VERSION}-x86_64.pkg.tar.zst"
 
 log() { printf '[qemu-aarch64] %s\n' "$*"; }

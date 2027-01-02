@@ -1,17 +1,19 @@
-# SYSUI1: the dialog's Deny answer, and "Don't ask again".
+# SYSUI1: the dialog's API 34 deny answers.
 #
-# Same path as `sysui1-permission-allow`, with the denial answer: the dialog
-# returns `PERMISSION_DENIED` for both permissions and the "Don't ask again" flag,
-# so the store records `FLAG_PERMISSION_USER_SET | FLAG_PERMISSION_USER_FIXED`,
-# `shouldShowRequestPermissionRationale` answers false (the documented contract),
-# and a second `requestPermissions` is answered denied by the controller without a
-# dialog (a fixed permission is never asked again).
+# Same path as `sysui1-permission-allow`. The first request shows each group
+# page with the plain `Don’t allow` button; denying both pages sets
+# `FLAG_PERMISSION_USER_SET` (not fixed), so `shouldShowRequestPermissionRationale`
+# answers true. The second request selects AOSP's `Don’t allow & don’t ask again`
+# deny button for each user-set group; that answer sets
+# `FLAG_PERMISSION_USER_FIXED`, so a third request is answered denied by the
+# controller without drawing a dialog (a fixed permission is never asked again).
 version: 1
 name: sysui1-permission-deny
 description: >-
-  requestPermissions -> the system app's dialog -> tick Don't ask again, tap Deny ->
-  onRequestPermissionsResult denied, the store records USER_SET|USER_FIXED, and a
-  second request is answered denied without drawing the dialog.
+  requestPermissions -> API 34 group pages -> tap Don’t allow on CAMERA and
+  LOCATION -> onRequestPermissionsResult denied with USER_SET; request again ->
+  Don’t allow & don’t ask again on both pages -> USER_FIXED; a third request
+  short-circuits without a dialog.
 app: fixtures/build/apps/perm-probe.apk
 engine: art
 fallback: report-and-escalate
@@ -54,6 +56,10 @@ steps:
       focus_type: TYPE_BASE_APPLICATION
       types: [TYPE_BASE_APPLICATION]
 
+  - assert_text:
+      selector: {id: title}
+      text: {exact: "Allow Permission probe to take pictures and record video?"}
+
   # The real platform label, from the store's `PermissionInfo`
   # `nonLocalizedLabel` (SYSUI3B).
   - assert_text:
@@ -61,9 +67,25 @@ steps:
       text: {exact: "take pictures and videos"}
       timeout_ms: 10000
 
-  # Deny + "Don't ask again".
+  - assert_text:
+      selector: {id: deny_button}
+      text: {exact: "Don’t allow"}
+
   - tap:
-      selector: {id: dont_ask_again}
+      selector: {id: deny_button}
+
+  - wait_for:
+      selector: {id: title, text: {exact: "Allow Permission probe to access this device’s location?"}}
+      timeout_ms: 10000
+
+  - assert_text:
+      selector: {id: permission_0}
+      text: {exact: "access precise location only in the foreground"}
+      timeout_ms: 10000
+
+  - assert_text:
+      selector: {id: deny_button}
+      text: {exact: "Don’t allow"}
 
   - tap:
       selector: {id: deny_button}
@@ -93,6 +115,97 @@ steps:
               state: denied
               granted: false
               user_set: true
+              never_ask_again: false
+              rationale: true
+            - permission: android.permission.CAMERA
+              state: denied
+              granted: false
+              user_set: true
+              never_ask_again: false
+              rationale: true
+
+  - assert_log:
+      since_previous_step: false
+      timeout_ms: 20000
+      ordered: true
+      patterns:
+        - '^deny names=android\.permission\.CAMERA,android\.permission\.ACCESS_FINE_LOCATION results=denied,denied never_ask_again=false$'
+        - '^result request=7 n=2 m=2 CAMERA=-1 LOCATION=-1$'
+
+  # A second request: both user-set groups show "Don’t allow & don’t ask again".
+  - tap:
+      selector: {id: request}
+
+  - wait_for:
+      selector: {id: deny_button}
+      timeout_ms: 30000
+
+  - assert_text:
+      selector: {id: deny_button}
+      text: {exact: "Don’t allow & don’t ask again"}
+
+  - tap:
+      selector: {id: deny_button}
+
+  - wait_for:
+      selector: {id: title, text: {exact: "Allow Permission probe to access this device’s location?"}}
+      timeout_ms: 10000
+
+  - assert_text:
+      selector: {id: deny_button}
+      text: {exact: "Don’t allow & don’t ask again"}
+
+  - tap:
+      selector: {id: deny_button}
+
+  - wait_for:
+      selector: {id: state}
+      timeout_ms: 30000
+
+  - assert_text:
+      selector: {id: result}
+      text: {exact: "result request=7 n=2 m=2 CAMERA=-1 LOCATION=-1"}
+      timeout_ms: 20000
+
+  - service_ctl:
+      module: system.permissions
+      op: state
+      expect:
+        ok: true
+        value:
+          permissions:
+            - permission: android.permission.ACCESS_FINE_LOCATION
+              state: denied
+              granted: false
+              user_set: true
+              never_ask_again: true
+              rationale: false
+            - permission: android.permission.CAMERA
+              state: denied
+              granted: false
+              user_set: true
+              never_ask_again: true
+              rationale: false
+
+  # A third request is fixed: answered denied without a dialog.
+  - tap:
+      selector: {id: request}
+
+  - assert_not_visible:
+      selector: {id: deny_button}
+      timeout_ms: 5000
+
+  - service_ctl:
+      module: system.permissions
+      op: state
+      expect:
+        ok: true
+        value:
+          permissions:
+            - permission: android.permission.ACCESS_FINE_LOCATION
+              state: denied
+              granted: false
+              user_set: true
               never_ask_again: true
               rationale: false
             - permission: android.permission.CAMERA
@@ -108,4 +221,4 @@ steps:
       ordered: true
       patterns:
         - '^deny names=android\.permission\.CAMERA,android\.permission\.ACCESS_FINE_LOCATION results=denied,denied never_ask_again=true$'
-        - '^result request=7 n=2 m=2 CAMERA=-1 LOCATION=-1$'
+        - '^nothing to ask, returning results denied,denied$'

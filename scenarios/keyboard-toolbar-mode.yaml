@@ -1,0 +1,45 @@
+version: 1
+name: keyboard-toolbar-mode
+description: >-
+  The session option ui.set_ime_mode toolbar selects the old hardware-keyboard
+  state, where the IME is a 48 dp toolbar and the bottom field stays above it.
+app: fixtures/build/apps/text-input.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 180000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.textinput/.MainActivity
+      intent_action: dev.acos.fixtures.textinput.ACTION_KEYBOARD_RESIZE
+      clear_state: true
+  - service_ctl:
+      module: ui
+      op: set_ime_mode
+      args: {mode: toolbar}
+      expect: {ok: true, ime_height: 126}
+  - tap:
+      selector: {id: kb_field}
+  - wait_for:
+      selector:
+        id: kb_status
+        text:
+          exact: "mode=resize ime=true ime_bottom=126 field_y=1925 field_moved=true button_y=2043 button_moved=true decor_y=0 decor_resized=false pan_moved=false visible_bottom=2274 ime_top=2274 covered=false clicks=0"
+      timeout_ms: 10000
+  - assert_visible:
+      selector: {id: kb_field}
+      bounds: [42, 1925, 1038, 2043]
+  - assert_visible:
+      selector: {id: kb_button}
+      bounds: [42, 2043, 1038, 2169]
+  - assert_region:
+      x: 0
+      y: 2274
+      w: 1080
+      h: 126
+      min_distinct_colors: 4
+      max_distinct_colors: 4
+  - assert_no_crash: {}

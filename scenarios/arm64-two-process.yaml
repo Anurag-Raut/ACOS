@@ -1,0 +1,42 @@
+version: 1
+name: arm64-two-process
+description: >-
+  Launch an x86_64 app that starts an arm64-v8a-only secondary app package in
+  the same session and verify translated native code runs in the second process.
+app: fixtures/build/apps/proc-a.apk
+extra_apks:
+  - fixtures/build/apps/proc-b-arm64.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities: [lifecycle, ui.offscreen, ui.text, jni, native-loader]
+expectation: pass
+budgets: {memory_mib: 1536, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.proca/.ProcAActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: start_b}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: start_b}
+      text: {exact: "Start B"}
+  - tap:
+      selector: {id: start_b}
+  - wait_for:
+      selector: {id: finish}
+      timeout_ms: 30000
+  - assert_log:
+      since_previous_step: false
+      timeout_ms: 20000
+      ordered: true
+      patterns:
+        - '^ACOSPROBE b arch=aarch64$'
+        - '^ACOSPROBE b created pkg=dev\.acos\.fixtures\.procb\b'
+  - assert_text:
+      selector: {id: finish}
+      text: {exact: "Finish B"}
+  - assert_no_crash: {}

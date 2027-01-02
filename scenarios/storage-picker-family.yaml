@@ -1,14 +1,13 @@
 # W-STORAGE: system picker family in one session.
 #
 # ACTION_OPEN_DOCUMENT and ACTION_PICK_IMAGES are accepted by the picker broker
-# and wait for a scripted pick result instead of throwing. ACTION_OPEN_DOCUMENT_TREE
-# is refused with ActivityNotFoundException instead of a fake tree URI.
+# and wait for a scripted pick result instead of throwing.
+# ACTION_OPEN_DOCUMENT_TREE is also accepted and waits for `pick_tree`.
 version: 1
 name: storage-picker-family
 description: >-
-  ACTION_OPEN_DOCUMENT and PICK_IMAGES requests are accepted and captured by
-  the session picker broker; ACTION_OPEN_DOCUMENT_TREE throws an honest
-  ActivityNotFoundException.
+  ACTION_OPEN_DOCUMENT, PICK_IMAGES and ACTION_OPEN_DOCUMENT_TREE requests are
+  accepted and captured by the session picker broker.
 app: fixtures/build/apps/picker-probe.apk
 engine: art
 fallback: report-and-escalate
@@ -67,7 +66,7 @@ steps:
       selector: {id: btn_tree}
 
   - wait_for:
-      selector: {id: status, text: {exact: "tree-refused=ActivityNotFoundException"}}
+      selector: {id: status, text: {exact: "tree-started"}}
       timeout_ms: 20000
 
   - assert_log:
@@ -75,6 +74,6 @@ steps:
       since_previous_step: false
       ordered: true
       patterns:
-        - '^ACOSPROBE tree-refused class=android\.content\.ActivityNotFoundException$'
+        - '^ACOSPROBE tree-started$'
 
   - assert_no_crash: {}

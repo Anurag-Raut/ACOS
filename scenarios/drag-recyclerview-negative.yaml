@@ -1,0 +1,56 @@
+version: 1
+name: drag-recyclerview-negative
+description: >-
+  RecyclerView drags that must not be accepted: a drop on the beta row returns
+  false and ends with result false, and a drop on the empty list area returns
+  false and ends cancelled.
+app: fixtures/build/apps/drag-recyclerview.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+animations: off
+expectation: pass
+budgets: {memory_mib: 1536, wall_ms: 150000}
+steps:
+  - launch: {activity: dev.acos.fixtures.dragrecyclerview/.MainActivity, clear_state: true}
+  - swipe:
+      from: {x: 540, y: 779}
+      to: {x: 540, y: 1199}
+      hold_ms: 900
+      duration_ms: 350
+      settle: content
+      settle_timeout_ms: 15000
+  - assert_text:
+      selector: {id: rv_status}
+      text: {exact: "rv rejected: rv-payload"}
+      timeout_ms: 10000
+  - assert_log:
+      tag: AcosRvDrag
+      patterns:
+        - '^start result=true$'
+        - '^rv started label=rv-label has_clip=false local=rv-token$'
+        - '^row entered target=beta$'
+        - '^row reject target=beta text=rv-payload$'
+        - '^rv ended result=false status=rv rejected: rv-payload$'
+      timeout_ms: 10000
+  - swipe:
+      from: {x: 540, y: 779}
+      to: {x: 540, y: 2160}
+      hold_ms: 900
+      duration_ms: 420
+      settle: content
+      settle_timeout_ms: 15000
+  - assert_text:
+      selector: {id: rv_status}
+      text: {exact: "rv cancelled"}
+      timeout_ms: 10000
+  - assert_log:
+      tag: AcosRvDrag
+      patterns:
+        - '^start result=true$'
+        - '^root drop$'
+        - '^rv ended result=false status=rv cancelled$'
+      timeout_ms: 10000
+  - assert_no_crash: {}

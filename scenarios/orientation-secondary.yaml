@@ -64,7 +64,7 @@ steps:
   - wait_for:
       selector:
         id: geometry
-        text: {regex: '^geometry pid=[1-9][0-9]* same_pid=true w=411 h=842 pxw=1080 pxh=2209 rot=0 ori=port$'}
+        text: {regex: '^geometry pid=[1-9][0-9]* same_pid=true w=411 h=914 pxw=1080 pxh=2209 rot=0 ori=port$'}
       timeout_ms: 30000
 
   - assert_text:
@@ -73,14 +73,14 @@ steps:
 
   - assert_text:
       selector: {id: geometry}
-      text: {regex: '^geometry pid=[1-9][0-9]* same_pid=true w=411 h=842 pxw=1080 pxh=2209 rot=0 ori=port$'}
+      text: {regex: '^geometry pid=[1-9][0-9]* same_pid=true w=411 h=914 pxw=1080 pxh=2209 rot=0 ori=port$'}
 
   - assert_log:
       tag: AcosProcB
       since_previous_step: false
       timeout_ms: 20000
       patterns:
-        - '^ACOSPROBE b geometry pid=[1-9][0-9]* same_pid=true w=411 h=842 pxw=1080 pxh=2209 rot=0 ori=port$'
+        - '^ACOSPROBE b geometry pid=[1-9][0-9]* same_pid=true w=411 h=914 pxw=1080 pxh=2209 rot=0 ori=port$'
 
   # Secondary control: landscape must arrive in the same pid.
   - rotate:

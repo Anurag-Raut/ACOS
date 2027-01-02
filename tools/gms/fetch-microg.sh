@@ -15,8 +15,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-if [ -n "${ACOS_CACHE:-}" ]; then
-    CACHE_ROOT="$ACOS_CACHE/.cache/microg"
+if [ -n "${RAYDO_CACHE:-}" ]; then
+    CACHE_ROOT="$RAYDO_CACHE/.cache/microg"
 else
     CACHE_ROOT="$ROOT/.cache/microg"
 fi
@@ -121,7 +121,7 @@ Copyright 2013-2025 microG Project Team
 These unmodified official release APKs are downloaded by tools/gms/fetch-microg.sh
 from https://github.com/microg/GmsCore/releases/tag/$RELEASE_TAG and are licensed under the
 Apache License, Version 2.0 (see LICENSE in this directory). They are not part of
-the ACOS repository and are not redistributed by ACOS.
+the Raydo repository and are not redistributed by Raydo.
 EOF
 
 # Everything is verified. Publish each file by an atomic rename on the cache

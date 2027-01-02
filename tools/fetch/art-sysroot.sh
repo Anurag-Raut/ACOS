@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # art-sysroot.sh -- reproducible, idempotent extraction of the ART sysroot the
-# `acos-art` launcher needs, from the installed Android 14 (API 34) x86_64 SDK
+# `raydo-art` launcher needs, from the installed Android 14 (API 34) x86_64 SDK
 # system image, plus an AOT boot image built by the image's own `dex2oat64`.
 #
 # Everything is unprivileged and offline: GPT parsing -> `lpunpack` of the
@@ -10,7 +10,7 @@
 #
 # Output layout (mirrors the device after apexd, which is what the bwrap sandbox
 # binds):
-#   <out>/system/{bin,etc,framework,lib,lib64,usr}/...    real /system
+#   <out>/system/{bin,etc,fonts,framework,lib,lib64,usr}/...    real /system
 #                                                        (`usr/keychars` carries the
 #                                                        stock KeyCharacterMap the
 #                                                        guest's KeyCharacterMap.load
@@ -24,13 +24,13 @@
 #   <out>/FONTS.txt, <out>/APEX_MODULES.txt               module <TAB> count/file name
 #   <out>/BOOTCLASSPATH                                   device paths, real boot order
 #   <out>/bootimg/x86_64/boot.{art,oat,vdex}              AOT boot image (optional)
-#   <out>/shim/libacoshw.so                               software gralloc LD_PRELOAD shim
-#                                                        (crates/acos-art/shim/gralloc_shim.c)
+#   <out>/shim/libraydohw.so                               software gralloc LD_PRELOAD shim
+#                                                        (crates/raydo-art/shim/gralloc_shim.c)
 #   <out>/gles/angle-swiftshader/                         software GL provider (GLSHIP):
 #                                                        ANGLE + its SwiftShader Vulkan ICD,
 #                                                        staged by tools/probes/art-gles.sh with a
 #                                                        provenance manifest. ON by default
-#                                                        (`ACOS_GUEST_GLES=off` disables).
+#                                                        (`RAYDO_GUEST_GLES=off` disables).
 #   <out>/MANIFEST.txt, <out>/READY                       integrity + completion stamps
 #
 # Usage:
@@ -43,10 +43,11 @@
 #   --no-shim            skip building the gralloc LD_PRELOAD shim
 #   --no-gles            skip staging the software GL provider
 #   --gles-icd PATH      SwiftShader ICD (`vulkan.pastel.so`) to stage with it;
-#                        default $ACOS_GLES_ICD, else the first known local copy
-#                        (see gles_icd_candidates). Without one the provider is
-#                        not staged and the guest runs GL-less (today's
-#                        behaviour), with a log line saying so.
+#                        default $RAYDO_GLES_ICD, else the built file at
+#                        `.cache/swiftshader/vulkan.pastel.so`, else
+#                        `tools/fetch/build-swiftshader-icd.sh` builds it.
+#                        If it cannot be built, the provider is not staged and
+#                        the final summary prints the repair command.
 #   --image REL          system image, relative to $ANDROID_HOME
 #                        (default system-images/android-34/google_apis/x86_64)
 #   --keep-work          keep the ~5 GB intermediates (super.img, system.img)
@@ -60,11 +61,17 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
 IMAGE_REL="${ANDROID_IMAGE_REL:-system-images/android-34/google_apis/x86_64}"
-OUT="${ACOS_ART_SYSROOT:-$ROOT/.cache/art/sysroot}"
+OUT="${RAYDO_ART_SYSROOT:-$ROOT/.cache/art/sysroot}"
 BOOT_IMAGE=1
 SHIM=1
 GLES=1
-GLES_ICD="${ACOS_GLES_ICD:-}"
+GLES_ICD="${RAYDO_GLES_ICD:-}"
+SWIFTSHADER_CACHE="${RAYDO_SWIFTSHADER_CACHE:-$ROOT/.cache/swiftshader}"
+GLES_ICD_BUILT="$SWIFTSHADER_CACHE/vulkan.pastel.so"
+GLES_ICD_PREBUILT_URL=""
+GLES_ICD_PREBUILT_SHA256=""
+GLES_NOT_STAGED=""
+GLES_REPAIR=""
 FORCE=0
 KEEP_WORK=0
 
@@ -181,7 +188,7 @@ export_system() {
     # `usr` holds keychars/keylayout/idc: the stock KeyCharacterMap files the
     # guest needs (KeyCharacterMap.load reads the map the synthetic InputDevice
     # carries, whose source of truth is /system/usr/keychars/Generic.kcm).
-    for d in bin etc framework lib lib64 usr; do
+    for d in bin etc fonts framework lib lib64 usr; do
         # debugfs rdump needs the destination *parent* to exist and creates
         # <dest>/<basename(source)>; pre-creating <out>/system/<d> makes it fail
         # with "File exists while making directory".
@@ -193,12 +200,30 @@ export_system() {
 }
 
 if [ ! -d "$OUT/system/framework" ] || [ -z "$(ls -A "$OUT/system/framework" 2>/dev/null)" ] \
-    || [ ! -d "$OUT/system/usr/keychars" ]; then
-    log "extracting /system (bin, etc, framework, lib, lib64, usr)"
+    || [ ! -d "$OUT/system/usr/keychars" ] || [ ! -f "$OUT/system/fonts/Roboto-Regular.ttf" ]; then
+    log "extracting /system (bin, etc, fonts, framework, lib, lib64, usr)"
     export_system
 fi
 [ -d "$OUT/system/usr/keychars" ] || log "warning: the image has no /system/usr/keychars (guest text input will stay unavailable)"
 [ -f "$OUT/system/framework/framework.jar" ] || die "no framework.jar: /system extraction failed"
+[ -f "$OUT/system/fonts/Roboto-Regular.ttf" ] || die "no /system/fonts: /system extraction failed"
+if [ ! -f "$OUT/system/priv-app/GooglePackageInstaller/GooglePackageInstaller.apk" ] \
+    && [ ! -f "$OUT/system/priv-app/PackageInstaller/PackageInstaller.apk" ]; then
+    mkdir -p "$OUT/system/priv-app/GooglePackageInstaller" "$OUT/system/priv-app/PackageInstaller"
+    debugfs -R "dump /system/priv-app/GooglePackageInstaller/GooglePackageInstaller.apk $OUT/system/priv-app/GooglePackageInstaller/GooglePackageInstaller.apk" "$SYSIMG" >/dev/null 2>&1 || true
+    if [ ! -s "$OUT/system/priv-app/GooglePackageInstaller/GooglePackageInstaller.apk" ]; then
+        rm -f "$OUT/system/priv-app/GooglePackageInstaller/GooglePackageInstaller.apk"
+        debugfs -R "dump /system/priv-app/PackageInstaller/PackageInstaller.apk $OUT/system/priv-app/PackageInstaller/PackageInstaller.apk" "$SYSIMG" >/dev/null 2>&1 || true
+        [ -s "$OUT/system/priv-app/PackageInstaller/PackageInstaller.apk" ] || rm -f "$OUT/system/priv-app/PackageInstaller/PackageInstaller.apk"
+    fi
+fi
+DOWNLOAD_APK=system/priv-app/DownloadProvider/DownloadProvider.apk
+if [ ! -s "$OUT/$DOWNLOAD_APK" ]; then
+    mkdir -p "$OUT/${DOWNLOAD_APK%/*}"
+    debugfs -R "dump /$DOWNLOAD_APK $OUT/$DOWNLOAD_APK" "$SYSIMG" >/dev/null 2>&1 || true
+    [ -s "$OUT/$DOWNLOAD_APK" ] || rm -f "$OUT/$DOWNLOAD_APK"
+fi
+[ -f "$OUT/$DOWNLOAD_APK" ] || log "warning: the image has no DownloadProvider.apk (DownloadManager will stay unavailable)"
 log "applying the software-window framework overlay (HARDWARE bitmaps, TextureView)"
 overlay_rc=0
 "$ROOT/tools/build/build-framework-overlay.sh" --sysroot "$OUT" --work "$WORK/framework-overlay" \
@@ -435,13 +460,11 @@ log "BOOTCLASSPATH: $(wc -l <"$OUT/BOOTCLASSPATH") jars (missing: $(grep -c . "$
 # 5. AOT boot image, built by the image's own dex2oat64 inside the sandbox
 # ---------------------------------------------------------------------------
 build_boot_image() {
-    local bin="${CARGO_TARGET_DIR:-$ROOT/target}/debug/acos-art"
-    if [ ! -x "$bin" ]; then
-        log "building the acos-art launcher"
-        ( cd "$ROOT" && cargo build -q -p acos-art ) || die "cargo build -p acos-art failed"
-    fi
+    local bin="${CARGO_TARGET_DIR:-$ROOT/target}/debug/raydo-art"
+    log "building the raydo-art launcher"
+    ( cd "$ROOT" && cargo build -q -p raydo-art ) || die "cargo build -p raydo-art failed"
     log "building the AOT boot image with dex2oat64 (this takes a few seconds)"
-    ACOS_ART_SYSROOT="$OUT" ACOS_ART_DATA="$ROOT/.cache/art/data" \
+    RAYDO_ART_SYSROOT="$OUT" RAYDO_ART_DATA="$ROOT/.cache/art/data" \
         "$bin" build-image --out "$OUT/bootimg" --force 2>&1 | sed 's/^/    /'
     [ -f "$OUT/bootimg/x86_64/boot.art" ] || die "boot image build produced no boot.art"
 }
@@ -459,14 +482,14 @@ fi
 # ---------------------------------------------------------------------------
 # 5b. software gralloc shim (LD_PRELOAD for the real guest)
 # ---------------------------------------------------------------------------
-# crates/acos-art/shim/gralloc_shim.c is the option-A interposer (T0 -> G1):
+# crates/raydo-art/shim/gralloc_shim.c is the option-A interposer (T0 -> G1):
 # memfd-backed buffers behind the *stock* libui/libgui the image ships. It is
 # built here, against the image's own bionic, so the sysroot is the single
 # source of truth for "which libui.so this shim was matched against". Hash-stamp
 # cached like the rest; --force rebuilds it with the sysroot.
 build_hw_shim() {
-    local src="$ROOT/crates/acos-art/shim/gralloc_shim.c"
-    local out="$OUT/shim/libacoshw.so"
+    local src="$ROOT/crates/raydo-art/shim/gralloc_shim.c"
+    local out="$OUT/shim/libraydohw.so"
     local stamp="$OUT/shim/gralloc_shim.hash"
     local ndk="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-${ANDROID_HOME:-$HOME/Android/Sdk}/ndk/27.1.12297006}}"
     local cc="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android34-clang"
@@ -502,22 +525,59 @@ fi
 # The ANGLE libs come from the same SDK system image this script already reads
 # (vendor.img, Apache/BSD, x86_64 bionic). The SwiftShader Vulkan ICD is not in
 # that image: ANGLE has no rasteriser of its own and needs an ICD. Take it from
-# --gles-icd / $ACOS_GLES_ICD, else from a local copy if one exists; if neither,
-# stage nothing and say so — the guest then behaves exactly as before.
+# --gles-icd / $RAYDO_GLES_ICD, else the built file in `.cache/swiftshader/`,
+# else the optional pinned prebuilt URL, else build it with
+# `tools/fetch/build-swiftshader-icd.sh`. If it is not possible, stage nothing
+# and print the repair command in the final summary.
 #
 # Idempotent: an installed provider whose manifest lists the expected file
 # digests is kept (re-staging is the explicit `tools/probes/art-gles.sh` call).
 GLES_TAG=angle-swiftshader
 GLES_PROVIDER_DIR="$OUT/gles/$GLES_TAG"
 
-gles_icd_candidates() {
-    # Local copies of the Cuttlefish `guest_swiftshader` ICD (see
-    # results/handoff/GLSPIKE2/README.md §4.1: the official AOSP artifact is not
-    # pinned; these are the images this host already has).
-    printf '%s\n' \
-        "${ACOS_GLES_ICD:-}" \
-        "${ACOS_GLES_ICD_DIR:-}/vulkan.pastel.so" \
-        "$HOME/.cache/acvm/mem-r1/img/vulkan.pastel.so"
+download_prebuilt_gles_icd() {
+    [ -n "$GLES_ICD_PREBUILT_URL" ] && [ -n "$GLES_ICD_PREBUILT_SHA256" ] || return 1
+    mkdir -p "$(dirname "$GLES_ICD_BUILT")"
+    local part="$GLES_ICD_BUILT.part"
+    log "downloading prebuilt SwiftShader ICD: $GLES_ICD_PREBUILT_URL"
+    if ! curl -fsSL --retry 3 -o "$part" "$GLES_ICD_PREBUILT_URL"; then
+        rm -f "$part"
+        log "prebuilt SwiftShader ICD download failed"
+        return 1
+    fi
+    if ! printf '%s  %s\n' "$GLES_ICD_PREBUILT_SHA256" "$part" | sha256sum -c - >/dev/null 2>&1; then
+        rm -f "$part"
+        log "prebuilt SwiftShader ICD sha256 mismatch"
+        return 1
+    fi
+    mv "$part" "$GLES_ICD_BUILT"
+}
+
+resolve_gles_icd() {
+    GLES_ICD_RESOLVED=""
+    if [ -n "$GLES_ICD" ]; then
+        if [ -f "$GLES_ICD" ]; then
+            GLES_ICD_RESOLVED="$GLES_ICD"
+            return 0
+        fi
+        log "warning: --gles-icd / RAYDO_GLES_ICD not found: $GLES_ICD"
+    fi
+    if [ -f "$GLES_ICD_BUILT" ]; then
+        GLES_ICD_RESOLVED="$GLES_ICD_BUILT"
+        return 0
+    fi
+    if download_prebuilt_gles_icd && [ -f "$GLES_ICD_BUILT" ]; then
+        GLES_ICD_RESOLVED="$GLES_ICD_BUILT"
+        return 0
+    fi
+    log "SwiftShader ICD not found; building it with tools/fetch/build-swiftshader-icd.sh"
+    if "$ROOT/tools/fetch/build-swiftshader-icd.sh" 2>&1 | sed 's/^/    /'; then
+        if [ -f "$GLES_ICD_BUILT" ]; then
+            GLES_ICD_RESOLVED="$GLES_ICD_BUILT"
+            return 0
+        fi
+    fi
+    return 1
 }
 
 stage_gles_provider() {
@@ -529,19 +589,17 @@ stage_gles_provider() {
     local vendor_img="$SDK/$IMAGE_REL/vendor.img"
     if [ ! -f "$vendor_img" ]; then
         log "GL provider not staged: no $vendor_img (the SDK system image is missing)"
+        GLES_NOT_STAGED="the Android SDK system image is missing ($vendor_img)"
+        GLES_REPAIR="install $IMAGE_REL under $SDK, then run: tools/fetch/art-sysroot.sh --out $OUT"
         return 0
     fi
-    local icd=""
-    local cand
-    while read -r cand; do
-        [ -n "$cand" ] || continue
-        if [ -f "$cand" ]; then icd="$cand"; break; fi
-    done < <(gles_icd_candidates)
-    if [ -z "$icd" ]; then
-        log "GL provider not staged: no SwiftShader ICD (pass --gles-icd PATH, or set ACOS_GLES_ICD)"
-        log "  the guest then runs without GL, exactly as before (ACOS_GUEST_GLES=off behaviour)"
+    if ! resolve_gles_icd; then
+        log "GL provider not staged: no SwiftShader ICD and it could not be built"
+        GLES_NOT_STAGED="the SwiftShader ICD could not be built"
+        GLES_REPAIR="install the missing tools listed above, then run: tools/fetch/build-swiftshader-icd.sh && tools/fetch/art-sysroot.sh --out $OUT"
         return 0
     fi
+    local icd="$GLES_ICD_RESOLVED"
     log "staging the software GL provider: $GLES_TAG (ICD $icd)"
     "$ROOT/tools/probes/art-gles.sh" \
         --sysroot "$OUT" \
@@ -550,7 +608,7 @@ stage_gles_provider() {
         --vulkan-icd "$icd" \
         --vulkan-tag pastel \
         --from-emulator-vendor "$vendor_img" \
-        --provider "ANGLE (Vulkan backend) on SwiftShader's CPU Vulkan ICD ('pastel', Cuttlefish guest_swiftshader)" \
+        --provider "ANGLE (Vulkan backend) on SwiftShader's CPU Vulkan ICD ('pastel', built from pinned SwiftShader)" \
         --version "ANGLE 2.1.24303 (API-34 SDK system image, $(stat -c %y "$vendor_img" | cut -d' ' -f1)) + SwiftShader ICD" \
         --licence "BSD-3-Clause (ANGLE), Apache-2.0 (SwiftShader)" \
         --source "$IMAGE_REL/vendor.img (ANGLE) + $icd (SwiftShader ICD)" \
@@ -567,7 +625,7 @@ fi
 log "writing MANIFEST.txt"
 {
     echo "# ART sysroot extracted from $IMAGE_REL"
-    echo "# $(date -Is)  acos-art-sysroot v1"
+    echo "# $(date -Is)  raydo-art-sysroot v1"
     echo "# path                                                        bytes  sha256[:16]"
     ( cd "$OUT" && find . -path ./.work -prune -o -type f -print0 \
         | sort -z | xargs -0 -r stat -c '%n %s' ) \
@@ -583,10 +641,14 @@ log "writing MANIFEST.txt"
     echo "apex_modules=$nmodules"
     echo "bootclasspath_jars=$(wc -l <"$OUT/BOOTCLASSPATH")"
     echo "boot_image=$([ -f "$OUT/bootimg/x86_64/boot.art" ] && echo yes || echo no)"
-    echo "hw_shim=$([ -f "$OUT/shim/libacoshw.so" ] && echo yes || echo no)"
+    echo "hw_shim=$([ -f "$OUT/shim/libraydohw.so" ] && echo yes || echo no)"
     echo "gles_provider=$([ -f "$OUT/gles/$GLES_TAG/manifest.json" ] && echo "$GLES_TAG" || echo none)"
     echo "extracted_at=$(date -Is)"
 } >"$OUT/READY"
 
 log "done: $OUT ($(du -sh --exclude=.work "$OUT" | cut -f1))"
-log "next: cargo run -p acos-art -- run --sysroot $OUT --dex <classes.dex> --class Main"
+if [ -n "$GLES_NOT_STAGED" ]; then
+    log "GL provider not staged: $GLES_NOT_STAGED"
+    log "repair: $GLES_REPAIR"
+fi
+log "next: cargo run -p raydo-art -- run --sysroot $OUT --dex <classes.dex> --class Main"

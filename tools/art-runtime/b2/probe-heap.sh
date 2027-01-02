@@ -11,7 +11,7 @@ OUT="$ROOT/.cache/b2/probe"
 SDK="${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}"
 ANDROID_JAR="$SDK/platforms/android-34/android.jar"
 D8="$SDK/build-tools/34.0.0/d8"
-ART="$ROOT/target/release/acos-art"
+ART="$ROOT/target/release/raydo-art"
 SRC="$ROOT/research/b2/HeapProbe.java"
 
 garbage=0
@@ -30,8 +30,8 @@ javac -nowarn -source 11 -target 11 -cp "$ANDROID_JAR" -d "$OUT/classes" "$SRC"
     "$OUT/classes/b2/HeapProbe.class"
 ls -l "$OUT/classes.dex" >&2
 
-export ACOS_ART_DATA="$ROOT/.cache/b2/probe/data"
-mkdir -p "$ACOS_ART_DATA"
+export RAYDO_ART_DATA="$ROOT/.cache/b2/probe/data"
+mkdir -p "$RAYDO_ART_DATA"
 exec "$ROOT/tools/art-runtime/run-exclusive.sh" --task B2 -- \
     "$ROOT/tools/guard/guarded.sh" --mem 8G --time 900 -- \
     "$ART" run --dex "$OUT/classes.dex" --class b2.HeapProbe \

@@ -10,6 +10,7 @@ keeps its own licence.
 | AOSP-derived files ([`NOTICE`](NOTICE)) | Yes | Linked into the binaries | Permitted under Apache-2.0 |
 | Android SDK system image content | No | **Yes, copied from your SDK** | **Do not redistribute** |
 | `chrome-headless-shell` | No | Yes, after the first `webview: real` use | Do not redistribute; use Google's download |
+| SwiftShader Vulkan ICD | No (built locally from pinned source) | Yes, in the sysroot | Apache-2.0; keep the licence notice |
 | `pasta` | No | Yes, if you supply the pinned binary | Permitted under GPL-2.0-or-later |
 | microG, fixture libraries and developer tools | No | No | See each upstream licence |
 
@@ -35,7 +36,7 @@ Portions of this software are copyright © 1996-2024 The FreeType Project
 | `chrome-headless-shell` 157.0.8103.78 (Chrome for Testing, linux64) | `acos-webview` downloads it from Google when a Session first uses `webview: real`. The SHA-256 is pinned in `crates/acos-webview/src/engine.rs`. | Google Chrome binary under the [Google Chrome terms](https://www.google.com/chrome/terms/), with third-party open-source components. ACOS does not redistribute it. |
 | `pasta` / `passt`, tag `2026_10_02.cba3570` | You build it from <https://passt.top/passt>. `tools/release/install.sh` copies the binary that you supply. | GPL-2.0-or-later, with BSD-3-Clause components. A separate executable that ACOS never links. Texts: [`tools/release/licenses/pasta/`](tools/release/licenses/pasta). |
 | ANGLE (`libEGL_angle.so`, `libGLESv1_CM_angle.so`, `libGLESv2_angle.so`) | Extracted from `vendor.img` of the same SDK system image. | Upstream [ANGLE](https://chromium.googlesource.com/angle/angle) is BSD-3-Clause. These binaries come from the SDK image, so its limits apply. |
-| SwiftShader Vulkan ICD (`vulkan.pastel.so`) | You supply the file with `--gles-icd` or `ACOS_GLES_ICD`. ACOS does not pin an official download. | Upstream [SwiftShader](https://swiftshader.googlesource.com/SwiftShader) is Apache-2.0. |
+| SwiftShader Vulkan ICD (`vulkan.pastel.so`) | `tools/fetch/build-swiftshader-icd.sh` downloads the pinned upstream source (commit `bbe6452b420c5ddc4b0fd421b0a3ce271262f4ca`) and AOSP 14 headers (`android-14.0.0_r75`), builds the ICD with Android NDK `27.1.12297006`, and keeps it in `.cache/swiftshader/`. `tools/fetch/art-sysroot.sh` stages it, or you supply another file with `--gles-icd` / `ACOS_GLES_ICD`. ACOS does not redistribute the binary. | Upstream [SwiftShader](https://swiftshader.googlesource.com/SwiftShader) is Apache-2.0. |
 | microG Services and microG Companion v0.3.18.252432 | Opt-in. `tools/gms/fetch-microg.sh` downloads the official release into a private cache. | [Apache-2.0](https://github.com/microg/GmsCore/blob/v0.3.18.252432/LICENSE). ACOS does not redistribute the APKs. |
 
 ACOS does not include or download the proprietary Google Play services APKs or client libraries.

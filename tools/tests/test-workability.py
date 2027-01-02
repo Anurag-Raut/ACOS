@@ -72,7 +72,7 @@ def make_report(
     )
     q_errors = list(quarantine_errors or [])
     return {
-        "schema": "acos.workability.v1",
+        "schema": "raydo.workability.v1",
         "provenance": {
             "utc": "2026-12-15T00:00:00+00:00",
             "git_head": "0" * 40,
@@ -287,7 +287,7 @@ class WorkabilityDiffTests(unittest.TestCase):
             path = Path(tmp) / "quarantine.yaml"
             path.write_text(
                 "version: 1\n"
-                "schema: acos.workability-quarantine.v1\n"
+                "schema: raydo.workability-quarantine.v1\n"
                 "entries:\n"
                 "  - id: scenario:old\n"
                 "    reason: old waiver\n"
@@ -596,7 +596,7 @@ class WorkabilityHardeningTests(unittest.TestCase):
             diff["hard_failures"],
         )
         bad = json.loads(json.dumps(base))
-        bad["schema"] = "acos.workability.v2"
+        bad["schema"] = "raydo.workability.v2"
         bad["provenance"].pop("host")
         bad["provenance"]["profile"] = "staging"
         bad["provenance"]["interrupted"] = "no"
@@ -742,7 +742,7 @@ class WorkabilityHardeningTests(unittest.TestCase):
 
     def test_strict_quarantine_parser_rejects_bad_entries(self):
         today = datetime.date(2026, 12, 15)
-        header = "version: 1\nschema: acos.workability-quarantine.v1\n"
+        header = "version: 1\nschema: raydo.workability-quarantine.v1\n"
         cases = {
             "flow": header
             + "entries: [{id: scenario:x, reason: r, owner: o, expires: 2027-01-01}]\n",

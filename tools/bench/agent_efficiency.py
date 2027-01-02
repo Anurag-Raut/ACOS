@@ -28,6 +28,8 @@ HARD_CEILINGS = {
     "mcp_counter_observe_bytes": (4096, "<"),
     "mcp_counter_tree_bytes": (8192, "<"),
     "mcp_counter_tap_bytes": (6144, "<"),
+    "mcp_sequence_total_bytes": (12288, "<"),
+    "mcp_sequence_total_tokens": (3072, "<"),
     "mcp_help_skeleton_bytes": (3072, "<"),
     "mcp_help_max_topic_bytes": (12800, "<="),
 }
@@ -192,20 +194,20 @@ class McpClient:
             self.proc.wait()
 
 
-def mcp_env(acos_bin, artifacts_dir, extra_roots=()):
+def mcp_env(raydo_bin, artifacts_dir, extra_roots=()):
     env = dict(os.environ)
-    env["ACOS_BIN"] = str(acos_bin)
+    env["RAYDO_BIN"] = str(raydo_bin)
     roots = [str(REPO), str(artifacts_dir)]
     roots.extend(str(p) for p in extra_roots)
-    env["ACOS_ALLOWED_ROOTS"] = os.pathsep.join(roots)
-    env["ACOS_ARTIFACTS_DIR"] = str(artifacts_dir)
-    env["ACOS_MCP_QUIET"] = "1"
-    for key in ("ACOS_RUNTIME_DIR", "ACOS_SESSION_SOCKET", "ACOS_SESSION_DAEMON"):
+    env["RAYDO_ALLOWED_ROOTS"] = os.pathsep.join(roots)
+    env["RAYDO_ARTIFACTS_DIR"] = str(artifacts_dir)
+    env["RAYDO_MCP_QUIET"] = "1"
+    for key in ("RAYDO_RUNTIME_DIR", "RAYDO_SESSION_SOCKET", "RAYDO_SESSION_DAEMON"):
         env.pop(key, None)
-    if not env.get("ACOS_FONT_DIR"):
+    if not env.get("RAYDO_FONT_DIR"):
         fallback = MAIN_ROOT / ".cache/boot/android-34/fonts"
         if fallback.is_dir():
-            env["ACOS_FONT_DIR"] = str(fallback)
+            env["RAYDO_FONT_DIR"] = str(fallback)
     return env
 
 
@@ -327,10 +329,45 @@ def evaluate_observations(obs):
         metrics[key] = _metric(
             value, "bytes", hard_ceiling=ceiling, hard_mode="<",
             hard_ok=hard_ok,
-            method="content[0].text UTF-8 bytes of the default acos-mcp reply",
+            method="content[0].text UTF-8 bytes of the default raydo-mcp reply",
         )
         if not hard_ok:
             failures.append("%s=%r violates < %d" % (key, value, ceiling))
+    seq_bytes = counter.get("mcp_sequence_total_bytes")
+    if seq_bytes is None and all(
+        counter.get(k) is not None
+        for k in (
+            "mcp_counter_launch_bytes",
+            "mcp_counter_observe_bytes",
+            "mcp_counter_tree_bytes",
+            "mcp_counter_tap_bytes",
+        )
+    ):
+        seq_bytes = (
+            counter["mcp_counter_launch_bytes"]
+            + counter["mcp_counter_observe_bytes"]
+            + counter["mcp_counter_tree_bytes"]
+            + counter["mcp_counter_tap_bytes"]
+        )
+    seq_bytes_ok = seq_bytes is not None and seq_bytes < 12288
+    metrics["mcp_sequence_total_bytes"] = _metric(
+        seq_bytes, "bytes", hard_ceiling=12288, hard_mode="<",
+        hard_ok=seq_bytes_ok,
+        method="launch + observe + tree + tap UTF-8 bytes",
+    )
+    if not seq_bytes_ok:
+        failures.append("mcp_sequence_total_bytes=%r violates < 12288" % (seq_bytes,))
+    seq_tokens = counter.get("mcp_sequence_total_tokens")
+    if seq_tokens is None:
+        seq_tokens = int(math.ceil(seq_bytes / 4.0)) if seq_bytes is not None else None
+    seq_tok_ok = seq_tokens is not None and seq_tokens < 3072
+    metrics["mcp_sequence_total_tokens"] = _metric(
+        seq_tokens, "tokens", hard_ceiling=3072, hard_mode="<",
+        hard_ok=seq_tok_ok,
+        method="ceil((launch + observe + tree + tap bytes) / 4)",
+    )
+    if not seq_tok_ok:
+        failures.append("mcp_sequence_total_tokens=%r violates < 3072" % (seq_tokens,))
     launch_bytes = counter.get("mcp_counter_launch_bytes") or 0
     tokens = counter.get("mcp_counter_launch_tokens")
     if tokens is None and launch_bytes:
@@ -340,7 +377,7 @@ def evaluate_observations(obs):
     hard_tokens = tokens is not None and tokens < 1024
     metrics["mcp_counter_launch_tokens"] = _metric(
         tokens, "tokens", hard_ceiling=1024, hard_mode="<", hard_ok=hard_tokens,
-        method="ceil(chars/4) of the acos_launch lean reply",
+        method="ceil(chars/4) of the raydo_launch lean reply",
     )
     if not hard_tokens:
         failures.append("mcp_counter_launch_tokens=%r violates < 1024" % (tokens,))
@@ -356,7 +393,7 @@ def evaluate_observations(obs):
             hard_ok = value is not None and value <= ceiling
         metrics[key] = _metric(
             value, "bytes", hard_ceiling=ceiling, hard_mode=mode, hard_ok=hard_ok,
-            method="acos_help guide text UTF-8 bytes",
+            method="raydo_help guide text UTF-8 bytes",
         )
         if not hard_ok:
             failures.append("%s=%r violates %s %d" % (key, value, mode, ceiling))
@@ -386,7 +423,7 @@ def evaluate_observations(obs):
         tr["value"], "fraction", direction="higher",
         hard_ceiling=1.0, hard_mode=">=", hard_ok=tr["hard_ok"],
         violations=tr["violations"],
-        method="default acos_observe_tree reply <=20 KiB, page <=40, tree_path >100 raw nodes",
+        method="default raydo_observe_tree reply <=20 KiB, page <=40, tree_path >100 raw nodes",
         serialized_bytes=tr["serialized_bytes"],
         page_size=tr["page_size"],
         tree_path_nodes=tr["tree_path_nodes"],
@@ -405,7 +442,7 @@ def evaluate_observations(obs):
         metrics["mcp_overhead_ms"] = _metric(
             median, "ms", category="latency", direction="lower",
             metric_type="latency", samples=samples,
-            method="median(acos-mcp acos_inspect) - median(bare acos inspect --json)",
+            method="median(raydo-mcp raydo_inspect) - median(bare raydo inspect --json)",
             baseline_cli_median_ms=overhead.get("cli_median_ms"),
             mcp_median_ms=overhead.get("mcp_median_ms"),
             cli_samples=overhead.get("cli_samples"),
@@ -421,7 +458,7 @@ def evaluate_observations(obs):
         hard_ok = value is not None and value < 4096
         metrics["mcp_refapp_inspect_bytes"] = _metric(
             value, "bytes", hard_ceiling=4096, hard_mode="<", hard_ok=hard_ok,
-            method="optional ACOS_REFAPP_APK acos_inspect reply bytes",
+            method="optional RAYDO_REFAPP_APK raydo_inspect reply bytes",
         )
         if not hard_ok:
             failures.append("mcp_refapp_inspect_bytes=%r violates < 4096" % (value,))
@@ -436,31 +473,39 @@ def measure_counter(client, apk):
     out = {}
     failures = []
     try:
-        launch = client.call_tool("acos_launch", {
+        launch = client.call_tool("raydo_launch", {
             "apk": str(apk), "base": {"session_id": session_id}, "settle": "fast"})
-        require_pass(launch, "acos_launch")
+        require_pass(launch, "raydo_launch")
         raw = text_of(launch)
         out["mcp_counter_launch_bytes"] = len(raw.encode("utf-8"))
         out["mcp_counter_launch_text"] = raw
-        observe = client.call_tool("acos_observe", {"session_id": session_id})
-        require_pass(observe, "acos_observe")
+        observe = client.call_tool("raydo_observe", {"session_id": session_id})
+        require_pass(observe, "raydo_observe")
         out["mcp_counter_observe_bytes"] = text_bytes(observe)
-        tree = client.call_tool("acos_observe_tree", {"session_id": session_id})
-        tree_env = require_pass(tree, "acos_observe_tree")
+        tree = client.call_tool("raydo_observe_tree", {"session_id": session_id})
+        tree_env = require_pass(tree, "raydo_observe_tree")
         tree_result = tree_env.get("result") or {}
         compact = (tree_result.get("tree") or {}).get("compact")
         if compact is not True:
-            failures.append("counter default acos_observe_tree is not compact")
+            failures.append("counter default raydo_observe_tree is not compact")
         out["mcp_counter_tree_bytes"] = text_bytes(tree)
-        tap = client.call_tool("acos_tap", {"session_id": session_id, "id": "inc"})
-        tap_env = require_pass(tap, "acos_tap")
+        tap = client.call_tool("raydo_tap", {"session_id": session_id, "id": "inc"})
+        tap_env = require_pass(tap, "raydo_tap")
         tap_result = tap_env.get("result") or {}
         if tap_result.get("state_changed") is False:
             failures.append("counter tap reported state_changed=false")
         out["mcp_counter_tap_bytes"] = text_bytes(tap)
+        seq_total = (
+            out["mcp_counter_launch_bytes"]
+            + out["mcp_counter_observe_bytes"]
+            + out["mcp_counter_tree_bytes"]
+            + out["mcp_counter_tap_bytes"]
+        )
+        out["mcp_sequence_total_bytes"] = seq_total
+        out["mcp_sequence_total_tokens"] = int(math.ceil(seq_total / 4.0))
     finally:
         try:
-            destroy = client.call_tool("acos_destroy", {"session_id": session_id})
+            destroy = client.call_tool("raydo_destroy", {"session_id": session_id})
             parse_envelope(destroy)
         except Exception:
             pass
@@ -470,8 +515,8 @@ def measure_counter(client, apk):
 
 
 def measure_help(client):
-    skeleton_reply = client.call_tool("acos_help", {})
-    skeleton_env = require_pass(skeleton_reply, "acos_help")
+    skeleton_reply = client.call_tool("raydo_help", {})
+    skeleton_env = require_pass(skeleton_reply, "raydo_help")
     skeleton_raw = text_of(skeleton_reply)
     skeleton_guide = guide_bytes(skeleton_env)
     skeleton_bytes = skeleton_guide if skeleton_guide else len(skeleton_raw.encode("utf-8"))
@@ -484,8 +529,8 @@ def measure_help(client):
     max_name = None
     max_bytes = None
     for topic in topics:
-        reply = client.call_tool("acos_help", {"topic": topic})
-        env = require_pass(reply, "acos_help topic=%s" % topic)
+        reply = client.call_tool("raydo_help", {"topic": topic})
+        env = require_pass(reply, "raydo_help topic=%s" % topic)
         gbytes = guide_bytes(env)
         if not gbytes:
             gbytes = text_bytes(reply)
@@ -505,13 +550,13 @@ def measure_help(client):
 def measure_covered(client, apk):
     session_id = "eff-covered-%d" % os.getpid()
     try:
-        launch = client.call_tool("acos_launch", {
+        launch = client.call_tool("raydo_launch", {
             "apk": str(apk),
             "base": {"session_id": session_id},
             "extras": {"mode": "covered"},
             "settle": "strict",
         })
-        env = require_pass(launch, "acos_launch covered-screens")
+        env = require_pass(launch, "raydo_launch covered-screens")
         result = env.get("result") or {}
         tree = result.get("tree") or {}
         compact_nodes = result.get("node_count")
@@ -528,7 +573,7 @@ def measure_covered(client, apk):
         }
     finally:
         try:
-            destroy = client.call_tool("acos_destroy", {"session_id": session_id})
+            destroy = client.call_tool("raydo_destroy", {"session_id": session_id})
             parse_envelope(destroy)
         except Exception:
             pass
@@ -537,14 +582,14 @@ def measure_covered(client, apk):
 def measure_tree_cap(client, apk):
     session_id = "eff-treecap-%d" % os.getpid()
     try:
-        launch = client.call_tool("acos_launch", {
+        launch = client.call_tool("raydo_launch", {
             "apk": str(apk),
             "base": {"session_id": session_id},
             "settle": "strict",
         })
-        require_pass(launch, "acos_launch tree-cap")
-        reply = client.call_tool("acos_observe_tree", {"session_id": session_id})
-        env = require_pass(reply, "acos_observe_tree tree-cap")
+        require_pass(launch, "raydo_launch tree-cap")
+        reply = client.call_tool("raydo_observe_tree", {"session_id": session_id})
+        env = require_pass(reply, "raydo_observe_tree tree-cap")
         result = env.get("result") or {}
         tree = result.get("tree") or {}
         nodes = tree.get("nodes") or []
@@ -574,35 +619,35 @@ def measure_tree_cap(client, apk):
         }
     finally:
         try:
-            destroy = client.call_tool("acos_destroy", {"session_id": session_id})
+            destroy = client.call_tool("raydo_destroy", {"session_id": session_id})
             parse_envelope(destroy)
         except Exception:
             pass
 
 
-def measure_overhead(client, acos_bin, apk, iterations=20, warmup=3, timeout=120.0):
+def measure_overhead(client, raydo_bin, apk, iterations=20, warmup=3, timeout=120.0):
     def bare_once():
         start = time.perf_counter()
         proc = subprocess.run(
-            [str(acos_bin), "inspect", str(apk), "--json"],
+            [str(raydo_bin), "inspect", str(apk), "--json"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=timeout,
         )
         elapsed = (time.perf_counter() - start) * 1000.0
         if proc.returncode != 0:
-            raise EfficiencyError("bare acos inspect exited %d" % proc.returncode)
+            raise EfficiencyError("bare raydo inspect exited %d" % proc.returncode)
         return elapsed
 
     def mcp_once(index):
         start = time.perf_counter()
         response = client.call_tool(
-            "acos_inspect",
+            "raydo_inspect",
             {"base": {"request_id": "eff-inspect-%d" % index}, "apk": str(apk)},
             timeout=timeout,
         )
         elapsed = (time.perf_counter() - start) * 1000.0
-        require_pass(response, "acos_inspect")
+        require_pass(response, "raydo_inspect")
         return elapsed
 
     for i in range(warmup):
@@ -637,9 +682,9 @@ def overhead_summary(cli_samples, mcp_samples):
 
 
 def measure_refapp(client, apk):
-    response = client.call_tool("acos_inspect", {
+    response = client.call_tool("raydo_inspect", {
         "apk": str(apk), "base": {"request_id": "eff-refapp-inspect"}})
-    require_pass(response, "acos_inspect refapp")
+    require_pass(response, "raydo_inspect refapp")
     return {"inspect_bytes": text_bytes(response), "apk": str(apk)}
 
 
@@ -660,7 +705,7 @@ def host_snapshot():
     return {**benchlib.read_meminfo(), **benchlib.read_loadavg(), "utc": utc_now()}
 
 
-def run_live(args, mcp_bin, acos_bin):
+def run_live(args, mcp_bin, raydo_bin):
     artifacts = Path(args.artifacts).resolve()
     artifacts.mkdir(parents=True, exist_ok=True)
     roots = []
@@ -670,7 +715,7 @@ def run_live(args, mcp_bin, acos_bin):
             p = Path(apk).resolve()
             if not str(p).startswith(str(REPO) + os.sep):
                 roots.append(p.parent)
-    env = mcp_env(acos_bin, artifacts, extra_roots=roots)
+    env = mcp_env(raydo_bin, artifacts, extra_roots=roots)
     host_before = host_snapshot()
     client = McpClient(mcp_bin, env, timeout=args.timeout)
     try:
@@ -681,12 +726,12 @@ def run_live(args, mcp_bin, acos_bin):
         tree_obs = measure_tree_cap(client, Path(args.tree_cap_apk).resolve())
         overhead = None
         if not args.skip_overhead:
-            overhead = measure_overhead(client, acos_bin,
+            overhead = measure_overhead(client, raydo_bin,
                                         Path(args.counter_apk).resolve(),
                                         iterations=args.overhead_reps,
                                         timeout=args.timeout)
         refapp_obs = None
-        refapp_path = args.refapp_apk or os.environ.get("ACOS_REFAPP_APK")
+        refapp_path = args.refapp_apk or os.environ.get("RAYDO_REFAPP_APK")
         if refapp_path and Path(refapp_path).is_file():
             try:
                 refapp_obs = measure_refapp(client, Path(refapp_path).resolve())
@@ -709,22 +754,22 @@ def run_live(args, mcp_bin, acos_bin):
     }
 
 
-def build_report(args, mcp_bin, acos_bin, observations):
+def build_report(args, mcp_bin, raydo_bin, observations):
     metrics, failures = evaluate_observations(observations)
     hard_ok = not failures
     ok = hard_ok
     return {
-        "schema": "acos-agent-efficiency/1",
+        "schema": "raydo-agent-efficiency/1",
         "phase": "agent_efficiency",
         "utc": utc_now(),
         "tool": "tools/bench/agent_efficiency.py",
         "mcp_bin": str(mcp_bin),
-        "acos_bin": str(acos_bin),
+        "raydo_bin": str(raydo_bin),
         "mcp_binary_sha256": sha256_file(mcp_bin) if Path(mcp_bin).is_file() else None,
-        "binary_sha256": sha256_file(acos_bin) if Path(acos_bin).is_file() else None,
+        "binary_sha256": sha256_file(raydo_bin) if Path(raydo_bin).is_file() else None,
         "artifacts": observations.get("artifacts"),
         "env": {
-            "ACOS_REFAPP_APK": os.environ.get("ACOS_REFAPP_APK"),
+            "RAYDO_REFAPP_APK": os.environ.get("RAYDO_REFAPP_APK"),
             "overhead_reps": args.overhead_reps,
         },
         "host_before": observations.get("host_before"),
@@ -754,9 +799,9 @@ def default_apk(path, default):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="ACOS agent efficiency benchmark")
+    parser = argparse.ArgumentParser(description="Raydo agent efficiency benchmark")
     parser.add_argument("--mcp-bin")
-    parser.add_argument("--acos", "--acos-bin", dest="acos")
+    parser.add_argument("--raydo", "--raydo-bin", dest="raydo")
     parser.add_argument("--counter-apk", default=str(COUNTER_APK))
     parser.add_argument("--covered-apk", default=str(COVERED_APK))
     parser.add_argument("--tree-cap-apk", default=str(TREE_CAP_APK))
@@ -774,9 +819,9 @@ def main(argv=None):
     args.tree_cap_apk = default_apk(args.tree_cap_apk, TREE_CAP_APK)
     if args.refapp_apk:
         args.refapp_apk = str(Path(args.refapp_apk).resolve())
-    mcp_bin = find_binary(args.mcp_bin, "ACOS_MCP_BIN", ["acos-mcp"])
-    acos_bin = find_binary(args.acos, "ACOS_BIN", ["acos"])
-    missing = [str(p) for p in (mcp_bin, acos_bin) if not Path(p).is_file()]
+    mcp_bin = find_binary(args.mcp_bin, "RAYDO_MCP_BIN", ["raydo-mcp"])
+    raydo_bin = find_binary(args.raydo, "RAYDO_BIN", ["raydo"])
+    missing = [str(p) for p in (mcp_bin, raydo_bin) if not Path(p).is_file()]
     missing.extend(str(p) for p in (args.counter_apk, args.covered_apk,
                                     args.tree_cap_apk) if not Path(p).is_file())
     if missing:
@@ -784,16 +829,16 @@ def main(argv=None):
               file=sys.stderr)
         return 2
     try:
-        observations = run_live(args, mcp_bin, acos_bin)
-        report = build_report(args, mcp_bin, acos_bin, observations)
+        observations = run_live(args, mcp_bin, raydo_bin)
+        report = build_report(args, mcp_bin, raydo_bin, observations)
     except Exception as exc:
         report = {
-            "schema": "acos-agent-efficiency/1",
+            "schema": "raydo-agent-efficiency/1",
             "phase": "agent_efficiency",
             "utc": utc_now(),
             "tool": "tools/bench/agent_efficiency.py",
             "mcp_bin": str(mcp_bin),
-            "acos_bin": str(acos_bin),
+            "raydo_bin": str(raydo_bin),
             "metrics": {},
             "hard_ok": False,
             "ok": False,

@@ -1,0 +1,19 @@
+[package]
+name = "raydo-binder-peer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Userspace binder peer: stock libbinder (LD_PRELOAD driver) -> Raydo ServiceHost"
+build = "build.rs"
+
+[dependencies]
+raydo-aidl = { path = "../raydo-aidl" }
+raydo-parcel = { path = "../raydo-parcel" }
+raydo-services = { path = "../raydo-services" }
+libc = "0.2"
+serde_json = { workspace = true }
+
+[[bin]]
+name = "raydo-binder-peer"
+path = "src/main.rs"

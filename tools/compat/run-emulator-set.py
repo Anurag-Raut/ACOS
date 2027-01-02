@@ -328,7 +328,7 @@ def webview_blank_check(nodes, shot_path):
         _total, distinct, fraction, ink, edges = stats
         if (distinct < COMPAT.WEBVIEW_MIN_DISTINCT_COLORS
                 or fraction < COMPAT.MIN_NON_DOMINANT_FRACTION
-                or not COMPAT._box_has_ink(stats)):
+                or ink < COMPAT.TEXT_MIN_INK_PIXELS):
             return "degraded", "BLANK_WEBVIEW", (
                 "WebView rect %s is uniform (%d colours, %.2f%% non-dominant, "
                 "%d ink px, %d edge px)" % (

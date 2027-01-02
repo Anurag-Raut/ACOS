@@ -1,0 +1,38 @@
+version: 1
+name: keyboard-adjust-nothing-wrong
+description: >-
+  Negative twin of keyboard-adjust-nothing: asserts that a tap on the button
+  covered by the IME changed its click count, which must fail with
+  ASSERTION_FAILED.
+app: fixtures/build/apps/text-input.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets: {memory_mib: 1024, wall_ms: 180000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.textinput/.MainActivity
+      intent_action: dev.acos.fixtures.textinput.ACTION_KEYBOARD_NOTHING
+      clear_state: true
+  - tap:
+      selector: {id: kb_button}
+  - wait_for:
+      selector: {id: kb_status, text: {contains: "clicks=1"}}
+      timeout_ms: 10000
+  - tap:
+      selector: {id: kb_field}
+  - wait_for:
+      selector: {id: kb_status, text: {contains: "covered=true clicks=1"}}
+      timeout_ms: 10000
+  - tap:
+      selector: {id: kb_button}
+      settle: content
+      settle_timeout_ms: 8000
+      expect_change: false
+  - assert_text:
+      selector: {id: kb_status}
+      text: {contains: "covered=true clicks=2"}

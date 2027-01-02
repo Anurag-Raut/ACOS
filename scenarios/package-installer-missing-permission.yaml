@@ -1,0 +1,55 @@
+version: 1
+name: package-installer-missing-permission
+app: fixtures/build/apps/pkg-installer-noperm.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+animations: off
+services:
+  - id: system.permissions
+    profile: real
+  - id: system.settings
+    profile: real
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets: {memory_mib: 1536, wall_ms: 240000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.pkginstallernoperm/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {text: {exact: "Check CanInstall"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Check CanInstall"}}
+  - wait_for:
+      selector: {text: {contains: "CAN_INSTALL_EXC=SecurityException"}}
+      timeout_ms: 10000
+  - assert_text:
+      selector: {text: {contains: "CAN_INSTALL_EXC=SecurityException"}}
+      text: {contains: "Need to declare android.permission.REQUEST_INSTALL_PACKAGES to call this api"}
+  - tap:
+      selector: {text: {exact: "Try Install"}}
+  - wait_for:
+      selector: {text: {contains: "EXC:UnsupportedOperationException"}}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {text: {contains: "EXC:UnsupportedOperationException"}}
+      text: {contains: "commit (user confirmation requires stock PackageInstaller app)"}
+  - tap:
+      selector: {text: {exact: "Try Uninstall"}}
+  - wait_for:
+      selector: {text: {contains: "UNINSTALL_EXC:SecurityException"}}
+      timeout_ms: 10000
+  - assert_log:
+      tag: PkgNoPerm
+      patterns:
+        - "CAN_INSTALL_EXC=SecurityException:Need to declare android.permission.REQUEST_INSTALL_PACKAGES to call this api"
+        - "EXC:UnsupportedOperationException:.*stock PackageInstaller app"
+        - "UNINSTALL_EXC:SecurityException"
+      timeout_ms: 5000

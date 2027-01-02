@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """MPROC4 driver: the second guest process, for real.
 
-Drives one interactive `acos-art launch` session of `proc-a` with `proc-b`
+Drives one interactive `raydo-art launch` session of `proc-a` with `proc-b`
 installed beside it (`--extra-apk`) and proves, from replies the session itself
 produced:
 
@@ -19,7 +19,7 @@ produced:
 Every fact printed is a reply line from the session (or a log entry the guest
 logged); nothing is inferred.
 
-    python3 tools/probes/mproc4-two-process-drive.py <acos-art> <proc-a.apk> <proc-b.apk> <out-dir>
+    python3 tools/probes/mproc4-two-process-drive.py <raydo-art> <proc-a.apk> <proc-b.apk> <out-dir>
 """
 
 import json
@@ -30,8 +30,8 @@ import time
 
 art, apk_a, apk_b, out = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 env = dict(os.environ)
-env["ACOSLAUNCH_INTERACTIVE"] = "1"
-env.pop("ACOS_HOME", None)
+env["RAYDOLAUNCH_INTERACTIVE"] = "1"
+env.pop("RAYDO_HOME", None)
 os.makedirs(out, exist_ok=True)
 
 proc = subprocess.Popen(
@@ -158,7 +158,7 @@ def probe_lines(entries):
     return [
         e.get("message", "")
         for e in entries
-        if isinstance(e, dict) and "ACOSPROBE" in str(e.get("message", ""))
+        if isinstance(e, dict) and "RAYDOPROBE" in str(e.get("message", ""))
     ]
 
 
@@ -219,22 +219,22 @@ want(
 logs = send({"cmd": "logs"}) or {}
 lines = probe_lines(logs.get("entries") or logs.get("logs") or [])
 want(
-    any(line.startswith("ACOSPROBE b resumed") for line in lines),
+    any(line.startswith("RAYDOPROBE b resumed") for line in lines),
     "proc-b-resumed-in-its-own-process",
-    {"lines": [l for l in lines if l.startswith("ACOSPROBE b")][:8]},
+    {"lines": [l for l in lines if l.startswith("RAYDOPROBE b")][:8]},
 )
 want(
-    any(line.startswith("ACOSPROBE a paused") or line.startswith("ACOSPROBE a stopped")
+    any(line.startswith("RAYDOPROBE a paused") or line.startswith("RAYDOPROBE a stopped")
         for line in lines),
     "proc-a-paused-or-stopped-under-b",
-    {"lines": [l for l in lines if l.startswith("ACOSPROBE a")][:12]},
+    {"lines": [l for l in lines if l.startswith("RAYDOPROBE a")][:12]},
 )
 # MPROC7 step 1: the intent extras the host encoded into the launch
 # `LaunchActivityItem` crossed into the second process.
 want(
-    any(line.startswith("ACOSPROBE b created") and "note=hello" in line for line in lines),
+    any(line.startswith("RAYDOPROBE b created") and "note=hello" in line for line in lines),
     "proc-b-intent-extras",
-    {"lines": [l for l in lines if l.startswith("ACOSPROBE b created")][:4]},
+    {"lines": [l for l in lines if l.startswith("RAYDOPROBE b created")][:4]},
 )
 
 # MPROC7 step 3: FLAG_ACTIVITY_SINGLE_TOP to the resumed activity is an
@@ -247,7 +247,7 @@ while time.time() < deadline:
     logs = send({"cmd": "logs"}) or {}
     lines = probe_lines(logs.get("entries") or logs.get("logs") or [])
     new_intent = next(
-        (l for l in lines if l.startswith("ACOSPROBE b newIntent")), None
+        (l for l in lines if l.startswith("RAYDOPROBE b newIntent")), None
     )
     if new_intent:
         break
@@ -266,7 +266,7 @@ deadline = time.time() + 10
 while time.time() < deadline:
     logs = send({"cmd": "logs"}) or {}
     lines = probe_lines(logs.get("entries") or logs.get("logs") or [])
-    result = next((l for l in lines if l.startswith("ACOSPROBE a result")), None)
+    result = next((l for l in lines if l.startswith("RAYDOPROBE a result")), None)
     if result:
         break
     time.sleep(0.5)
@@ -294,7 +294,7 @@ deadline = time.time() + 10
 while time.time() < deadline:
     logs = send({"cmd": "logs"}) or {}
     lines = probe_lines(logs.get("entries") or logs.get("logs") or [])
-    transact = next((l for l in lines if l.startswith("ACOSPROBE a transact")), None)
+    transact = next((l for l in lines if l.startswith("RAYDOPROBE a transact")), None)
     if transact:
         break
     time.sleep(0.5)
@@ -304,9 +304,9 @@ want(
     {"line": transact},
 )
 want(
-    any(line.startswith("ACOSPROBE b transact") for line in lines),
+    any(line.startswith("RAYDOPROBE b transact") for line in lines),
     "transaction-ran-in-proc-b",
-    {"lines": [l for l in lines if l.startswith("ACOSPROBE b transact")][:4]},
+    {"lines": [l for l in lines if l.startswith("RAYDOPROBE b transact")][:4]},
 )
 
 final = send({"cmd": "ctl", "module": "processes", "op": "list"}) or {}

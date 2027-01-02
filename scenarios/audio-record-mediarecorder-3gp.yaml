@@ -1,0 +1,63 @@
+version: 1
+name: audio-record-mediarecorder-3gp
+description: >-
+  MediaRecorder with AudioSource.MIC prepares, records 3GP/AMR-NB from the
+  440 Hz WAV source, reports a live amplitude, and stops without a crash.
+  MediaExtractor and the stock AMR-NB decoder decode the file to 440 Hz mono
+  audio near one second.
+app: fixtures/build/apps/audio-record-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+services:
+  - id: system.permissions
+    profile: real
+  - id: media.playback
+    profile: real
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.audiorecordprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: status, text: {exact: "READY audiorecordprobe"}}
+      timeout_ms: 20000
+  - service_ctl:
+      module: media.playback
+      op: set_microphone
+      args:
+        source: wav
+        path: fixtures/build/media/media-playback-probe/sample.wav
+        loop: true
+      expect:
+        ok: true
+        value:
+          source: wav
+          loop: true
+  - service_ctl:
+      module: system.permissions
+      op: grant
+      args: {permission: "android.permission.RECORD_AUDIO"}
+      expect: {ok: true}
+  - tap: {selector: {text: {exact: "MediaRecorder"}}}
+  - wait_for:
+      selector: {id: status, text: {contains: "MEDIARECORDER ok"}}
+      timeout_ms: 30000
+  - assert_text:
+      selector: {id: status}
+      text: {regex: "MEDIARECORDER ok bytes=[1-9][0-9]+ amp=[1-9][0-9]+ mime=audio/3gpp codec=c2.android.amrnb.decoder rate=8000 ch=1 frames=[1-9][0-9]+ durMs=(9[0-9][0-9]|10[0-9][0-9]) freq=4[34][0-9] rms=[1-9][0-9]+ peak=[1-9][0-9]+ eos=true"}
+  - service_ctl:
+      module: media.playback
+      op: status
+      args: {}
+      expect:
+        ok: true
+        value:
+          microphone:
+            source: wav
+            recording: false
+            active_records: 0
+  - assert_no_crash: {}

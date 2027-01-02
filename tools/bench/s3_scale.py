@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """s3_scale.py -- S3 Stage-3 concurrency harness (compat corpus + RefApp).
 
-Two modes, both driven over the real daemon transport (`acos serve --engine art`,
+Two modes, both driven over the real daemon transport (`raydo serve --engine art`,
 newline JSON on a Unix socket) and both reusing the bench's own Serve/sampler
 code instead of a second implementation:
 
@@ -55,7 +55,7 @@ sys.path.insert(0, str(HERE))
 import benchlib  # noqa: E402
 import d2_warm  # noqa: E402
 import agent_loop  # noqa: E402
-import acos_bench as ab  # noqa: E402  (reuse memory_snapshot/tree_snapshot)
+import raydo_bench as ab  # noqa: E402  (reuse memory_snapshot/tree_snapshot)
 
 DEFAULT_MANIFEST = REPO / ".cache/corpus/k1/manifest.json"
 DEFAULT_REFAPP = MAIN_ROOT / ".cache/refapp/pinned-release.apk"
@@ -215,7 +215,7 @@ def memory_record(sampler, n, window=None, expected_guests=None):
                 "job_gib_min"):
         if summary.get(key) is not None:
             out[key] = summary[key]
-    out["coverage_rule"] = ("guest scopes observed / one per acos_launch "
+    out["coverage_rule"] = ("guest scopes observed / one per raydo_launch "
                             "(no reset in this harness); coverage is an upper "
                             "bound when a scope is created and removed between ticks")
     return out
@@ -231,7 +231,7 @@ def launch_tree(session, base, apk, timeout, settle, arm, extra=None):
     if extra:
         args.update(extra)
     try:
-        r = session.call("acos_launch", args)
+        r = session.call("raydo_launch", args)
     except Exception as exc:  # noqa: BLE001 -- a dead socket is a failure row
         row.update({"launch_ok": False, "launch_ms": round((time.time() - t0) * 1e3, 1),
                     "error": {"code": "HARNESS_" + type(exc).__name__.upper(),
@@ -257,7 +257,7 @@ def launch_tree(session, base, apk, timeout, settle, arm, extra=None):
         return row
     try:
         t = time.time()
-        tr = session.call("acos_observe_tree",
+        tr = session.call("raydo_observe_tree",
                           {"base": base, "settle": settle, "max_nodes": 3000})
         tenv = tr["envelope"]
         tree = (tenv.get("result") or {}).get("tree")
@@ -278,7 +278,7 @@ def launch_tree(session, base, apk, timeout, settle, arm, extra=None):
 
 def destroy(session, base, rows):
     try:
-        r = session.call("acos_destroy", {"base": base})
+        r = session.call("raydo_destroy", {"base": base})
     except Exception as exc:  # noqa: BLE001
         rows.append({"destroy_error": "%s: %s" % (type(exc).__name__, exc)})
         return
@@ -419,7 +419,7 @@ def refapp_mode(args):
             if row.get("first_frame") and args.tree_delay > 0:
                 time.sleep(args.tree_delay)
                 try:
-                    tr = d.call("acos_observe_tree",
+                    tr = d.call("raydo_observe_tree",
                                 {"base": base, "settle": args.settle,
                                  "max_nodes": 3000})
                     tenv = tr["envelope"]
@@ -512,7 +512,7 @@ def main(argv=None):
     p.add_argument("--n", type=int, required=True)
     p.add_argument("--out", required=True)
     p.add_argument("--scratch", required=True)
-    p.add_argument("--acos", default=str(REPO / "target/release/acos"))
+    p.add_argument("--raydo", default=str(REPO / "target/release/raydo"))
     p.add_argument("--animations", choices=["on", "off"], default="on")
     p.add_argument("--settle", choices=["fast", "strict"], default="fast")
     p.add_argument("--timeout", type=float, default=90.0,
@@ -527,19 +527,19 @@ def main(argv=None):
     p.add_argument("--keep-scratch", action="store_true")
     args = p.parse_args(argv)
     global serve, sampler, captured
-    if not Path(args.acos).is_file():
-        raise SystemExit("s3_scale: missing binary %s" % args.acos)
+    if not Path(args.raydo).is_file():
+        raise SystemExit("s3_scale: missing binary %s" % args.raydo)
     scratch = Path(args.scratch)
     if scratch.exists():
         shutil.rmtree(scratch)
     scratch.mkdir(parents=True)
     os.environ.setdefault(
-        "ACOS_FONT_DIR", str(MAIN_ROOT / ".cache/boot/android-34/fonts"))
-    os.environ.pop("ACOS_BOOT_DIR", None)
-    if not os.environ.get("ACOS_ART_DATA"):
-        os.environ["ACOS_ART_DATA"] = str(scratch / "art-data")
+        "RAYDO_FONT_DIR", str(MAIN_ROOT / ".cache/boot/android-34/fonts"))
+    os.environ.pop("RAYDO_BOOT_DIR", None)
+    if not os.environ.get("RAYDO_ART_DATA"):
+        os.environ["RAYDO_ART_DATA"] = str(scratch / "art-data")
     captured = {"cpu0": ab.host_cpu_times()}
-    serve = d2_warm.Serve(args.acos, scratch, engine="art",
+    serve = d2_warm.Serve(args.raydo, scratch, engine="art",
                           max_sessions=max(args.n + 2, 10))
     job = benchlib.cgroup_path(serve.proc.pid)
     sampler = None
@@ -550,9 +550,9 @@ def main(argv=None):
             artifacts=[str(scratch / "sessions")], root_pid=os.getpid())
         sampler.start()
     doc = {
-        "schema": "acos-s3-scale/1", "utc": utc(), "mode": args.mode,
+        "schema": "raydo-s3-scale/1", "utc": utc(), "mode": args.mode,
         "n": args.n, "animations": args.animations, "settle": args.settle,
-        "acos": args.acos, "binary_sha256": benchlib.sha256_file(args.acos),
+        "raydo": args.raydo, "binary_sha256": benchlib.sha256_file(args.raydo),
         "host_before": host_now(), "job_cgroup": str(job) if job else None,
         "scratch": str(scratch),
     }

@@ -2,7 +2,7 @@
 #
 # Build the W88-A React Native legacy-bridge probe DEX:
 #
-#   crates/acos-jni/tests/data/rn-bridge-probe.dex
+#   crates/raydo-jni/tests/data/rn-bridge-probe.dex
 #       the Java harness entry (`BridgeProbe`) that drives the real RN
 #       `CatalystInstanceImpl.initializeBridge` path inside the VM.
 #
@@ -21,11 +21,11 @@ ANDROID_JAR="$SDK/platforms/android-34/android.jar"
 # `addAssetPath(String)`, used by the AssetManager bundle loader). The stubs
 # are a javac classpath entry only and are never packaged: d8 resolves
 # `android.content.res.AssetManager` from `android.jar`.
-STUBS="$ROOT/crates/acos-vm/tests/java/stubs"
+STUBS="$ROOT/crates/raydo-vm/tests/java/stubs"
 CACHE_RN="$ROOT/.cache/rn-0.81.4"
 WORK="$ROOT/target/tmp/rn-bridge-probe"
-SRC="$ROOT/crates/acos-jni/tests/java/dev/acos/fixtures/rnhello/BridgeProbe.java"
-OUT="$ROOT/crates/acos-jni/tests/data/rn-bridge-probe.dex"
+SRC="$ROOT/crates/raydo-jni/tests/java/dev/acos/fixtures/rnhello/BridgeProbe.java"
+OUT="$ROOT/crates/raydo-jni/tests/data/rn-bridge-probe.dex"
 
 die() { echo "rn-bridge-probe: error: $*" >&2; exit 1; }
 log() { echo "rn-bridge-probe: $*"; }
@@ -41,7 +41,7 @@ mkdir -p "$WORK/cp" "$WORK/classes" "$WORK/dex"
 
 log "resolving dependency classpath"
 deps_rc=0
-ACOS_RN_AAR_DIR="$CACHE_RN/aar" python3 "$ROOT/tools/build/rn-hello-deps.py" \
+RAYDO_RN_AAR_DIR="$CACHE_RN/aar" python3 "$ROOT/tools/build/rn-hello-deps.py" \
     > "$WORK/deps.txt" 2>"$WORK/deps.log" || deps_rc=$?
 cat "$WORK/deps.log" >&2
 [ "$deps_rc" -eq 0 ] || die "dependency resolution left required artifacts without a file"

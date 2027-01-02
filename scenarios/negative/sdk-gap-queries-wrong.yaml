@@ -1,0 +1,25 @@
+version: 1
+name: sdk-gap-queries-wrong
+description: "NEGATIVE: wrong expected process memory, stylus, running services and telephony report must fail with ASSERTION_FAILED."
+app: fixtures/build/apps/compat-calls-probe.apk
+engine: native-preferred
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets: {memory_mib: 1024, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.compatcalls/.MainActivity
+      intent_action: dev.acos.fixtures.compatcalls.SDK_GAP_QUERIES
+      clear_state: true
+  - wait_for:
+      selector:
+        id: tasks_report
+        text: {contains: "queries "}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: tasks_report}
+      text: {exact: "queries ok memory_self=false memory_zero=true starts_empty=true stylus=true sign_cert=true sign_wrong=true uid_cert=true uid_wrong=true services_own=false services_scoped=true sim_absent=false icc_absent=true phone_listener=true"}

@@ -85,19 +85,17 @@ public final class ZygoteApp {
         say("Z3 after_preFork ms=" + (tFork - c) / 1000000L + " threads=" + threads());
         int pid = dev.acos.z1.Nat.fork();
         if (pid == 0) {
-            // ---- child: everything app-specific happens from here ----------
-            ZygoteHooks.postForkChild(0, false, false, null);
+            String isa = preInitTranslatedBridge(args);
+            ZygoteHooks.postForkChild(0, false, false, isa);
             long f1 = now();
             say("Z3 child pid=" + dev.acos.z1.Nat.getpid()
                     + " fork_to_post_fork_ms=" + (f1 - tFork) / 1000000L
                     + " threads=" + threads());
-            // A zygote never runs Runtime::StartDaemonThreads (runtime.cc:1350);
-            // the child must, or it dies inside finalization (Z1 §6.2).
             startDaemons();
             say("Z3 child pid=" + dev.acos.z1.Nat.getpid()
                     + " daemons_started_ms=" + (now() - f1) / 1000000L
                     + " threads=" + threads());
-            // The unmodified production guest entry, same argv.
+            LaunchMain.sZygoteChild = true;
             LaunchMain.main(args);
             return;
         }
@@ -235,7 +233,8 @@ public final class ZygoteApp {
             // `/dev/socket/logdw` is its session's; the log connection it
             // inherited from the keeper still points at the keeper's sink.
             z4ResetLogSink(tag);
-            ZygoteHooks.postForkChild(0, false, false, null);
+            String isa = preInitTranslatedBridge(argv);
+            ZygoteHooks.postForkChild(0, false, false, isa);
             say("ZP1 child tag=" + tag + " pgrp_rc=" + pgrp
                     + " pid_in_ns=" + dev.acos.z1.Nat.sandboxRc(7)
                     + " fork_to_sandbox_ms=" + (now() - f1) / 1000000L
@@ -252,6 +251,7 @@ public final class ZygoteApp {
             startDaemons();
             say("ZP1 child tag=" + tag + " fork_to_ready_ms=" + (now() - tFork) / 1000000L
                     + " threads=" + threads());
+            LaunchMain.sZygoteChild = true;
             LaunchMain.main(argv);
             return -1;
         }
@@ -332,7 +332,8 @@ public final class ZygoteApp {
                 // `/dev/socket/logdw` is its session's. The log connection it
                 // inherited from the keeper points at the keeper's sink.
                 z4ResetLogSink(k);
-                ZygoteHooks.postForkChild(0, false, false, null);
+                String isa = preInitTranslatedBridge(argvs[k]);
+                ZygoteHooks.postForkChild(0, false, false, isa);
                 say("Z4 child tag=" + k + " pid=" + dev.acos.z1.Nat.getpid()
                         + " fork_to_sandbox_ms=" + (now() - f1) / 1000000L
                         + " userns=" + dev.acos.z1.Nat.sandboxRc(0)
@@ -356,6 +357,7 @@ public final class ZygoteApp {
                 startDaemons();
                 say("Z4 child tag=" + k + " fork_to_ready_ms=" + (now() - tFork) / 1000000L
                         + " threads=" + threads());
+                LaunchMain.sZygoteChild = true;
                 LaunchMain.main(argvs[k]);
                 return;
             }
@@ -564,6 +566,18 @@ public final class ZygoteApp {
                 say("Z3 preload_fail class=" + n + " err=" + t);
             }
         }
+    }
+
+    private static String preInitTranslatedBridge(String[] argv) {
+        if (!"1".equals(System.getenv("ACOSLAUNCH_TRANSLATED"))) {
+            return null;
+        }
+        String pkg = argv.length > 1 && argv[1] != null ? argv[1] : "";
+        if (!pkg.isEmpty()) {
+            RenderNat.armPreInitializeBridge("/data/app-data/" + pkg);
+        }
+        String isa = System.getenv("ACOSLAUNCH_INSTRUCTION_SET");
+        return (isa == null || isa.isEmpty()) ? "arm64" : isa;
     }
 
     private static void startDaemons() {

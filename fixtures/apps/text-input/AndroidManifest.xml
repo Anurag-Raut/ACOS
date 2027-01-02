@@ -42,5 +42,20 @@
             android:name=".ResizeAutoActivity"
             android:exported="false"
             android:windowSoftInputMode="adjustResize" />
+        <activity
+            android:name=".KeyboardResizeActivity"
+            android:exported="true"
+            android:windowSoftInputMode="adjustResize|stateHidden" />
+        <activity
+            android:name=".KeyboardPanActivity"
+            android:exported="true"
+            android:windowSoftInputMode="adjustPan|stateHidden" />
+        <activity
+            android:name=".LongTextActivity"
+            android:exported="true" />
+        <activity
+            android:name=".KeyboardNothingActivity"
+            android:exported="true"
+            android:windowSoftInputMode="adjustNothing|stateHidden" />
     </application>
 </manifest>

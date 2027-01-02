@@ -1,0 +1,32 @@
+version: 1
+name: keyboard-toolbar-mode-wrong
+description: >-
+  Negative twin of keyboard-toolbar-mode: asserts the full portrait IME height
+  after selecting toolbar mode, which must fail with ASSERTION_FAILED.
+app: fixtures/build/apps/text-input.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets: {memory_mib: 1024, wall_ms: 180000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.textinput/.MainActivity
+      intent_action: dev.acos.fixtures.textinput.ACTION_KEYBOARD_RESIZE
+      clear_state: true
+  - service_ctl:
+      module: ui
+      op: set_ime_mode
+      args: {mode: toolbar}
+      expect: {ok: true, ime_height: 126}
+  - tap:
+      selector: {id: kb_field}
+  - wait_for:
+      selector: {id: kb_status, text: {contains: "ime_bottom=126"}}
+      timeout_ms: 10000
+  - assert_text:
+      selector: {id: kb_status}
+      text: {contains: "ime_bottom=883"}

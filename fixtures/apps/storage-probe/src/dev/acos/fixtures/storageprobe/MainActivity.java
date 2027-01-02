@@ -1,15 +1,20 @@
 package dev.acos.fixtures.storageprobe;
 
 import android.app.Activity;
+import android.app.DownloadManager;
+import android.content.BroadcastReceiver;
 import android.content.ContentResolver;
 import android.content.ContentValues;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.database.ContentObserver;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
+import android.os.ParcelFileDescriptor;
 import android.provider.MediaStore;
 import android.provider.Settings;
 import android.util.Log;
@@ -20,6 +25,9 @@ import android.widget.TextView;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 
 /**
@@ -38,9 +46,12 @@ public class MainActivity extends Activity {
     private static final int REQUEST_SECOND = 61;
     private static final String REPORT_NAME = "acos-report.txt";
     private static final String REPORT_BODY = "acos-shared-report\n";
+    private static final byte[] DOWNLOAD_BODY =
+            "acos-download-ok\n".getBytes(StandardCharsets.UTF_8);
 
     private TextView managerState;
     private TextView status;
+    private TextView downloadStatus;
     private String secondUri;
 
     @Override
@@ -49,6 +60,13 @@ public class MainActivity extends Activity {
         setContentView(R.layout.main);
         managerState = (TextView) findViewById(R.id.manager_state);
         status = (TextView) findViewById(R.id.status);
+        downloadStatus = (TextView) findViewById(R.id.download_status);
+        ((Button) findViewById(R.id.btn_download)).setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                startDownload();
+            }
+        });
         ((Button) findViewById(R.id.btn_roundtrip)).setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -303,6 +321,193 @@ public class MainActivity extends Activity {
         Log.i(TAG, "ACOSSTORAGE audio count=" + count + " playlists=" + playlists
                 + " observer=" + (observer ? "ok" : "error"));
         status.setText("audio count=" + count + " playlists=" + playlists + " observer=" + (observer ? "ok" : "error"));
+    }
+
+    private void startDownload() {
+        DownloadCompleteReceiver receiver = new DownloadCompleteReceiver();
+        registerReceiver(receiver,
+                new IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE),
+                Context.RECEIVER_EXPORTED);
+        new Thread(() -> downloadProbe(receiver), "download-probe").start();
+    }
+
+    private void downloadProbe(DownloadCompleteReceiver receiver) {
+        int port = 38123;
+        try {
+            ServerSocket server = new ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"));
+            port = server.getLocalPort();
+            Thread serverThread = new Thread(() -> serveDownload(server), "download-server");
+            serverThread.setDaemon(true);
+            serverThread.start();
+        } catch (Throwable t) {
+            Log.i(TAG, "ACOSDOWNLOAD server error=" + t.getClass().getSimpleName());
+        }
+        long id = -1;
+        int status = -1;
+        int reason = -1;
+        long bytes = -1;
+        long total = -1;
+        String content = "none";
+        boolean broadcast = false;
+        try {
+            DownloadManager dm = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
+            if (dm == null) {
+                throw new IllegalStateException("no download service");
+            }
+            String url = "http://127.0.0.1:" + port + "/acos-download";
+            DownloadManager.Request request = new DownloadManager.Request(Uri.parse(url));
+            request.setTitle("acos-download");
+            request.setDescription("acos-download");
+            id = dm.enqueue(request);
+            if (id < 0) {
+                throw new IllegalStateException("enqueue=" + id);
+            }
+            long deadline = System.currentTimeMillis() + 10000;
+            while (System.currentTimeMillis() < deadline) {
+                try (Cursor cursor = dm.query(new DownloadManager.Query().setFilterById(id))) {
+                    if (cursor != null && cursor.moveToFirst()) {
+                        status = cursor.getInt(cursor.getColumnIndexOrThrow(
+                                DownloadManager.COLUMN_STATUS));
+                        reason = cursor.getInt(cursor.getColumnIndexOrThrow(
+                                DownloadManager.COLUMN_REASON));
+                        bytes = cursor.getLong(cursor.getColumnIndexOrThrow(
+                                DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR));
+                        total = cursor.getLong(cursor.getColumnIndexOrThrow(
+                                DownloadManager.COLUMN_TOTAL_SIZE_BYTES));
+                    }
+                }
+                if (status == DownloadManager.STATUS_SUCCESSFUL
+                        || status == DownloadManager.STATUS_FAILED
+                        || status == DownloadManager.STATUS_PAUSED) {
+                    break;
+                }
+                Thread.sleep(50);
+            }
+            if (status == DownloadManager.STATUS_PAUSED
+                    || status == DownloadManager.STATUS_PENDING) {
+                Thread.sleep(500);
+                try (Cursor cursor = dm.query(new DownloadManager.Query().setFilterById(id))) {
+                    if (cursor != null && cursor.moveToFirst()) {
+                        status = cursor.getInt(cursor.getColumnIndexOrThrow(
+                                DownloadManager.COLUMN_STATUS));
+                        reason = cursor.getInt(cursor.getColumnIndexOrThrow(
+                                DownloadManager.COLUMN_REASON));
+                        bytes = cursor.getLong(cursor.getColumnIndexOrThrow(
+                                DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR));
+                        total = cursor.getLong(cursor.getColumnIndexOrThrow(
+                                DownloadManager.COLUMN_TOTAL_SIZE_BYTES));
+                    }
+                }
+                broadcast = receiver.completedId == id;
+                try (ParcelFileDescriptor fd = dm.openDownloadedFile(id)) {
+                    if (fd == null) {
+                        content = "fd=null";
+                    } else {
+                        try (InputStream in = new ParcelFileDescriptor.AutoCloseInputStream(fd)) {
+                            content = new String(readAll(in), StandardCharsets.UTF_8).trim();
+                        }
+                    }
+                } catch (java.io.FileNotFoundException e) {
+                    content = "fnf";
+                } catch (Throwable t) {
+                    content = "error:" + t.getClass().getSimpleName();
+                }
+            }
+            if (status == DownloadManager.STATUS_SUCCESSFUL) {
+                long broadcastDeadline = System.currentTimeMillis() + 5000;
+                while (receiver.completedId != id && System.currentTimeMillis() < broadcastDeadline) {
+                    Thread.sleep(25);
+                }
+                broadcast = receiver.completedId == id;
+                try (Cursor cursor = dm.query(new DownloadManager.Query().setFilterById(id))) {
+                    if (cursor != null && cursor.moveToFirst()) {
+                        status = cursor.getInt(cursor.getColumnIndexOrThrow(
+                                DownloadManager.COLUMN_STATUS));
+                        reason = cursor.getInt(cursor.getColumnIndexOrThrow(
+                                DownloadManager.COLUMN_REASON));
+                        bytes = cursor.getLong(cursor.getColumnIndexOrThrow(
+                                DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR));
+                        total = cursor.getLong(cursor.getColumnIndexOrThrow(
+                                DownloadManager.COLUMN_TOTAL_SIZE_BYTES));
+                    }
+                }
+                try (ParcelFileDescriptor fd = dm.openDownloadedFile(id)) {
+                    if (fd == null) {
+                        content = "fd=null";
+                    } else {
+                        try (InputStream in = new ParcelFileDescriptor.AutoCloseInputStream(fd)) {
+                            content = new String(readAll(in), StandardCharsets.UTF_8).trim();
+                        }
+                    }
+                } catch (Throwable t) {
+                    content = "error:" + t.getClass().getSimpleName();
+                }
+            }
+            String result = "download status=" + status + " reason=" + reason
+                    + " bytes=" + bytes + " total=" + total
+                    + " broadcast=" + broadcast + " content=" + content;
+            Log.i(TAG, "ACOSDOWNLOAD result id=" + id
+                    + " status=" + status + " reason=" + reason
+                    + " bytes=" + bytes + " total=" + total
+                    + " broadcast=" + broadcast + " content=" + content);
+            runOnUiThread(() -> downloadStatus.setText(result));
+        } catch (Throwable t) {
+            Log.i(TAG, "ACOSDOWNLOAD error=" + t.getClass().getName() + ":" + t.getMessage());
+            runOnUiThread(() -> downloadStatus.setText(
+                    "download error=" + t.getClass().getSimpleName()));
+        } finally {
+            try {
+                unregisterReceiver(receiver);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private void serveDownload(ServerSocket server) {
+        try (ServerSocket ignored = server) {
+            server.setSoTimeout(20000);
+            try (Socket socket = server.accept()) {
+                socket.setSoTimeout(5000);
+                InputStream in = socket.getInputStream();
+                ByteArrayOutputStream head = new ByteArrayOutputStream();
+                while (true) {
+                    int value = in.read();
+                    if (value == -1) {
+                        break;
+                    }
+                    head.write(value);
+                    byte[] tail = head.toByteArray();
+                    int len = tail.length;
+                    if (len >= 4 && tail[len - 4] == '\r' && tail[len - 3] == '\n'
+                            && tail[len - 2] == '\r' && tail[len - 1] == '\n') {
+                        break;
+                    }
+                }
+                OutputStream out = socket.getOutputStream();
+                String header = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: "
+                        + DOWNLOAD_BODY.length + "\r\nConnection: close\r\n\r\n";
+                out.write(header.getBytes(StandardCharsets.US_ASCII));
+                // DownloadProvider stores the size 0 when the first download of its
+                // process ends before its close listener thread runs.
+                Thread.sleep(100);
+                out.write(DOWNLOAD_BODY);
+                out.flush();
+            }
+        } catch (Throwable t) {
+            Log.i(TAG, "ACOSDOWNLOAD server error=" + t.getClass().getSimpleName());
+        }
+    }
+
+    private static final class DownloadCompleteReceiver extends BroadcastReceiver {
+        volatile long completedId = -1;
+
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            long id = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1);
+            if (id >= 0) {
+                completedId = id;
+            }
+        }
     }
 
     private static byte[] readAll(InputStream in) throws Exception {

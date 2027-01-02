@@ -1,0 +1,50 @@
+version: 1
+name: webview-file-chooser-wrong
+description: >-
+  Wrong twin of webview-file-chooser: cancelling the file chooser must not deliver a selected file.
+app: fixtures/build/apps/webview-api-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets:
+  memory_mib: 768
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.webviewapi/.MainActivity
+      extras: {arm: filechooser}
+      clear_state: true
+  - wait_for:
+      selector: {text: {contains: "chooser ready"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Pick Single"}}
+  - wait_for:
+      selector: {text: {contains: "single content-note.txt"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Pick Multi"}}
+  - wait_for:
+      selector: {text: {contains: "multi content-note.txt"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Pick Cancel"}}
+  - assert_text:
+      selector: {text: {contains: "cancel "}}
+      text: {contains: "cancel-changed"}
+      timeout_ms: 8000

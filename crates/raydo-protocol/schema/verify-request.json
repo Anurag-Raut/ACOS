@@ -1,0 +1,383 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
+  "definitions": {
+    "DisplaySpec": {
+      "description": "The display a session renders to.\n\n`none` is headless: capture/observe must return `NO_DISPLAY` instead of silently allocating a surface.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "No display at all (headless logic/storage tests).",
+          "properties": {
+            "mode": {
+              "enum": [
+                "none"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "mode"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Offscreen software surface with an explicit size and density.",
+          "properties": {
+            "density_dpi": {
+              "description": "Density in dots per inch (for example 420).",
+              "format": "uint32",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "height": {
+              "description": "Height in pixels.",
+              "format": "uint32",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "mode": {
+              "enum": [
+                "offscreen"
+              ],
+              "type": "string"
+            },
+            "width": {
+              "description": "Width in pixels.",
+              "format": "uint32",
+              "minimum": 0.0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "density_dpi",
+            "height",
+            "mode",
+            "width"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Fidelity": {
+      "description": "How faithful the execution behind a result is.\n\n* `static-analysis` — host parsing only. Proves nothing about runtime behaviour. * `jvm-reference` — host OpenJDK. Proves pure-Java semantics only; never Android/ART/framework/JNI/rendering behaviour. * `native-runtime` — executed by Raydo itself (its Rust VM/loader/renderer). This is **not** validated against ART unless `validated_against` says so. * `art-reference` — real ART on a reference Android image. Authoritative for Android framework behaviour at the stated API/ABI. * `physical-device` — a real device/OEM target. * `simulated` — a mock/stub path. A simulated success is not an Android success. * `n/a` — a **meta** reply: a tool that reports on Raydo itself (`raydo_help`, `raydo_capabilities`, `raydo_doctor`). It says nothing about app behaviour, so labelling it `static-analysis` would imply the reply was derived from the APK. `n/a` never satisfies a fidelity requirement and is never a pass.",
+      "oneOf": [
+        {
+          "description": "Static host analysis only.",
+          "enum": [
+            "static-analysis"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Host JVM (weak oracle; never Android-verified).",
+          "enum": [
+            "jvm-reference"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Raydo native execution; not ART-validated by itself.",
+          "enum": [
+            "native-runtime"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Real ART reference capture/execution.",
+          "enum": [
+            "art-reference"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Physical device/OEM target.",
+          "enum": [
+            "physical-device"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Mocked/simulated behaviour.",
+          "enum": [
+            "simulated"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Not applicable: a meta reply about Raydo itself (help/capabilities/doctor).",
+          "enum": [
+            "n/a"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "IsolationLevel": {
+      "description": "How independent a session is from other sessions.\n\nThe levels are ordered from cheapest/weakest to strongest. A claim of data independence is only allowed at `sandbox` and above, and only when the engine actually implements the guarantees (see `docs/AGENT_API.md`).",
+      "oneOf": [
+        {
+          "description": "Another activity/task in a shared process and shared app data. No isolation.",
+          "enum": [
+            "shared-task"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Separate process, potentially the same package/storage identity.",
+          "enum": [
+            "process"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Separate process/UID/credentials/mount namespace and app data.",
+          "enum": [
+            "sandbox"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Fully separate engine instance (strongest short of a VM).",
+          "enum": [
+            "core"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Sandboxed full Android/backend for untrusted or device-level fidelity.",
+          "enum": [
+            "vm"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "RequestBase": {
+      "additionalProperties": false,
+      "description": "Identity fields present on every request.",
+      "properties": {
+        "budget": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ResourceBudget"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Hard resource budget."
+        },
+        "capabilities": {
+          "description": "Capabilities the request needs.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "cause_id": {
+          "description": "The cause of the last known frame, when relevant.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "display": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/DisplaySpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Requested display (for `run`; reported everywhere)."
+        },
+        "frame_seq": {
+          "description": "The last frame sequence the client has seen, when relevant.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "isolation": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/IsolationLevel"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Requested isolation level (for `run`/`verify`; reported everywhere)."
+        },
+        "request_id": {
+          "description": "Client-chosen request id, echoed in the envelope and used as the frame `cause_id` for actions that produce a frame.",
+          "type": "string"
+        },
+        "session_id": {
+          "description": "Session the request targets (absent for session-creating commands).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "request_id"
+      ],
+      "type": "object"
+    },
+    "ResourceBudget": {
+      "additionalProperties": false,
+      "description": "Hard resource budgets for one request or one scenario.\n\nEvery field is opt-in; `None` means \"use the engine default\". The engine must return `RESOURCE_LIMIT`/`TIMEOUT` when a budget is exhausted instead of silently exceeding it.",
+      "properties": {
+        "cpu_ms": {
+          "description": "Maximum CPU time, in milliseconds.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "memory_mib": {
+          "description": "Maximum resident memory attributable to this request/session, in MiB.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "wall_ms": {
+          "description": "Maximum wall-clock time, in milliseconds.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "VerifyEngine": {
+      "description": "The execution engine `verify` runs on.\n\nOne vocabulary, three front doors: `art` (real ART, or recorded ART evidence with `--reference`) and `rust-vm` (the frozen Rust VM) are the words the `--engine` flag, this schema and the scenario YAML `engine:` field all use.\n\nThe scenario field records the engine a scenario was *written for*; it does not select one — the request's `engine` (CLI `--engine`, MCP `engine`) stays authoritative, and a disagreement is reported as `SCENARIO_ENGINE_MISMATCH` in the verdict's `provenance.warnings[]` rather than silently changing the engine. The pre-v0.3 spellings are accepted as aliases (`native-preferred`/`native-only` -> `rust-vm`, `reference-only` -> `art`) with a warning that names the current word.",
+      "oneOf": [
+        {
+          "description": "Real Google ART through an `raydo-art` guest (the default).",
+          "enum": [
+            "art"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The frozen Rust VM / native runtime (diagnostics; never silently chosen).",
+          "enum": [
+            "rust-vm"
+          ],
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "description": "`verify`: run an APK + scenario and produce artifacts.",
+  "properties": {
+    "animations": {
+      "description": "REL3A: framework animation scales for the ART session (`on`/`off`).\n\nThe same option `raydo verify --animations` has. `off` sets Android's three animation scales to 0 for functional checks; it is never for animation/transition testing, and it cannot make an app that animates in its own code (React Native `Animated`, a custom `ValueAnimator`) stop - use a `settle: content` step for that. Overrides a scenario's top-level `animations`. Launch-time only; the Rust VM has no framework animators and refuses `off`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "apk": {
+      "description": "APK path (overrides the scenario `app` when set); may also be a `.apks`/`.xapk`/`.apkm` archive or APK directory.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "artifacts": {
+      "description": "Artifacts output directory.\n\nA run owns its directory: a non-empty directory written by another run is refused with `INVALID_ARGUMENT` naming the previous run id, unless [`VerifyRequest::overwrite`] is set.",
+      "type": "string"
+    },
+    "base": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/RequestBase"
+        }
+      ],
+      "description": "Identity fields."
+    },
+    "engine": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/VerifyEngine"
+        }
+      ],
+      "default": "art",
+      "description": "Execution engine: `art` (the default: real ART) or `rust-vm` (the frozen Rust VM).\n\nThe default is `art`, qualified by one rule: a request that sets `reference` and omits `engine` replays recorded ART evidence with the `rust-vm` side, because `--reference` is replay, not live ART execution. An explicit `engine: art` together with `reference` is refused (`INVALID_ARGUMENT`), never silently reinterpreted."
+    },
+    "flags": {
+      "default": [],
+      "description": "Deterministic `NAME=VALUE` flags recorded in the reproducer (`repro.json`'s `flags` and the `--flag` lines of `repro.sh`).\n\nA flag is metadata, not a command-line option: it must be `NAME=VALUE` with a name matching `[A-Za-z][A-Za-z0-9_.-]*` and a non-empty value, so a value can never be read as another option. A malformed flag is `INVALID_ARGUMENT` (`details.index` names it).",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "native": {
+      "default": false,
+      "description": "REL3A: enable the APK's `lib/<abi>/` natives under confinement (the same option `raydo verify --native` has). The confinement is entered before the session worker (and therefore before guest code) starts.",
+      "type": "boolean"
+    },
+    "overwrite": {
+      "default": false,
+      "description": "Replace artifacts left by another run in `artifacts` (`--overwrite`).\n\nOff by default: two runs never interleave evidence in one directory, so a stale frame can never be mistaken for this run's.",
+      "type": "boolean"
+    },
+    "reference": {
+      "description": "Optional art-reference directory to compare against.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "required_fidelity": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/Fidelity"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Minimum fidelity the verdict must achieve."
+    },
+    "scenario": {
+      "description": "Scenario path.",
+      "type": "string"
+    },
+    "splits": {
+      "description": "Optional split APK paths belonging to the same package as `apk` (overrides scenario `splits` when set).",
+      "items": {
+        "type": "string"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "artifacts",
+    "base",
+    "scenario"
+  ],
+  "title": "VerifyRequest",
+  "type": "object"
+}

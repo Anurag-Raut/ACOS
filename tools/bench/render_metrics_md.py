@@ -97,13 +97,13 @@ def render_markdown(report, version):
     comp_rows, comp_summary = comparison_rows(report)
     overall = report.get("overall_verdict") or comp_summary.get("overall_verdict") or "INCONCLUSIVE"
     lines = []
-    lines.append("# ACOS v%s — metrics snapshot" % version)
+    lines.append("# Raydo v%s — metrics snapshot" % version)
     lines.append("")
     lines.append("- **Release:** `v%s` (workspace version `%s`, commit `%s`, branch `%s`, tier `%s`)."
-                 % (version, report.get("acos_version") or "-", report.get("commit") or "-",
+                 % (version, report.get("raydo_version") or "-", report.get("commit") or "-",
                     report.get("branch") or "-", report.get("tier") or "-"))
     lines.append("- **Generated:** %s by `tools/bench/render_metrics_md.py` from "
-                 "`acos-metrics-report/1` JSON; raw artifacts `%s` (local only, not tracked)."
+                 "`raydo-metrics-report/1` JSON; raw artifacts `%s` (local only, not tracked)."
                  % (report.get("utc") or "-", report.get("artifacts") or "-"))
     host_gate = report.get("host_gate") or {}
     isolation = host_gate.get("isolation") or report.get("isolation") or {}
@@ -159,8 +159,8 @@ def render_markdown(report, version):
         baseline = comp_summary.get("baseline") or {}
         candidate = comp_summary.get("candidate") or {}
         lines.append("Baseline `%s` (%s) vs candidate `%s` (%s)."
-                     % (baseline.get("commit") or "-", baseline.get("acos_version") or "-",
-                        candidate.get("commit") or "-", candidate.get("acos_version") or "-"))
+                     % (baseline.get("commit") or "-", baseline.get("raydo_version") or "-",
+                        candidate.get("commit") or "-", candidate.get("raydo_version") or "-"))
         lines.append("")
         lines.append("| Metric | Baseline | Candidate | Delta | Delta % | Verdict | Reason |")
         lines.append("|---|---:|---:|---:|---:|---|---|")
@@ -412,7 +412,7 @@ def update_readme_text(text, version, report):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Render metrics markdown from acos-metrics-report/1")
+    parser = argparse.ArgumentParser(description="Render metrics markdown from raydo-metrics-report/1")
     parser.add_argument("--report", required=True)
     parser.add_argument("--version", required=True)
     parser.add_argument("--out")

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""capture-device-reference.py — physical-device reference capture for ACOS.
+"""capture-device-reference.py — physical-device reference capture for Raydo.
 
-Drives the ACOS fixture scenarios in ``scenarios/<app>.yaml`` on a connected
+Drives the Raydo fixture scenarios in ``scenarios/<app>.yaml`` on a connected
 physical Android device through the ``agent-device`` CLI and records, per
 scenario step, a screenshot, the agent-device UI snapshot tree and a logcat
 excerpt filtered to the app's process.
@@ -9,7 +9,7 @@ excerpt filtered to the app's process.
 This script is the engine behind ``tools/oracle/capture-device-reference.sh``.
 It is deliberately conservative about the device:
 
-  * it only installs/uninstalls the four ACOS fixture packages,
+  * it only installs/uninstalls the four Raydo fixture packages,
   * it clears only the fixture app's own data (``pm clear``),
   * it never changes accounts, security, connectivity or lock state,
   * orientation is driven by ``agent-device orientation`` and restored with
@@ -407,8 +407,8 @@ class AppCapture:
         self.pkg = activity.split("/")[0]
         # log tag is the stable filter across process recreations; derived from
         # the fixture's source tag via the app name mapping below.
-        self.tag = {"counter": "AcosCounter", "todo-list": "AcosTodo",
-                    "multi-activity": "AcosMulti", "form-validation": "AcosForm"}.get(self.app)
+        self.tag = {"counter": "RaydoCounter", "todo-list": "RaydoTodo",
+                    "multi-activity": "RaydoMulti", "form-validation": "RaydoForm"}.get(self.app)
 
         manifest = {
             "tier": "physical-device",
@@ -573,7 +573,7 @@ def load_emu_nodes(emu_dir):
 
 def write_comparison(out_root, apps, manifests, emu_ref_root):
     lines = []
-    lines.append("# ACOS physical-device vs ART-reference comparison\n")
+    lines.append("# Raydo physical-device vs ART-reference comparison\n")
     lines.append(
         "**Tier: `physical-device`.** This table compares the final state captured "
         "from the physical phone (`moto g35 5G`, Android 15 / API 35, 1080x2400 @ "
@@ -732,7 +732,7 @@ def write_comparison(out_root, apps, manifests, emu_ref_root):
 # main
 # ---------------------------------------------------------------------------
 def write_device_md(out_root, facts, serial_hash):
-    md = f"""# ACOS physical-device reference device
+    md = f"""# Raydo physical-device reference device
 
 Captured with `tools/oracle/capture-device-reference.sh`.
 
@@ -762,7 +762,7 @@ expected fidelity difference, not a regression.
 
 ## Safety notes
 
-* Only the four ACOS fixture packages (`dev.acos.fixtures.counter`,
+* Only the four Raydo fixture packages (`dev.acos.fixtures.counter`,
   `dev.acos.fixtures.todolist`, `dev.acos.fixtures.multiactivity`,
   `dev.acos.fixtures.formvalidation`) were installed, driven and uninstalled.
 * No account, security, connectivity or lock-screen setting was changed.

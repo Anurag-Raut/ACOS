@@ -1,0 +1,74 @@
+version: 1
+name: media-projection-playback-capture
+description: >-
+  MediaProjection playback capture: an AudioRecord registered through an
+  AudioPlaybackCaptureConfiguration records the 440 Hz stereo USAGE_MEDIA
+  AudioTrack as a mono 48 kHz stream and releases its audio policy.
+app: fixtures/build/apps/media-projection-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities: [ui.offscreen, ui.text, input]
+services:
+  - id: core
+    profile: real
+  - id: system.media-projection
+    profile: real
+  - id: system.permissions
+    profile: real
+  - id: media.playback
+    profile: real
+expectation: pass
+budgets: {memory_mib: 1536, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.mediaprojectionprobe/.MainActivity
+      extras:
+        fgs: true
+      clear_state: true
+  - assert_log:
+      tag: AcosMpFgs
+      patterns: ['^started type=32$']
+      timeout_ms: 20000
+  - service_ctl:
+      module: system.permissions
+      op: grant
+      args: {permission: "android.permission.RECORD_AUDIO"}
+      expect: {ok: true}
+  - tap:
+      selector: {id: record_playback}
+      settle: content
+      settle_timeout_ms: 10000
+  - wait_for:
+      selector: {id: media_projection_start}
+      timeout_ms: 20000
+      settle: content
+  - tap:
+      selector: {id: media_projection_start}
+      settle: content
+      settle_timeout_ms: 15000
+  - wait_for:
+      selector: {id: status, text: {regex: "AUDIOCAP ok frames=[1-9][0-9]+ tone=true"}}
+      timeout_ms: 15000
+      settle: content
+  - assert_log:
+      tag: AcosMpProbe
+      patterns:
+        - '^AUDIOCAP start$'
+        - '^AUDIOCAP record state=1 .*$'
+        - '^AUDIOCAP track state=1 playing=true$'
+        - '^AUDIOCAP state=1 sr=48000 ch=1 frames=[1-9][0-9]+ dur_ms=[1-9][0-9]+ rms=[1-9][0-9]+\.?[0-9]* peak=[1-9][0-9]+ amp440=[1-9][0-9]+\.?[0-9]* ratio=[0-2]\.[0-9]+ tone=true errors=0$'
+        - '^AUDIOCAP done$'
+      timeout_ms: 10000
+  - service_ctl:
+      module: media.playback
+      op: status
+      args: {}
+      expect:
+        ok: true
+        value:
+          microphone:
+            active_records: 0
+  - assert_no_crash: {}

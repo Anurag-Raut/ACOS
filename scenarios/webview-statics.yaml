@@ -53,7 +53,7 @@ steps:
       timeout_ms: 12000
   - assert_text:
       selector: {id: status}
-      text: {contains: "safeBrowsing whitelist=false"}
+      text: {contains: "safeBrowsing whitelist=true"}
       timeout_ms: 12000
   - assert_text:
       selector: {id: status}

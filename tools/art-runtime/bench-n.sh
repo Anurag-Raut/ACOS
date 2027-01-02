@@ -5,13 +5,13 @@
 #   tools/art-runtime/bench-n.sh <art|vm> <N> [--reps R] [--out DIR] [--sample-ms MS]
 #
 # Engines
-#   art  Real ART route: `acos-art render-app --apk fixtures/build/apps/counter.apk`
+#   art  Real ART route: `raydo-art render-app --apk fixtures/build/apps/counter.apk`
 #        (one-shot). Each agent gets its own seeded --data dir (copied from
 #        .cache/art/data, sockets excluded) so concurrent runs do not share /data.
 #        Verified = render outcome "ok" AND tools/probes/art-render-app-compare.py exit 0
 #        (full-frame SSIM >= 0.99 and every structural node exact).
-#   vm   Rust VM route: `acos verify --engine rust-vm --scenario scenarios/v1-counter.yaml`
-#        (counter.apk, 13 scenario steps). Each agent gets its own ACOS_SESSION_ROOT.
+#   vm   Rust VM route: `raydo verify --engine rust-vm --scenario scenarios/v1-counter.yaml`
+#        (counter.apk, 13 scenario steps). Each agent gets its own RAYDO_SESSION_ROOT.
 #        Verified = verdict "pass" in the --json envelope.
 #
 # Every agent process is started through tools/guard/guarded.sh --mem 4G --time 300, so a
@@ -40,11 +40,11 @@
 #   summary.json                    all reps + medians
 #
 # Host disk (W48): before the cohorts the free space on the output filesystem
-# must be >= ACOS_BENCH_MIN_FREE_GB (default 40); otherwise the script exits 6
+# must be >= RAYDO_BENCH_MIN_FREE_GB (default 40); otherwise the script exits 6
 # with a `HOST_DISK_FULL:` message. After each rep's summary.json is written its
 # bulky per-agent artifacts (out/ frames+trees, the seeded data/, session roots,
 # PNGs) are deleted; summary.json, samples.jsonl, compare.json and the per-agent
-# stdout/stderr/rc/wall stay. ACOS_BENCH_KEEP_ARTIFACTS=1 disables the pruning.
+# stdout/stderr/rc/wall stay. RAYDO_BENCH_KEEP_ARTIFACTS=1 disables the pruning.
 #
 # Scratch lives under .cache/ (never /tmp).
 
@@ -83,8 +83,8 @@ STAMP="$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$OUT"
 
 # ---- W48: host disk preflight + per-rep pruning --------------------------
-ACOS_BENCH_MIN_FREE_GB="${ACOS_BENCH_MIN_FREE_GB:-40}"
-ACOS_BENCH_KEEP_ARTIFACTS="${ACOS_BENCH_KEEP_ARTIFACTS:-0}"
+RAYDO_BENCH_MIN_FREE_GB="${RAYDO_BENCH_MIN_FREE_GB:-40}"
+RAYDO_BENCH_KEEP_ARTIFACTS="${RAYDO_BENCH_KEEP_ARTIFACTS:-0}"
 
 disk_preflight() {
     local avail
@@ -93,13 +93,13 @@ disk_preflight() {
         echo "bench-n: warning: free space on $OUT is unreadable; continuing" >&2
         return 0
     fi
-    if [ "$avail" -lt "$ACOS_BENCH_MIN_FREE_GB" ]; then
+    if [ "$avail" -lt "$RAYDO_BENCH_MIN_FREE_GB" ]; then
         echo "HOST_DISK_FULL: bench-n refuses to run: ${avail} GiB free on the filesystem holding" >&2
-        echo "  $OUT, below ACOS_BENCH_MIN_FREE_GB=${ACOS_BENCH_MIN_FREE_GB} GiB." >&2
-        echo "  Free space (or lower ACOS_BENCH_MIN_FREE_GB deliberately) and retry." >&2
+        echo "  $OUT, below RAYDO_BENCH_MIN_FREE_GB=${RAYDO_BENCH_MIN_FREE_GB} GiB." >&2
+        echo "  Free space (or lower RAYDO_BENCH_MIN_FREE_GB deliberately) and retry." >&2
         return 1
     fi
-    echo "bench-n: disk preflight ok: ${avail} GiB free on $OUT (>= ${ACOS_BENCH_MIN_FREE_GB} GiB)"
+    echo "bench-n: disk preflight ok: ${avail} GiB free on $OUT (>= ${RAYDO_BENCH_MIN_FREE_GB} GiB)"
 }
 
 dir_kib() { du -sk "$1" 2>/dev/null | awk '{print $1}'; }
@@ -108,8 +108,8 @@ dir_kib() { du -sk "$1" 2>/dev/null | awk '{print $1}'; }
 # the bulky part (frames + seeded /data), the JSON row is the evidence.
 prune_rep() {
     local dir="$1" before after
-    if [ "${ACOS_BENCH_KEEP_ARTIFACTS}" = "1" ]; then
-        echo "bench-n: keeping artifacts in $dir (ACOS_BENCH_KEEP_ARTIFACTS=1)"
+    if [ "${RAYDO_BENCH_KEEP_ARTIFACTS}" = "1" ]; then
+        echo "bench-n: keeping artifacts in $dir (RAYDO_BENCH_KEEP_ARTIFACTS=1)"
         return 0
     fi
     [ -d "$dir" ] || return 0
@@ -128,11 +128,11 @@ prune_rep() {
     else
         freed="${freed_kib} KiB"
     fi
-    echo "bench-n: pruned $dir: ${freed} freed (kept summary/verdict JSON; ACOS_BENCH_KEEP_ARTIFACTS=1 disables)"
+    echo "bench-n: pruned $dir: ${freed} freed (kept summary/verdict JSON; RAYDO_BENCH_KEEP_ARTIFACTS=1 disables)"
 }
 
-ART_BIN="$ROOT/target/release/acos-art"
-VM_BIN="$ROOT/target/release/acos"
+ART_BIN="$ROOT/target/release/raydo-art"
+VM_BIN="$ROOT/target/release/raydo"
 ART_APK="fixtures/build/apps/counter.apk"
 VM_SCENARIO="scenarios/v1-counter.yaml"
 ART_SEED="$ROOT/.cache/art/data"
@@ -181,7 +181,7 @@ except Exception:
             [ $? -eq 0 ] && verified=1
         fi
     else
-        ACOS_SESSION_ROOT="$a/session-root" tools/guard/guarded.sh --mem 4G --time 300 -- \
+        RAYDO_SESSION_ROOT="$a/session-root" tools/guard/guarded.sh --mem 4G --time 300 -- \
             "$VM_BIN" verify --scenario "$VM_SCENARIO" --apk "$ART_APK" \
             --engine rust-vm --artifacts "$a/artifacts" --json \
             >"$a/stdout.json" 2>"$a/stderr.txt"
@@ -300,8 +300,8 @@ sys.path.insert(0, os.path.join(sys.argv[6], "tools", "bench"))
 import benchlib
 # W29: every result row carries the build profile + full binary sha256.
 profile = "release"
-binaries = [os.path.join(sys.argv[6], "target/release/acos-art"),
-            os.path.join(sys.argv[6], "target/release/acos")]
+binaries = [os.path.join(sys.argv[6], "target/release/raydo-art"),
+            os.path.join(sys.argv[6], "target/release/raydo")]
 bin_stamp = [benchlib.binary_provenance(b, profile) for b in binaries]
 d, n, t0, t1, engine = sys.argv[1], int(sys.argv[2]), float(sys.argv[3]), float(sys.argv[4]), sys.argv[5]
 t0, t1 = float(t0), float(t1)
@@ -387,8 +387,8 @@ summary = {
     "reps": len(reps),
     "provenance": benchlib.provenance(
         root,
-        [os.path.join(root, "target/release/acos"),
-         os.path.join(root, "target/release/acos-art")],
+        [os.path.join(root, "target/release/raydo"),
+         os.path.join(root, "target/release/raydo-art")],
         profile="release",
         gate=benchlib.host_gate(root, check_lock=False),
         engine=reps[0]["engine"] if reps else None),

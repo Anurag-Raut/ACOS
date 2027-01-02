@@ -1,0 +1,876 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "ArtifactIssue": {
+      "description": "One artifact-validation problem.",
+      "properties": {
+        "code": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/ErrorCode"
+            }
+          ],
+          "description": "Stable code (`ARTIFACTS_INVALID` today)."
+        },
+        "message": {
+          "description": "What is wrong.",
+          "type": "string"
+        },
+        "path": {
+          "description": "Path of the offending artifact.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "message",
+        "path"
+      ],
+      "type": "object"
+    },
+    "ErrorCode": {
+      "description": "A stable, machine-readable Raydo error code.\n\nThe serde representation is the exact `SCREAMING_SNAKE_CASE` string that agents branch on. Codes are additive: a code is never renamed or re-used for a different meaning.",
+      "oneOf": [
+        {
+          "description": "The native engine lacks a required `android.*` API or behaviour.",
+          "enum": [
+            "UNSUPPORTED_ANDROID_API"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The native engine lacks a required Java/library API.",
+          "enum": [
+            "UNSUPPORTED_JAVA_API"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A Dalvik opcode or bytecode feature is not implemented.",
+          "enum": [
+            "UNSUPPORTED_BYTECODE"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A required native (ELF/Bionic/JNI) symbol is not implemented.",
+          "enum": [
+            "UNSUPPORTED_NATIVE_SYMBOL"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The behaviour needs a real device, OEM service or hardware target.",
+          "enum": [
+            "NEEDS_REAL_DEVICE"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The app requires licensed Google Mobile Services.",
+          "enum": [
+            "REQUIRES_GMS"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The APK/native library ABI is not supported by this engine.",
+          "enum": [
+            "WRONG_ABI"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The APK ships native code, but none for the host ABI (names the available ABIs).",
+          "enum": [
+            "UNSUPPORTED_ABI"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A real module's declared system app APK is not staged on the host.",
+          "enum": [
+            "SYSTEM_APK_MISSING"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The requested configuration cannot be honoured by this launch path.",
+          "enum": [
+            "UNSUPPORTED_CONFIGURATION"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Capture/observe was requested on a headless session.",
+          "enum": [
+            "NO_DISPLAY"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Text/semantics were requested but the chosen route cannot provide them.",
+          "enum": [
+            "NO_TEXT"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A native relocation kind is not implemented by the loader.",
+          "enum": [
+            "UNSUPPORTED_RELOCATION"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The renderer hit an operation it cannot draw faithfully.",
+          "enum": [
+            "RENDER_UNSUPPORTED_OP"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The requested backend does not exist in this build.",
+          "enum": [
+            "UNSUPPORTED_BACKEND"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The APK is not structurally a React Native APK (no RN/Hermes runtime or no JS bundle).",
+          "enum": [
+            "UNSUPPORTED_RN"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A React Native session failed before the bridge mounted.",
+          "enum": [
+            "UNSUPPORTED_RN_SETUP"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The React Native Java driver failed to mount or drive the bridge.",
+          "enum": [
+            "UNSUPPORTED_RN_DRIVER"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "React Native bridge has no native view managers, so it cannot produce a pixel frame (`observe --frame`).",
+          "enum": [
+            "UNSUPPORTED_RN_NO_RENDERER"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Key input is not wired through the React Native bridge.",
+          "enum": [
+            "UNSUPPORTED_RN_KEY"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Text input is not wired through the React Native bridge.",
+          "enum": [
+            "UNSUPPORTED_RN_TEXT"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A `tap --text`/`--testID` selector matched no node in the RN tree.",
+          "enum": [
+            "UNSUPPORTED_RN_NO_TARGET"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "No frame satisfying the request (freshness / sequencing) exists.",
+          "enum": [
+            "NO_FRESH_FRAME"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The window exists but the app's own content never mounted: after the content budget the launch frame is still the bare window skeleton (no app text, no mounted view of the app's own). Reason `placeholder-content`; always a `blocked`, never a pass (FB2).",
+          "enum": [
+            "PLACEHOLDER_CONTENT"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Evidence cannot be tied to the required fidelity level.",
+          "enum": [
+            "UNVERIFIED_FIDELITY"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The input is not a readable zip/APK container.",
+          "enum": [
+            "APK_NOT_ZIP"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The container is a zip but has no `AndroidManifest.xml`.",
+          "enum": [
+            "APK_NO_MANIFEST"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "I/O failure while reading the APK from disk.",
+          "enum": [
+            "APK_IO"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A zip entry could not be read or decompressed.",
+          "enum": [
+            "APK_ENTRY"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The APK Signing Block is present but malformed.",
+          "enum": [
+            "APK_SIGNING_MALFORMED"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The binary `AndroidManifest.xml` (AXML) is malformed.",
+          "enum": [
+            "AXML_MALFORMED"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The `resources.arsc` resource table is malformed.",
+          "enum": [
+            "ARSC_MALFORMED"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The base APK requires splits that were not provided.",
+          "enum": [
+            "INSTALL_FAILED_MISSING_SPLIT"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The split APK set is structurally invalid (missing/multiple base, duplicate split name, cycle, or missing dependency).",
+          "enum": [
+            "APK_SPLIT_INVALID"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A split APK's package name or version code does not match the base APK.",
+          "enum": [
+            "APK_SPLIT_MISMATCH"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A split APK's signing certificate does not match the base APK.",
+          "enum": [
+            "APK_SPLIT_SIGNER_MISMATCH"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A split archive exceeds the entry count, per-entry size, or total extracted size limit.",
+          "enum": [
+            "APK_ARCHIVE_LIMIT"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A split archive contains an unsafe path (path traversal, absolute path, or symlink).",
+          "enum": [
+            "APK_ARCHIVE_UNSAFE"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A directory or archive contains an ambiguous set of APK packages.",
+          "enum": [
+            "APK_SPLIT_AMBIGUOUS"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "DEX magic is not `dex\\n`.",
+          "enum": [
+            "DEX_BAD_MAGIC"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "DEX version is not supported.",
+          "enum": [
+            "DEX_UNSUPPORTED_VERSION"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "DEX Adler-32 checksum does not match.",
+          "enum": [
+            "DEX_BAD_CHECKSUM"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "DEX SHA-1 signature does not match.",
+          "enum": [
+            "DEX_BAD_SIGNATURE"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "DEX is truncated relative to its header/map.",
+          "enum": [
+            "DEX_TRUNCATED"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "DEX endian tag is invalid.",
+          "enum": [
+            "DEX_BAD_ENDIAN"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A DEX index is out of range.",
+          "enum": [
+            "DEX_INDEX_OUT_OF_RANGE"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A DEX instruction is malformed.",
+          "enum": [
+            "DEX_BAD_INSTRUCTION"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A DEX opcode is defined as unused.",
+          "enum": [
+            "DEX_UNUSED_OPCODE"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A DEX LEB128 value is malformed.",
+          "enum": [
+            "DEX_BAD_LEB128"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A DEX MUTF-8 string is malformed.",
+          "enum": [
+            "DEX_BAD_MUTF8"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A DEX encoded value is malformed.",
+          "enum": [
+            "DEX_BAD_ENCODED_VALUE"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A DEX class data item is malformed.",
+          "enum": [
+            "DEX_BAD_CLASS_DATA"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A DEX code item is malformed.",
+          "enum": [
+            "DEX_BAD_CODE_ITEM"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "DEX debug info is malformed.",
+          "enum": [
+            "DEX_BAD_DEBUG_INFO"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A DEX annotation is malformed.",
+          "enum": [
+            "DEX_BAD_ANNOTATION"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The DEX map is malformed.",
+          "enum": [
+            "DEX_BAD_MAP"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The DEX header is malformed.",
+          "enum": [
+            "DEX_BAD_HEADER"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "DEX structural or bytecode verification failed.",
+          "enum": [
+            "DEX_VERIFY_FAILED"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Integer overflow while parsing a DEX structure.",
+          "enum": [
+            "DEX_OVERFLOW"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A DEX file could not be loaded into the VM.",
+          "enum": [
+            "DEX_LOAD_ERROR"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "An ELF native library is malformed.",
+          "enum": [
+            "ELF_MALFORMED"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A native dependency is missing.",
+          "enum": [
+            "NATIVE_DEP_NOT_FOUND"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A native library initializer failed.",
+          "enum": [
+            "NATIVE_INIT_FAILED"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Native I/O failed.",
+          "enum": [
+            "NATIVE_IO_ERROR"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A required native symbol was not found.",
+          "enum": [
+            "NATIVE_SYMBOL_NOT_FOUND"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A native-loader argument is invalid.",
+          "enum": [
+            "NATIVE_INVALID_ARGUMENT"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A VM invariant or implementation bug (never user input).",
+          "enum": [
+            "VM_INTERNAL"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A live Java exception escaped the entry point.",
+          "enum": [
+            "JAVA_EXCEPTION"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The app process crashed (uncaught exception / signal / abort).",
+          "enum": [
+            "APP_CRASHED"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The app is not responding (ANR / main-thread stall).",
+          "enum": [
+            "APP_NOT_RESPONDING"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The guest process is stopped at a breakpoint or suspend in an attached debugger.",
+          "enum": [
+            "STOPPED_BY_DEBUGGER"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "An assertion ran and did not hold.",
+          "enum": [
+            "ASSERTION_FAILED"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A selector matched no node.",
+          "enum": [
+            "ELEMENT_NOT_FOUND"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A selector matched only nodes that are **not visible to the user** (for example a warm-mounted pager page parked off screen, or a node clipped away by an ancestor). The node exists in the tree but the user cannot see it, so it is never a pass for `wait_for`/`assert_text`/`assert_visible`/ `tap`; the error names the off-screen match and its bounds.",
+          "enum": [
+            "ELEMENT_OFFSCREEN"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A selector matched **several** user-visible nodes and the caller did not say which one it meant.\n\nInput and assertion verbs on the live channel refuse a silent pick: the error's `details.candidates` (`id`, `text`, `content_desc`, `class`, `bounds`) plus `details.selector` say exactly what matched, so the caller can pass a narrower selector (`id`, `content_desc`, `bounds`) or `index`.",
+          "enum": [
+            "AMBIGUOUS_SELECTOR"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A selector matched nothing in a tree the probe reported as truncated (`UiTree::truncated`, any window). The node may exist beyond the sampled prefix, so this is not proof of absence.",
+          "enum": [
+            "TREE_TRUNCATED"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A bounded `scroll_until` search reached the end of the list: a swipe moved nothing (the settled tree is identical before and after it), so the selector is not reachable by scrolling further.\n\nThis is the honest end of a search, not a guess: `details.attempts` says how many gestures it took, `details.last_tree_texts` what the last settled tree actually showed. Before this the search burned every remaining attempt and reported `ELEMENT_NOT_FOUND`, which an agent could not tell from \"the selector names a node that never renders\".",
+          "enum": [
+            "END_OF_LIST"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "REL3H2: an input step declared `expect_handled: true` (the scenario claims the app must consume this gesture) and the app window acknowledged every event `finishInputEvent(handled) = false`.\n\nThe gesture was delivered; nothing consumed it. That is a failed claim about the flow - the press missed the control, or the control is not pressable - never a pass and never \"unknown\": the app's own window said so. `details` names the injected target, the acks and the settle record.",
+          "enum": [
+            "INPUT_NOT_HANDLED"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A UI node reference is no longer valid.",
+          "enum": [
+            "STALE_REF"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A tree-only assertion ran on an untrusted APK run, where the tree is guest-asserted and cannot corroborate a pass (fail closed).",
+          "enum": [
+            "INSUFFICIENT_HOST_EVIDENCE"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The requested assertion kind has no implementation in this build.",
+          "enum": [
+            "UNSUPPORTED_ASSERTION"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The requested session does not exist (or was already destroyed).",
+          "enum": [
+            "SESSION_NOT_FOUND"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The session is busy with another request.",
+          "enum": [
+            "SESSION_BUSY"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The requested isolation level is not implemented for this app.",
+          "enum": [
+            "ISOLATION_UNAVAILABLE"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The process could not enter its confinement sandbox; native code is refused (fail closed).",
+          "enum": [
+            "CONFINEMENT_UNAVAILABLE"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The Landlock filesystem layer could not be assembled or proven on a kernel that supports it (fail closed). Distinct from `SECCOMP_UNAVAILABLE`.",
+          "enum": [
+            "LANDLOCK_UNAVAILABLE"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The requested isolation level is advertised but its guarantees are unmet.",
+          "enum": [
+            "ISOLATION_UNSATISFIED"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A memory admission/guard rule was triggered.",
+          "enum": [
+            "RAM_GUARD"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Execution was aborted by the RAM guard.",
+          "enum": [
+            "RAM_ABORT"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The operation exceeded its wall/CPU budget.",
+          "enum": [
+            "TIMEOUT"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A declared resource budget was exhausted.",
+          "enum": [
+            "RESOURCE_LIMIT"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "An untrusted APK run was requested while the product path is not certified for untrusted APKs. Only the labelled test override may run it.",
+          "enum": [
+            "UNTRUSTED_APK_NOT_CERTIFIED"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The scenario is structurally or semantically invalid.",
+          "enum": [
+            "INVALID_SCENARIO"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A request argument is invalid.",
+          "enum": [
+            "INVALID_ARGUMENT"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "An artifact path was rejected (escape, absolute path, symlink, ...).",
+          "enum": [
+            "UNSAFE_PATH"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A native-library entry name attempts to escape its target directory.",
+          "enum": [
+            "ZIP_SLIP"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The artifacts directory is incomplete or contradicts its verdict.",
+          "enum": [
+            "ARTIFACTS_INVALID"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A render handle is invalid or already released.",
+          "enum": [
+            "RENDER_BAD_HANDLE"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A required font could not be found.",
+          "enum": [
+            "RENDER_FONT_NOT_FOUND"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A renderer argument is invalid.",
+          "enum": [
+            "RENDER_INVALID_ARGUMENT"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A render surface has invalid dimensions.",
+          "enum": [
+            "RENDER_SIZE"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "An image could not be decoded.",
+          "enum": [
+            "RENDER_DECODE"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Renderer I/O failed.",
+          "enum": [
+            "RENDER_IO"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Strict rendering mode escalated an otherwise-recordable fidelity loss.",
+          "enum": [
+            "RENDER_STRICT"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The host scratch filesystem refused a write (ENOSPC/EDQUOT) or has less free space than the configured minimum. A host condition, never app behaviour; retrying after freeing space is safe.",
+          "enum": [
+            "HOST_DISK_FULL"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The launcher (or another Raydo harness process) panicked. A harness bug: the panic message and the stage are evidence, not an app failure.",
+          "enum": [
+            "HOST_PANIC"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A host memory ceiling (launcher watchdog, cgroup limit, memcg OOM) was hit. Reduce concurrency or run on a host with more headroom; retry is safe once memory is available.",
+          "enum": [
+            "HOST_MEMORY_LIMIT"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The host does not have room for another ART session right now: admitting it would drop `MemAvailable` below 10% of `MemTotal`. Distinct from `HOST_MEMORY_LIMIT` (a ceiling that was hit *during* a run): nothing ran. Class `host_guard`, retryable; `error.details` carries the measured MemAvailable/MemTotal and the session's memory budget.",
+          "enum": [
+            "HOST_MEMORY_LOW"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The guest seccomp filter (and its proof) could not be installed. The host kernel/configuration cannot provide the isolation layer, so guest code is refused (fail closed). Distinct from `LANDLOCK_UNAVAILABLE`.",
+          "enum": [
+            "SECCOMP_UNAVAILABLE"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The guest process ended before the requested lifecycle stage completed. Carries the guest exit code, terminating signal and stage; inspect them to separate an app crash from a host condition.",
+          "enum": [
+            "GUEST_EXITED"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The persistent zygote keeper (`RAYDO_ART_ZYGOTE=on`) is gone or stopped acking a verb. The session is not served from the exec path while it reports zygote isolation: the reply names the keeper's exit status and the last zygote log lines, and the session is closed fail-closed.",
+          "enum": [
+            "ZYGOTE_DEAD"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The network relay (`raydo-netd`) is down, so the session has **no** network: reported instead of a silent offline session or a fake success (fail closed, ADR-0030 amendment 3). The supervisor restarts `pasta` itself, so a retry after the relay is back succeeds.",
+          "enum": [
+            "NETWORK_UNAVAILABLE"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The pinned WebView engine (`chrome-headless-shell`) could not be downloaded or verified before a `webview: real` session started. The message names the URL and the reason; `raydo doctor --fetch-webview` installs it before the next launch.",
+          "enum": [
+            "WEBVIEW_ENGINE_UNAVAILABLE"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "METRO4: the React Native app reported a JS error (redbox / LogBox / `ExceptionsManager`). `error.details.js_error` carries name, message, frames (symbolicated when Metro or a source map was available) and the component stack.",
+          "enum": [
+            "JS_ERROR"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "METRO4: the React Native debug app could not fetch its JS bundle from the dev server (Metro down, wrong `debug_http_host`, port not exposed). No JS ran, so this is never a `JS_ERROR`. `error.details.bundle_unreachable` carries the URL and the low-level error.",
+          "enum": [
+            "BUNDLE_UNREACHABLE"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The session daemon answered (or refused to identify itself) from a **different build** than the caller: crate version, build id (git sha + source digest) or the binary at the same path differ. The client never mixes builds — it replaces an idle auto-started daemon or runs its own private one; `error.details` carries both identities. Never retry against the same daemon; never read its answer as this build's behaviour.",
+          "enum": [
+            "DAEMON_VERSION_MISMATCH"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Raydo itself failed (distinct from an app crash).",
+          "enum": [
+            "INTERNAL"
+          ],
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "description": "Result of validating an artifacts directory.",
+  "properties": {
+    "issues": {
+      "description": "Every problem found.",
+      "items": {
+        "$ref": "#/definitions/ArtifactIssue"
+      },
+      "type": "array"
+    },
+    "ok": {
+      "description": "True when the directory is internally consistent and complete.",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "issues",
+    "ok"
+  ],
+  "title": "ArtifactValidation",
+  "type": "object"
+}

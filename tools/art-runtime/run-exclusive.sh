@@ -2,12 +2,12 @@
 # Host-wide ART run lock. Usage:
 #   run-exclusive.sh --task NAME [--exclusive] -- <command...>
 #
-# Gives each invocation unique scratch (ACOS_ART_DATA) and logs UTC start/finish
+# Gives each invocation unique scratch (RAYDO_ART_DATA) and logs UTC start/finish
 # + queue wait to .cache/art-locks/runs.log.
 #
 # Slots (2026-11-14). The host has room for more than one guarded ART run, and a
 # single global lock made agents queue 4-8 min per acquisition. So there are
-# ACOS_ART_SLOTS slot files (default 256 = no fixed cap since 2026-11-16, owner: run as many as resources allow; admission is by free memory and live --mem reservations <= 90% of RAM); slot 0 is the historical `art.lock`, so
+# RAYDO_ART_SLOTS slot files (default 256 = no fixed cap since 2026-11-16, owner: run as many as resources allow; admission is by free memory and live --mem reservations <= 90% of RAM); slot 0 is the historical `art.lock`, so
 # older copies of this script (which flock only art.lock) still interlock.
 #
 #   * default (shared): correctness runs (gates, scenarios, crate tests, corpus).
@@ -15,14 +15,14 @@
 #       - no exclusive acquisition is pending,
 #       - the slot-0 holder is not a benchmark/probe (checked from /proc/locks +
 #         the holder's cmdline, so legacy bench holders are respected too),
-#       - MemAvailable >= the command's guarded.sh --mem + ACOS_ART_SLOT_HEADROOM_GIB
+#       - MemAvailable >= the command's guarded.sh --mem + RAYDO_ART_SLOT_HEADROOM_GIB
 #         (default 12; a command without --mem is assumed to need 16 GiB).
-#   * --exclusive (or ACOS_ART_EXCLUSIVE=1): takes every slot. Use it for any
-#     timing/memory measurement (tools/bench/acos-bench.sh passes it), so
+#   * --exclusive (or RAYDO_ART_EXCLUSIVE=1): takes every slot. Use it for any
+#     timing/memory measurement (tools/bench/raydo-bench.sh passes it), so
 #     benchmark numbers never share the host with another ART run.
 set -euo pipefail
 task=adhoc
-exclusive=${ACOS_ART_EXCLUSIVE:-0}
+exclusive=${RAYDO_ART_EXCLUSIVE:-0}
 while [ $# -gt 0 ]; do
   case "$1" in
     --task) task=$2; shift 2 ;;
@@ -33,10 +33,10 @@ while [ $# -gt 0 ]; do
 done
 [ $# -gt 0 ] || { echo "usage: $0 --task NAME [--exclusive] -- cmd..." >&2; exit 2; }
 root="$(bash "$(dirname "${BASH_SOURCE[0]}")/../dev/main-root.sh")"
-lockdir=${ACOS_ART_LOCKDIR:-$root/.cache/art-locks}; mkdir -p "$lockdir"
+lockdir=${RAYDO_ART_LOCKDIR:-$root/.cache/art-locks}; mkdir -p "$lockdir"
 log=$lockdir/runs.log
-slots=${ACOS_ART_SLOTS:-256}   # no fixed cap: admission is by memory (below)
-headroom=${ACOS_ART_SLOT_HEADROOM_GIB:-12}
+slots=${RAYDO_ART_SLOTS:-256}   # no fixed cap: admission is by memory (below)
+headroom=${RAYDO_ART_SLOT_HEADROOM_GIB:-12}
 t0=$(date +%s); u0=$(date -u +%FT%TZ)
 
 slot_file() { if [ "$1" = 0 ]; then echo "$lockdir/art.lock"; else echo "$lockdir/art.lock.$1"; fi; }
@@ -124,18 +124,18 @@ else
 fi
 t1=$(date +%s)
 if [ "$slot" != all ]; then echo "$need_gib" > "$lockdir/resv.$$"; trap 'rm -f "$lockdir/resv.$$"' EXIT; fi
-export ACOS_ART_DATA="$lockdir/data-$task-$$"; mkdir -p "$ACOS_ART_DATA"
+export RAYDO_ART_DATA="$lockdir/data-$task-$$"; mkdir -p "$RAYDO_ART_DATA"
 # HYG2: the *warm* ART cache is a different thing from this invocation's scratch
 # data dir above, and tests need it (a guest dex under `app/guest/`). Without it
-# `cargo test -p acos-art` used to skip every ART-booting case and still report
+# `cargo test -p raydo-art` used to skip every ART-booting case and still report
 # `ok` (BACKSETTLE README §6; `suite3.log` is that false-green). Export the
 # caller checkout's cache inside the lock so the default path runs them;
-# `crates/acos-test-support::prereq` reads it and fails loudly when it is gone.
-export ACOS_ART_WARM_DATA="${ACOS_ART_WARM_DATA:-$PWD/.cache/art/data}"
-export ACOS_ART_LOCK_SLOT=$slot
+# `crates/raydo-test-support::prereq` reads it and fails loudly when it is gone.
+export RAYDO_ART_WARM_DATA="${RAYDO_ART_WARM_DATA:-$PWD/.cache/art/data}"
+export RAYDO_ART_LOCK_SLOT=$slot
 # FIX041: bash `exec {fd}>...` opens the lock descriptor(s) without O_CLOEXEC.
 # Close every lock fd in the wrapped child before exec so long-lived daemons
-# started lazily during a scenario (e.g. `acos-netd`, `acos-webview`) never
+# started lazily during a scenario (e.g. `raydo-netd`, `raydo-webview`) never
 # inherit `art.lock` and keep the flock held after this script exits.
 close_redirs=""
 for lfd in "${lock_fds[@]}"; do
@@ -144,5 +144,5 @@ done
 rc=0; eval '"$@"'"$close_redirs" || rc=$?
 t2=$(date +%s)
 echo "task=$task started_utc=$u0 finished_utc=$(date -u +%FT%TZ) elapsed_s=$((t2-t0)) queue_wait_s=$((t1-t0)) slot=$slot rc=$rc cmd=$*" >> "$log"
-rm -rf "$ACOS_ART_DATA"
+rm -rf "$RAYDO_ART_DATA"
 exit $rc

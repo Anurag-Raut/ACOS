@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """tools/verify/run-matrix.sh: the harness must not own the artifacts directory.
 
-`acos verify --artifacts <dir>` owns that directory (ADR-0026, one run owns one
+`raydo verify --artifacts <dir>` owns that directory (ADR-0026, one run owns one
 artifacts directory): an existing directory with files in it is another run's
 evidence and is refused with INVALID_ARGUMENT. `run-matrix.sh` used to
 `mkdir` the row directory and write its own `stdout.json` into it *before*
@@ -9,7 +9,7 @@ launching verify, so every row came back `verdict=error class=harness`
 (REL3P, an internal record).
 
 This test extracts the driver the script actually embeds, runs it against a
-stub `acos` that enforces the same ownership rule, and requires both rows to be
+stub `raydo` that enforces the same ownership rule, and requires both rows to be
 real passes. Before the fix the stub sees a non-empty directory and both rows
 are harness errors, so the test fails; after it, verify creates the directory
 and the harness moves its logs in afterwards.
@@ -50,11 +50,11 @@ def extract_driver(text):
     return m.group(1)
 
 
-STUB_ACOS = """#!/usr/bin/env bash
-# Stub of `acos verify` with the real artifacts-ownership rule.
+STUB_RAYDO = """#!/usr/bin/env bash
+# Stub of `raydo verify` with the real artifacts-ownership rule.
 set -uo pipefail
 if [ "${1:-}" = "verify" ] && [ "${2:-}" = "--help" ]; then
-    echo "Usage: acos verify <scenario> [--json] [--artifacts DIR]"
+    echo "Usage: raydo verify <scenario> [--json] [--artifacts DIR]"
     exit 0
 fi
 scenario=""
@@ -64,7 +64,7 @@ while [ $# -gt 0 ]; do
         --artifacts) adir="$2"; shift 2 ;;
         --engine) shift 2 ;;
         --apk) shift 2 ;;
-        --help) echo "Usage: acos verify"; exit 0 ;;
+        --help) echo "Usage: raydo verify"; exit 0 ;;
         -*) shift ;;
         *) scenario="$1"; shift ;;
     esac
@@ -99,12 +99,12 @@ def write_exec(path, text):
     os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
-def run_driver(driver_py, work, bin_dir, acos, acos_art, scenarios, name, extra_env=None):
+def run_driver(driver_py, work, bin_dir, raydo, raydo_art, scenarios, name, extra_env=None):
     out = os.path.join(work, "%s.json" % name)
     artifacts = os.path.join(work, "artifacts-%s" % name)
     argv = [
-        sys.executable, driver_py, REPO, out, "release", acos, acos_art, "auto",
-        "1", "100", "0", "120", artifacts, "", "0",
+        sys.executable, driver_py, REPO, out, "release", raydo, raydo_art, "auto",
+        "1", "100", "0", "120", artifacts, "", "0", "",
     ] + list(scenarios)
     env = dict(os.environ)
     env["PATH"] = bin_dir + os.pathsep + env.get("PATH", "")
@@ -124,10 +124,10 @@ def run_driver(driver_py, work, bin_dir, acos, acos_art, scenarios, name, extra_
     return proc, matrix, invalid, tsv_path
 
 
-STUB_ENV_ACOS = """#!/usr/bin/env bash
+STUB_ENV_RAYDO = """#!/usr/bin/env bash
 set -uo pipefail
 if [ "${1:-}" = "verify" ] && [ "${2:-}" = "--help" ]; then
-    echo "Usage: acos verify <scenario> [--json] [--artifacts DIR]"
+    echo "Usage: raydo verify <scenario> [--json] [--artifacts DIR]"
     exit 0
 fi
 if [ "${1:-}" = "doctor" ] && [ "${2:-}" = "--json" ]; then
@@ -166,12 +166,12 @@ def main():
 
     work = tempfile.mkdtemp(prefix="run-matrix-ownership-", dir=os.path.join(REPO, ".cache"))
     try:
-        acos = os.path.join(work, "acos")
-        acos_env = os.path.join(work, "acos-env")
-        acos_art = os.path.join(work, "acos-art")
-        write_exec(acos, STUB_ACOS)
-        write_exec(acos_env, STUB_ENV_ACOS)
-        write_exec(acos_art, "#!/usr/bin/env bash\nexit 0\n")
+        raydo = os.path.join(work, "raydo")
+        raydo_env = os.path.join(work, "raydo-env")
+        raydo_art = os.path.join(work, "raydo-art")
+        write_exec(raydo, STUB_RAYDO)
+        write_exec(raydo_env, STUB_ENV_RAYDO)
+        write_exec(raydo_art, "#!/usr/bin/env bash\nexit 0\n")
         bin_dir = os.path.join(work, "bin")
         os.makedirs(bin_dir)
         write_exec(os.path.join(bin_dir, "systemd-run"), STUB_SYSTEMD_RUN)
@@ -189,7 +189,7 @@ def main():
             f.write(driver)
 
         proc, matrix, _, _ = run_driver(
-            driver_py, work, bin_dir, acos, acos_art, [scenario, scenario], "ownership"
+            driver_py, work, bin_dir, raydo, raydo_art, [scenario, scenario], "ownership"
         )
         check("driver exited 0", proc.returncode == 0,
               "rc=%s stderr=%s" % (proc.returncode, proc.stderr[-800:]))
@@ -217,7 +217,7 @@ def main():
                   repr(summary))
 
         proc, matrix, _, tsv_path = run_driver(
-            driver_py, work, bin_dir, acos_env, acos_art, [scenario], "pos-fail",
+            driver_py, work, bin_dir, raydo_env, raydo_art, [scenario], "pos-fail",
             {"STUB_STATUS": "fail", "STUB_CODE": "ASSERTION_FAILED"},
         )
         check("positive failure exits non-zero", proc.returncode != 0, repr(proc.returncode))
@@ -233,7 +233,7 @@ def main():
                 % app_rel
             )
         proc, matrix, _, _ = run_driver(
-            driver_py, work, bin_dir, acos_env, acos_art, [neg_pinned], "neg-pin-mismatch",
+            driver_py, work, bin_dir, raydo_env, raydo_art, [neg_pinned], "neg-pin-mismatch",
             {"STUB_STATUS": "fail", "STUB_CODE": "ASSERTION_FAILED"},
         )
         check("negative pin mismatch exits non-zero", proc.returncode != 0, repr(proc.returncode))
@@ -244,7 +244,7 @@ def main():
         with open(neg_unpinned, "w") as f:
             f.write("version: 1\nname: neg-unpinned\napp: %s\nexpectation: fail\n" % app_rel)
         proc, matrix, _, _ = run_driver(
-            driver_py, work, bin_dir, acos_env, acos_art, [neg_unpinned], "neg-harness",
+            driver_py, work, bin_dir, raydo_env, raydo_art, [neg_unpinned], "neg-harness",
             {"STUB_STATUS": "error", "STUB_CODE": "INTERNAL"},
         )
         check("negative harness failure exits non-zero", proc.returncode != 0, repr(proc.returncode))
@@ -260,7 +260,7 @@ def main():
                 % app_rel
             )
         proc, matrix, _, _ = run_driver(
-            driver_py, work, bin_dir, acos_env, acos_art, [neg_invalid_arg], "neg-expected-invalid-arg",
+            driver_py, work, bin_dir, raydo_env, raydo_art, [neg_invalid_arg], "neg-expected-invalid-arg",
             {"STUB_STATUS": "error", "STUB_CODE": "INVALID_ARGUMENT"},
         )
         check("expected negative INVALID_ARGUMENT exits 0", proc.returncode == 0,
@@ -274,8 +274,8 @@ def main():
         with open(opt_scenario, "w") as f:
             f.write("version: 1\nname: opt-pasta\napp: %s\nexpectation: pass\nneeds_env: [pasta]\n" % app_rel)
         proc, matrix, _, _ = run_driver(
-            driver_py, work, bin_dir, acos_env, acos_art, [scenario, opt_scenario], "opt-default",
-            {"STUB_STATUS": "pass", "STUB_PASTA_STATUS": "warn", "ACOS_MATRIX_STRICT": "0"},
+            driver_py, work, bin_dir, raydo_env, raydo_art, [scenario, opt_scenario], "opt-default",
+            {"STUB_STATUS": "pass", "STUB_PASTA_STATUS": "warn", "RAYDO_MATRIX_STRICT": "0"},
         )
         check("optional needs_env skip passes in default mode", proc.returncode == 0,
               "rc=%s stderr=%s" % (proc.returncode, proc.stderr[-400:]))
@@ -284,8 +284,8 @@ def main():
               and len(matrix["summary"]["skipped_required"]) == 0)
 
         proc, matrix, _, _ = run_driver(
-            driver_py, work, bin_dir, acos_env, acos_art, [scenario, opt_scenario], "opt-strict",
-            {"STUB_STATUS": "pass", "STUB_PASTA_STATUS": "warn", "ACOS_MATRIX_STRICT": "1"},
+            driver_py, work, bin_dir, raydo_env, raydo_art, [scenario, opt_scenario], "opt-strict",
+            {"STUB_STATUS": "pass", "STUB_PASTA_STATUS": "warn", "RAYDO_MATRIX_STRICT": "1"},
         )
         check("optional needs_env skip fails in strict mode", proc.returncode != 0, repr(proc.returncode))
         check("strict mode records skipped_required and preserves diagnostics",
@@ -293,14 +293,14 @@ def main():
               and matrix["summary"]["gates"]["no_skipped_required"] is False)
 
         proc, _, invalid, _ = run_driver(
-            driver_py, work, bin_dir, acos_env, acos_art, [opt_scenario], "all-skipped",
-            {"STUB_STATUS": "pass", "STUB_PASTA_STATUS": "warn", "ACOS_MATRIX_STRICT": "0"},
+            driver_py, work, bin_dir, raydo_env, raydo_art, [opt_scenario], "all-skipped",
+            {"STUB_STATUS": "pass", "STUB_PASTA_STATUS": "warn", "RAYDO_MATRIX_STRICT": "0"},
         )
         check("all scenarios skipped fails non-zero", proc.returncode != 0, repr(proc.returncode))
         check("all scenarios skipped writes invalid json", invalid is not None)
 
         proc, _, _, _ = run_driver(
-            driver_py, work, bin_dir, acos_env, acos_art, [], "empty-driver",
+            driver_py, work, bin_dir, raydo_env, raydo_art, [], "empty-driver",
         )
         check("empty driver selection fails non-zero", proc.returncode != 0, repr(proc.returncode))
 

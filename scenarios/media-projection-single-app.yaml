@@ -1,0 +1,52 @@
+version: 1
+name: media-projection-single-app
+description: MediaProjection consent single-app choice is refused honestly with RESULT_CANCELED
+app: fixtures/build/apps/media-projection-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities: [ui.offscreen, ui.text, input]
+services:
+  - id: system.media-projection
+    profile: real
+expectation: pass
+budgets: {memory_mib: 1536, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.mediaprojectionprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: status, text: {contains: "READY mediaprojectionprobe"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {id: request}
+      settle: content
+      settle_timeout_ms: 10000
+  - wait_for:
+      selector: {id: media_projection_single_app}
+      timeout_ms: 20000
+      settle: content
+  - tap:
+      selector: {id: media_projection_single_app}
+  - tap:
+      selector: {id: media_projection_start}
+      settle: content
+      settle_timeout_ms: 15000
+  - wait_for:
+      selector: {id: status, text: {contains: "CANCELED result=0"}}
+      timeout_ms: 15000
+      settle: content
+  - assert_log:
+      tag: AcosMediaProjection
+      patterns:
+        - '^ACOSMP single-app-unsupported package=dev\.acos\.fixtures\.mediaprojectionprobe$'
+        - '^ACOSMP consent result=RESULT_CANCELED package=dev\.acos\.fixtures\.mediaprojectionprobe$'
+      timeout_ms: 10000
+  - assert_log:
+      tag: AcosMpProbe
+      patterns:
+        - '^consent result=0 data=false$'
+      timeout_ms: 10000
+  - assert_no_crash: {}

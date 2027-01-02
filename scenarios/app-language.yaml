@@ -1,0 +1,171 @@
+version: 1
+name: app-language
+description: >-
+  Change the app language through platform LocaleManager: German resources,
+  persistence across reset task, Arabic with right-to-left layout, back to the
+  system locale, multi-tag lists resolved to the best app-supported language
+  with direction from the resolved configuration, real system LocaleList, union
+  with a changed system locale, and removal of the choice by a clearing reset.
+app: fixtures/build/apps/app-language.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 180000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.applanguage/.MainActivity
+      clear_state: true
+
+  - wait_for:
+      selector: {id: status, text: {contains: "loc=en-US res=Hello dir=ltr app= sys=en-US override=0:en,de,ar bc=0 last=none"}}
+      timeout_ms: 15000
+
+  - assert_text:
+      selector: {id: message}
+      text: {exact: "Hello"}
+
+  - tap:
+      selector: {id: btn_de}
+
+  - wait_for:
+      selector: {id: status, text: {contains: "loc=de,en-US res=Hallo dir=ltr app=de sys=en-US override=0:en,de,ar bc=1 last=android.intent.action.LOCALE_CHANGED|dev.acos.fixtures.applanguage|de"}}
+      timeout_ms: 15000
+
+  - assert_text:
+      selector: {id: message}
+      text: {exact: "Hallo"}
+
+  - assert_log:
+      tag: AcosAppLanguage
+      since_previous_step: false
+      patterns:
+        - "broadcast action=android.intent.action.LOCALE_CHANGED pkg=dev.acos.fixtures.applanguage locales=de"
+
+  - reset:
+      scope: task
+
+  - wait_for:
+      selector: {id: status, text: {contains: "loc=de,en-US res=Hallo dir=ltr app=de sys=en-US override=0:en,de,ar bc=0 last=none"}}
+      timeout_ms: 15000
+
+  - assert_text:
+      selector: {id: message}
+      text: {exact: "Hallo"}
+
+  - tap:
+      selector: {id: btn_ar}
+
+  - wait_for:
+      selector: {id: status, text: {contains: "loc=ar,en-US res=مرحبا dir=rtl app=ar sys=en-US override=0:en,de,ar bc=1 last=android.intent.action.LOCALE_CHANGED|dev.acos.fixtures.applanguage|ar"}}
+      timeout_ms: 15000
+
+  - assert_text:
+      selector: {id: message}
+      text: {exact: "مرحبا"}
+
+  - tap:
+      selector: {id: btn_system}
+
+  - wait_for:
+      selector: {id: status, text: {contains: "loc=en-US res=Hello dir=ltr app= sys=en-US override=0:en,de,ar bc=2 last=android.intent.action.LOCALE_CHANGED|dev.acos.fixtures.applanguage|"}}
+      timeout_ms: 15000
+
+  - assert_text:
+      selector: {id: message}
+      text: {exact: "Hello"}
+
+  - tap:
+      selector: {id: btn_de}
+
+  - wait_for:
+      selector: {id: status, text: {contains: "loc=de,en-US res=Hallo dir=ltr app=de sys=en-US override=0:en,de,ar bc=3 last=android.intent.action.LOCALE_CHANGED|dev.acos.fixtures.applanguage|de"}}
+      timeout_ms: 15000
+
+  - reset:
+      scope: app
+
+  - wait_for:
+      selector: {id: status, text: {contains: "loc=en-US res=Hello dir=ltr app= sys=en-US override=0:en,de,ar bc=0 last=none"}}
+      timeout_ms: 15000
+
+  - assert_text:
+      selector: {id: message}
+      text: {exact: "Hello"}
+
+  - tap:
+      selector: {id: btn_fr_ar}
+
+  - wait_for:
+      selector: {id: status, text: {contains: "loc=ar,fr,en-US res=مرحبا dir=rtl app=fr,ar sys=en-US override=0:en,de,ar bc=1 last=android.intent.action.LOCALE_CHANGED|dev.acos.fixtures.applanguage|fr,ar"}}
+      timeout_ms: 15000
+
+  - assert_text:
+      selector: {id: message}
+      text: {exact: "مرحبا"}
+
+  - reset:
+      scope: task
+
+  - wait_for:
+      selector: {id: status, text: {contains: "loc=ar,fr,en-US res=مرحبا dir=rtl app=fr,ar sys=en-US override=0:en,de,ar bc=0 last=none"}}
+      timeout_ms: 15000
+
+  - assert_text:
+      selector: {id: message}
+      text: {exact: "مرحبا"}
+
+  - tap:
+      selector: {id: btn_fr_de}
+
+  - wait_for:
+      selector: {id: status, text: {contains: "loc=de,fr,en-US res=Hallo dir=ltr app=fr,de sys=en-US override=0:en,de,ar bc=1 last=android.intent.action.LOCALE_CHANGED|dev.acos.fixtures.applanguage|fr,de"}}
+      timeout_ms: 15000
+
+  - assert_text:
+      selector: {id: message}
+      text: {exact: "Hallo"}
+
+  - tap:
+      selector: {id: btn_ar_de}
+
+  - wait_for:
+      selector: {id: status, text: {contains: "loc=ar,de,en-US res=مرحبا dir=rtl app=ar,de sys=en-US override=0:en,de,ar bc=2 last=android.intent.action.LOCALE_CHANGED|dev.acos.fixtures.applanguage|ar,de"}}
+      timeout_ms: 15000
+
+  - assert_text:
+      selector: {id: message}
+      text: {exact: "مرحبا"}
+
+  - tap:
+      selector: {id: btn_system}
+
+  - wait_for:
+      selector: {id: status, text: {contains: "loc=en-US res=Hello dir=ltr app= sys=en-US override=0:en,de,ar bc=3 last=android.intent.action.LOCALE_CHANGED|dev.acos.fixtures.applanguage|"}}
+      timeout_ms: 15000
+
+  - assert_text:
+      selector: {id: message}
+      text: {exact: "Hello"}
+
+  - set_locale:
+      locale: fr-FR
+
+  - wait_for:
+      selector: {id: status, text: {contains: "loc=fr-FR res=Hello dir=ltr app= sys=fr-FR override=0:en,de,ar"}}
+      timeout_ms: 15000
+
+  - tap:
+      selector: {id: btn_de}
+
+  - wait_for:
+      selector: {id: status, text: {contains: "loc=de,fr-FR res=Hallo dir=ltr app=de sys=fr-FR override=0:en,de,ar"}}
+      timeout_ms: 15000
+
+  - assert_text:
+      selector: {id: message}
+      text: {exact: "Hallo"}
+
+  - assert_no_crash: {}

@@ -1,0 +1,45 @@
+version: 1
+name: webview-permissions-wrong
+description: >-
+  Wrong twin of webview-permissions: granting getUserMedia without a capture device in ACOS must fail honestly with NotFoundError, never fabricate a MediaStream.
+app: fixtures/build/apps/webview-api-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets:
+  memory_mib: 768
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.webviewapi/.MainActivity
+      extras: {arm: permissions}
+      clear_state: true
+  - wait_for:
+      selector: {text: {contains: "perm ready"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Perm Deny"}}
+  - wait_for:
+      selector: {text: {contains: "deny NotAllowedError"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Perm Grant"}}
+  - assert_text:
+      selector: {text: {contains: "grant "}}
+      text: {contains: "grant stream"}
+      timeout_ms: 8000

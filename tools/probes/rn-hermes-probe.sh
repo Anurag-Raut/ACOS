@@ -6,7 +6,7 @@
 #       our own NDK-built fixture library; it initialises a Hermes runtime and
 #       evaluates JS against the *same* `libhermes.so`/`libjsi.so` the app uses.
 #
-#   crates/acos-jni/tests/data/rn-hermes-probe.dex
+#   crates/raydo-jni/tests/data/rn-hermes-probe.dex
 #       the Java harness entry (`HermesProbe`) that drives `System.loadLibrary`,
 #       the merged `OpenSourceMergedSoMapping` natives and the probe.
 #
@@ -73,11 +73,11 @@ CP="$WORK/cp/react-android/classes.jar:$WORK/cp/hermes-android/classes.jar:$WORK
 
 log "javac HermesProbe"
 javac --release 11 -encoding UTF-8 -cp "$CP" -d "$WORK/classes" \
-    "$ROOT/crates/acos-jni/tests/java/dev/acos/fixtures/rnhello/HermesProbe.java"
+    "$ROOT/crates/raydo-jni/tests/java/dev/acos/fixtures/rnhello/HermesProbe.java"
 
 log "d8 HermesProbe"
 "$D8" --min-api 26 --output "$WORK/dex" \
     "$WORK/classes/dev/acos/fixtures/rnhello/HermesProbe.class"
-cp "$WORK/dex/classes.dex" "$ROOT/crates/acos-jni/tests/data/rn-hermes-probe.dex"
-log "  -> crates/acos-jni/tests/data/rn-hermes-probe.dex"
+cp "$WORK/dex/classes.dex" "$ROOT/crates/raydo-jni/tests/data/rn-hermes-probe.dex"
+log "  -> crates/raydo-jni/tests/data/rn-hermes-probe.dex"
 log "done"

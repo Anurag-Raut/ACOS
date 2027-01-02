@@ -37,7 +37,7 @@ steps:
       timeout_ms: 8000
   - assert_text:
       selector: {id: status}
-      text: {contains: "defaults: fixed=13 encoding=windows-1252 minFont=0 minLogical=0 layout=NORMAL domStorage=true"}
+      text: {contains: "defaults: fixed=13 encoding=UTF-8 minFont=8 minLogical=8 layout=NARROW_COLUMNS domStorage=false"}
       timeout_ms: 12000
   - assert_text:
       selector: {id: status}
@@ -49,15 +49,15 @@ steps:
       timeout_ms: 12000
   - assert_text:
       selector: {id: status}
-      text: {contains: "reject layout=ACOS WebView provider: WebSettings.setLayoutAlgorithm(SINGLE_COLUMN) cannot be honoured"}
+      text: {contains: "accept layout=SINGLE_COLUMN"}
       timeout_ms: 12000
   - assert_text:
       selector: {id: status}
-      text: {contains: "reject focus=ACOS WebView provider: WebSettings.setNeedInitialFocus(false) cannot be honoured"}
+      text: {contains: "accept focus=ok"}
       timeout_ms: 12000
   - assert_text:
       selector: {id: status}
-      text: {contains: "reject preraster=ACOS WebView provider: WebSettings.setOffscreenPreRaster(true) cannot be honoured"}
+      text: {contains: "accept preraster=true"}
       timeout_ms: 12000
   - assert_text:
       selector: {id: status}
@@ -77,7 +77,7 @@ steps:
       timeout_ms: 12000
   - assert_text:
       selector: {id: status}
-      text: {contains: "savePassword=false saveFormData=false lightTouch=false smoothTransition=false pluginState=OFF databasePath=/data/local/tmp/db defaultZoom=MEDIUM disabledActionModeMenuItems=1 offscreenPreRaster=false defaultTextEncodingName=windows-1252"}
+      text: {contains: "savePassword=false saveFormData=false lightTouch=false smoothTransition=false pluginState=OFF databasePath= defaultZoom=MEDIUM disabledActionModeMenuItems=1 offscreenPreRaster=false defaultTextEncodingName=UTF-8"}
       timeout_ms: 12000
   - assert_text:
       selector: {id: status}

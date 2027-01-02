@@ -2,7 +2,7 @@
 """P11: per-case strict-settle latency and correctness, quiet vs event.
 
 One held `acos serve` ART session per case. The strict switch is the serve
-process's environment (`ACOS_STRICT_SETTLE=quiet|event`), so run this script
+process's environment (`RAYDO_STRICT_SETTLE=quiet|event`), so run this script
 twice with the same binary. For each measured action we record:
 
   wall_ms        client publish -> strict reply
@@ -119,13 +119,13 @@ class Harness:
     def new_session(self, tag):
         if self.base is not None:
             try:
-                self.d.call("acos_destroy", {"base": self.base})
+                self.d.call("raydo_destroy", {"base": self.base})
             except Exception:  # noqa: BLE001
                 pass
         self.history += 1
         self.base = {"request_id": "p11-%s-%d" % (tag, self.history),
                      "session_id": "s_p11_%s_%d" % (tag.replace("-", "_"), self.history)}
-        launch = self.d.call("acos_launch", {"base": self.base, "apk": str(APK)})
+        launch = self.d.call("raydo_launch", {"base": self.base, "apk": str(APK)})
         if not (launch.get("envelope") or {}).get("ok"):
             raise RuntimeError("launch failed for %s: %s" % (
                 tag, launch.get("envelope")))
@@ -135,17 +135,17 @@ class Harness:
         return self.d.call(tool, {"base": self.base, **args})
 
     def tap(self, ident, settle="strict"):
-        return self.call("acos_tap", id=ident, settle=settle)
+        return self.call("raydo_tap", id=ident, settle=settle)
 
     def tree(self):
-        r = self.call("acos_observe_tree", settle="fast")
+        r = self.call("raydo_observe_tree", settle="fast")
         env = r.get("envelope") or {}
         return (env.get("result") or {}).get("tree") or {}, r
 
     def frame(self):
         self.seq += 1
         path = self.scratch / ("shot-%d.png" % self.seq)
-        r = self.call("acos_observe", screenshot=str(path))
+        r = self.call("raydo_observe", screenshot=str(path))
         env = r.get("envelope") or {}
         res = env.get("result") or {}
         frame = res.get("frame") or {}
@@ -299,12 +299,12 @@ def run_case(h, case, reps):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--acos", required=True)
+    ap.add_argument("--raydo", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--scratch", required=True)
     ap.add_argument("--reps", type=int, default=20)
     ap.add_argument("--cases", default="")
-    ap.add_argument("--mode", default=os.environ.get("ACOS_STRICT_SETTLE", "quiet"))
+    ap.add_argument("--mode", default=os.environ.get("RAYDO_STRICT_SETTLE", "quiet"))
     ap.add_argument("--keep-scratch", action="store_true")
     args = ap.parse_args()
     scratch = Path(args.scratch)
@@ -317,7 +317,7 @@ def main():
         "schema": "acos-p11-measure/1",
         "utc": d2_warm.utc(),
         "mode": args.mode,
-        "acos": args.acos,
+        "acos": args.raydo,
         "apk_sha256": benchlib.sha256_file(APK),
         "host_before": d2_warm.host_now(),
         "ok": False,
@@ -325,7 +325,7 @@ def main():
     }
     serve = daemon = None
     try:
-        serve = d2_warm.Serve(args.acos, scratch)
+        serve = d2_warm.Serve(args.raydo, scratch)
         daemon = serve.client()
         daemon.call("ping", {})
         base = None
@@ -347,7 +347,7 @@ def main():
             doc["cases"].append(run_case(h, case, reps))
         if h.base is not None:
             try:
-                daemon.call("acos_destroy", {"base": h.base})
+                daemon.call("raydo_destroy", {"base": h.base})
             except Exception:  # noqa: BLE001
                 pass
         doc["ok"] = True
@@ -357,7 +357,7 @@ def main():
         if daemon is not None:
             try:
                 if 'h' in locals() and h.base is not None:
-                    daemon.call("acos_destroy", {"base": h.base})
+                    daemon.call("raydo_destroy", {"base": h.base})
             except Exception:  # noqa: BLE001
                 pass
             try:

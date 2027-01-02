@@ -1,0 +1,57 @@
+[package]
+name = "raydo-services"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Raydo in-process Android system services: Binder dispatch, mini PMS/ATMS, Settings provider and display/misc state machines."
+
+[dependencies]
+memchr = "2.8"
+aes = "0.8"
+aes-gcm = "0.10"
+raydo-aidl = { path = "../raydo-aidl" }
+raydo-apk = { path = "../raydo-apk" }
+raydo-dex = { path = "../raydo-dex" }
+# NET5: the relay's control surface (the `network` module's control ops and
+# `raydo_net` share one action table).
+raydo-netd-ctl = { path = "../raydo-netd-ctl" }
+raydo-parcel = { path = "../raydo-parcel" }
+raydo-protocol = { path = "../raydo-protocol" }
+raydo-sqlite = { path = "../raydo-sqlite" }
+raydo-sfgeom = { path = "../raydo-sfgeom" }
+raydo-shm = { path = "../raydo-shm" }
+raydo-wm = { path = "../raydo-wm" }
+cbc = { version = "0.1", features = ["alloc", "block-padding"] }
+ctr = "0.9"
+hmac = "0.12"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+roxmltree = "0.21"
+rustix = { version = "1.1", features = ["event", "fs", "net", "pipe", "process", "time"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha1 = { version = "0.10", features = ["oid"] }
+sha2 = { version = "0.10", features = ["oid"] }
+thiserror = { workspace = true }
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+rsa = { version = "0.9.10", default-features = false, features = ["std"] }
+p256 = { version = "0.13.2", default-features = false, features = ["ecdsa", "std"] }
+p384 = { version = "0.13.1", default-features = false, features = ["ecdsa", "std"] }
+p521 = { version = "0.13.3", default-features = false, features = ["ecdsa", "std"] }
+dsa = "0.6.3"
+md-5 = { version = "0.10", features = ["oid"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+proptest = "1"
+# HYG2: the one rule for a missing test prerequisite (fail loudly, counted skip
+# only under RAYDO_ALLOW_ART_SKIP=1).
+raydo-test-support = { path = "../raydo-test-support" }
+
+[[example]]
+name = "scan-parcelables"
+path = "examples/scan_parcelables.rs"
+
+[[example]]
+name = "scan-write-calls"
+path = "examples/scan_write_calls.rs"

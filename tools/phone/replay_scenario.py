@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""replay_scenario.py -- replay an ACOS scenario YAML on a physical phone, or
-normalize an ACOS verify artifacts directory, into ONE observation JSON shape.
+"""replay_scenario.py -- replay an Raydo scenario YAML on a physical phone, or
+normalize an Raydo verify artifacts directory, into ONE observation JSON shape.
 
 Why: the phone is the reference device. The track "PHONE-REF-1" replays the same
-user journey the agent runs on ACOS and diffs what an agent would observe, step
+user journey the agent runs on Raydo and diffs what an agent would observe, step
 by step. Both sides must therefore produce the same per-step record:
 
     index, kind, status, selector,
@@ -19,9 +19,9 @@ phone : drives the device through the ``agent-device`` CLI, resolving each
         scenario selector (``id`` / ``text{exact,contains}`` /
         ``content_desc{exact,contains}``) against the accessibility snapshot,
         then dispatching the action at the resolved node.
-acos  : reads an ``acos verify --artifacts DIR`` tree (verdict.json +
+raydo  : reads an ``raydo verify --artifacts DIR`` tree (verdict.json +
         steps/NN-*.json + tree/<frame_seq>.json + frames/<frame_seq>.png) and
-        emits the identical record set. No ACOS behaviour is changed.
+        emits the identical record set. No Raydo behaviour is changed.
 
 Safety (phone source)
 ---------------------
@@ -37,10 +37,10 @@ Usage
       --serial PHONE_SERIAL --out .cache/phone-probe/phone \
       --require-lock
 
-  tools/phone/replay_scenario.py --source acos \
+  tools/phone/replay_scenario.py --source raydo \
       --scenario scenarios/private/refapp-home.yaml \
-      --artifacts .cache/phone-probe/acos/refapp-home \
-      --out .cache/phone-probe/acos
+      --artifacts .cache/phone-probe/raydo/refapp-home \
+      --out .cache/phone-probe/raydo
 
 Exit codes: 0 = observation written, 2 = usage/environment error,
 3 = device/scenario unavailable, 1 = replay ran but at least one action failed.
@@ -239,7 +239,7 @@ def match_node(nodes, selector, pkg, extra_id_prefixes=()):
 def find_best(nodes, selector, pkg, extra_id_prefixes=()):
     """Deterministic pick when a selector matches several nodes.
 
-    ACOS's selector engine picks the first visible match in tree order; do the
+    Raydo's selector engine picks the first visible match in tree order; do the
     same so a difference in *which* node was hit shows up as a target diff
     instead of silently choosing another node.
     """
@@ -348,12 +348,12 @@ class Phone:
         Each `<node>` is a real AccessibilityNodeInfo: text is getText() (for a
         TextView/EditText the framework falls back to the hint), content-desc is
         getContentDescription(), password marks a password field. This is the
-        surface ACOS's guest reads, so both sides are compared on one tree.
+        surface Raydo's guest reads, so both sides are compared on one tree.
         (agent-device's snapshot is kept only as a fallback: its `label` is a
         computed name, not a node field -- see node_view.)
         """
         self.ensure_awake()
-        remote = "/sdcard/acos-a11y-dump.xml"
+        remote = "/sdcard/raydo-a11y-dump.xml"
         rc, out, err = self.shell("uiautomator", "dump", remote, timeout=timeout)
         if rc != 0:
             return []
@@ -584,7 +584,7 @@ def replay_phone(args, doc, steps, out_dir):
                         rec["target"] = {k: node.get(k) for k in
                                          ("text", "content_desc", "identifier",
                                           "enabled", "checked", "clickable", "bounds")}
-                        # focus the field exactly like the ACOS `type` with a
+                        # focus the field exactly like the Raydo `type` with a
                         # selector does (tap, then deliver text)
                         dev.press_node(node, settle=True)
                     if value.get("clear") and node is not None:
@@ -633,7 +633,7 @@ def replay_phone(args, doc, steps, out_dir):
                                              "enabled", "checked", "clickable", "bounds")}
                 passed = False
                 if node is not None:
-                    # ACOS assert_text compares the element's own text AND its
+                    # Raydo assert_text compares the element's own text AND its
                     # content_desc (a selector may name either).
                     passed = (value_matches(wmode, wval, node.get("text"))
                               or value_matches(wmode, wval, node.get("content_desc")))
@@ -673,7 +673,7 @@ def replay_phone(args, doc, steps, out_dir):
                 # accessibility tree is readable (rotation recreates the surface)
                 time.sleep(2.0)
                 # A real phone keeps the soft keyboard up across a rotation and
-                # it covers the list; ACOS's offscreen guest has no IME window.
+                # it covers the list; Raydo's offscreen guest has no IME window.
                 # Dismissing it is what an agent does before reading the screen.
                 dev.ag("keyboard", "dismiss", timeout=60)
             elif kind in ("assert_visible", "assert_not_visible"):
@@ -700,7 +700,7 @@ def replay_phone(args, doc, steps, out_dir):
                     rec["error"] = "CRASH"
             elif kind == "assert_region":
                 rec["assertion"] = {"kind": "region", "passed": None,
-                                    "note": "pixel region hash is calibrated to the ACOS "
+                                    "note": "pixel region hash is calibrated to the Raydo "
                                             "frame geometry; not asserted on the phone"}
                 rec["status"] = "not_compared"
             else:
@@ -743,7 +743,7 @@ def replay_phone(args, doc, steps, out_dir):
                        "a11y_source": snap.get("source"),
                        "kind": kind, "selector": selector,
                        "screen": rec["screen"], "nodes": nodes}, fh, indent=2)
-        # A `type` step's target is re-read AFTER the text landed: ACOS records
+        # A `type` step's target is re-read AFTER the text landed: Raydo records
         # the post-action tree for every step, so the phone must too (otherwise
         # the target still shows the pre-typing value and looks like a diff).
         if kind == "type" and selector and rec.get("target") is not None:
@@ -778,9 +778,9 @@ def replay_phone(args, doc, steps, out_dir):
 
 
 # ---------------------------------------------------------------------------
-# acos source (artifacts normalizer)
+# raydo source (artifacts normalizer)
 # ---------------------------------------------------------------------------
-def flatten_acos_tree(tree):
+def flatten_raydo_tree(tree):
     out = []
 
     def walk(n):
@@ -806,7 +806,7 @@ def flatten_acos_tree(tree):
     return out
 
 
-def replay_acos(args, doc, steps, out_dir):
+def replay_raydo(args, doc, steps, out_dir):
     art = args.artifacts
     verdict_path = os.path.join(art, "verdict.json")
     if not os.path.exists(verdict_path):
@@ -818,7 +818,7 @@ def replay_acos(args, doc, steps, out_dir):
 
     observations = {
         "schema_version": 1,
-        "source": "acos",
+        "source": "raydo",
         "fidelity": verdict.get("fidelity"),
         "scenario": {"name": verdict.get("scenario", {}).get("name"),
                      "path": args.scenario,
@@ -865,7 +865,7 @@ def replay_acos(args, doc, steps, out_dir):
                     _downscale(fp, dst)
                     rec["screenshot"] = os.path.basename(dst)
         if tree is not None:
-            nodes = flatten_acos_tree(tree)
+            nodes = flatten_raydo_tree(tree)
             rec["visible_texts"] = visible_texts(nodes)
             rec["visible_descs"] = visible_descs(nodes)
             rec["visible_labels"] = sorted(set(rec["visible_texts"]) | set(rec["visible_descs"]))
@@ -929,18 +929,18 @@ def _downscale(src, dst, width=EVIDENCE_MAX_WIDTH):
 # ---------------------------------------------------------------------------
 def main(argv=None):
     ap = argparse.ArgumentParser()
-    ap.add_argument("--source", choices=["phone", "acos"], required=True)
+    ap.add_argument("--source", choices=["phone", "raydo"], required=True)
     ap.add_argument("--scenario", required=True)
     ap.add_argument("--out", required=True, help="evidence dir for this side")
-    ap.add_argument("--artifacts", help="acos verify --artifacts dir (source=acos)")
-    ap.add_argument("--serial", default=os.environ.get("ACOS_DEVICE", ""),
-                    help="adb serial (default $ACOS_DEVICE)")
+    ap.add_argument("--artifacts", help="raydo verify --artifacts dir (source=raydo)")
+    ap.add_argument("--serial", default=os.environ.get("RAYDO_DEVICE", ""),
+                    help="adb serial (default $RAYDO_DEVICE)")
     ap.add_argument("--adb", default="adb")
     ap.add_argument("--agent-device", default="agent-device")
     ap.add_argument("--require-lock", action="store_true",
                     help="hold the shared phone flock for the whole replay")
     ap.add_argument("--tree-dir", help="write tree-<NN>-<step>.json per step "
-                    "(default: the --out directory; a no-op for --source acos)")
+                    "(default: the --out directory; a no-op for --source raydo)")
     ap.add_argument("--no-device-settings", action="store_true",
                     help="never write a device setting (stay_on_while_plugged_in); "
                     "keeps the screen awake with KEYCODE_WAKEUP instead")
@@ -951,12 +951,12 @@ def main(argv=None):
         return 2
     doc, steps = load_scenario(args.scenario)
 
-    if args.source == "acos":
+    if args.source == "raydo":
         if not args.artifacts:
-            print("--artifacts is required for --source acos", file=sys.stderr)
+            print("--artifacts is required for --source raydo", file=sys.stderr)
             return 2
-        obs = replay_acos(args, doc, steps, args.out)
-        print(json.dumps({"source": "acos", "out": args.out,
+        obs = replay_raydo(args, doc, steps, args.out)
+        print(json.dumps({"source": "raydo", "out": args.out,
                           "steps": len(obs["steps"])}, indent=2))
         return 0
 
@@ -978,7 +978,7 @@ def main(argv=None):
 
     try:
         if not args.serial:
-            ap.error("--source phone needs --serial or ACOS_DEVICE")
+            ap.error("--source phone needs --serial or RAYDO_DEVICE")
         rc, out, err = run([args.adb, "-s", args.serial, "get-state"], timeout=60)
         if rc != 0:
             print(f"no device {args.serial}: {err.strip()}", file=sys.stderr)

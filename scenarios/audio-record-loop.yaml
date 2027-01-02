@@ -1,0 +1,87 @@
+version: 1
+name: audio-record-loop
+description: >-
+  A 250 ms WAV microphone source set to loop plays the 440 Hz tone for the whole
+  500 ms recording, while the same source set to play once keeps the tone for
+  250 ms and then reports silence with a lower RMS.
+app: fixtures/build/apps/audio-record-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+services:
+  - id: system.permissions
+    profile: real
+  - id: media.playback
+    profile: real
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.audiorecordprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: status, text: {exact: "READY audiorecordprobe"}}
+      timeout_ms: 20000
+  - service_ctl:
+      module: system.permissions
+      op: grant
+      args: {permission: "android.permission.RECORD_AUDIO"}
+      expect:
+        ok: true
+  - service_ctl:
+      module: media.playback
+      op: set_microphone
+      args:
+        source: wav
+        path: fixtures/build/media/media-playback-probe/short.wav
+        loop: true
+      expect:
+        ok: true
+        value:
+          source: wav
+          sample_rate: 44100
+          channels: 1
+          frames: 11025
+          duration_ms: 250
+          loop: true
+  - tap: {selector: {text: {exact: "Record16"}}}
+  - wait_for:
+      selector: {id: status, text: {contains: "RECORD16"}}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {exact: "RECORD16 state=1 frames=8000 rms=2895 peak=4094 freq=440 errors=0 saved=8000"}
+  - service_ctl:
+      module: media.playback
+      op: set_microphone
+      args:
+        source: wav
+        path: fixtures/build/media/media-playback-probe/short.wav
+        loop: false
+      expect:
+        ok: true
+        value:
+          loop: false
+  - tap: {selector: {text: {exact: "Record16"}}}
+  - wait_for:
+      selector: {id: status, text: {regex: "RECORD16 state=1 frames=8000 rms=2047 .*saved=8000"}}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {exact: "RECORD16 state=1 frames=8000 rms=2047 peak=4094 freq=440 errors=0 saved=8000"}
+  - service_ctl:
+      module: media.playback
+      op: status
+      args: {}
+      expect:
+        ok: true
+        value:
+          microphone:
+            source: wav
+            loop: false
+            frames_read: 16000
+            recording: false
+            active_records: 0
+  - assert_no_crash: {}

@@ -27,7 +27,7 @@ import statistics
 # period was supplied. The record always says which source was used.
 DEFAULT_FRAME_PERIOD_MS = 1000.0 / 60.0
 
-# The old gate floors (formerly in acos_bench.py). Kept here so acos-bench.sh's
+# The old gate floors (formerly in raydo_bench.py). Kept here so raydo-bench.sh's
 # compare and tools/bench/ab-compare.py cannot drift apart.
 MIN_PCT = {"latency": 5.0, "memory": 3.0, "cpu": 10.0,
            "throughput": 8.0, "count": 0.0}

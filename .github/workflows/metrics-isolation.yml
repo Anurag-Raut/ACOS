@@ -23,7 +23,7 @@ jobs:
           bash -n tools/bench/isolated/run.sh tools/bench/isolated/entrypoint.sh
           python3 -m py_compile \
             tools/bench/benchlib.py \
-            tools/bench/acos_bench.py \
+            tools/bench/raydo_bench.py \
             tools/bench/agent_efficiency.py \
             tools/bench/run-metrics.py \
             tools/bench/render_metrics_md.py \

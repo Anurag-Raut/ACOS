@@ -1,0 +1,58 @@
+# W-STORAGE: DownloadManager with network: off stays pending, never succeeds.
+#
+# Same local server and enqueue as storage-download-manager. With no network
+# the job waits, so the download stays pending as on an API 34 emulator.
+version: 1
+name: storage-download-manager-off
+description: >-
+  With network: off, a DownloadManager request stays pending, delivers no completion broadcast and reads no
+  file bytes.
+app: fixtures/build/apps/storage-probe.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+services:
+  - id: network
+    profile: "off"
+expectation: pass
+budgets:
+  memory_mib: 1024
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.storageprobe/.MainActivity
+      clear_state: true
+
+  - wait_for:
+      selector: {id: manager_state, text: {exact: "manager=false"}}
+      timeout_ms: 20000
+
+  - tap:
+      selector: {id: btn_download}
+
+  - wait_for:
+      selector: {id: download_status, text: {contains: "download status=1"}}
+      timeout_ms: 30000
+
+  - assert_text:
+      selector: {id: download_status}
+      text: {exact: "download status=1 reason=0 bytes=0 total=-1 broadcast=false content=fnf"}
+
+  - assert_log:
+      tag: AcosStorage
+      since_previous_step: false
+      ordered: true
+      patterns:
+        - '^ACOSDOWNLOAD result id=[0-9]+ status=1 reason=0 bytes=0 total=-1 broadcast=false content=fnf$'
+
+  - assert_no_crash: {}

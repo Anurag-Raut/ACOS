@@ -1,11 +1,11 @@
-# ACOS engineering policy: reuse by default, replace only for massive gains (2026-11-11)
+# Raydo engineering policy: reuse by default, replace only for massive gains (2026-11-11)
 
 The founding ART direction (2026-11-11) is archived in
 `legacy/docs/OWNER_DIRECTION_2026-11-11.md`. This file applies it alongside
 `AGENTS.md` and `docs/internals/overview.md`.
 
 ## Primary objective (final direction, 2026-11-11)
-ACOS is an agent-first Android application execution and verification environment, not a replacement mobile OS. Run real Android APKs with the highest practical compatibility, fastest verification loops, lowest memory and minimum engineering effort. Agents install, launch, inspect, interact with, reset and verify apps quickly and concurrently. Final compatibility testing happens on a real emulator or physical device; ACOS gives high-fidelity development verification without reproducing unnecessary phone infrastructure.
+Raydo is an agent-first Android application execution and verification environment, not a replacement mobile OS. Run real Android APKs with the highest practical compatibility, fastest verification loops, lowest memory and minimum engineering effort. Agents install, launch, inspect, interact with, reset and verify apps quickly and concurrently. Final compatibility testing happens on a real emulator or physical device; Raydo gives high-fidelity development verification without reproducing unnecessary phone infrastructure.
 
 Metric: **correctly verified tasks per GiB-minute at N=10 concurrent agents** (total attributable PSS over wall time, with the verification result counted only when it passes).
 
@@ -49,21 +49,21 @@ Also:
 | JNI | Reuse Google | |
 | libandroid_runtime | Reuse Google | Stock library; registration shims only where a native is missing |
 | libbinder / Parcel | Reuse Google | |
-| HWUI / Skia | Reuse Google | CPU Skia path first; `acos-render` only where measured to win or needed for compatibility |
+| HWUI / Skia | Reuse Google | CPU Skia path first; `raydo-render` only where measured to win or needed for compatibility |
 | ViewRootImpl | Reuse Google | |
-| Choreographer | Reuse Google | ACOS supplies the vsync source |
+| Choreographer | Reuse Google | Raydo supplies the vsync source |
 | AssetManager / overlays | Reuse Google | Static overlays through stock `ApkAssets`/idmap2 |
-| Binder transport | Keep the ACOS adapter | Userspace driver emulation to the Rust `ServiceHost`; optimise only if measured |
+| Binder transport | Keep the Raydo adapter | Userspace driver emulation to the Rust `ServiceHost`; optimise only if measured |
 | System services | Evaluate stock vs lightweight, per service | Rust serves only the transactions a test hits; unknown ones return a structured `UNSUPPORTED_*` error |
 | Window / surface | Investigate AOSP components before expanding custom code | |
-| Sessions | ACOS-specific (Rust) | Independent processes with isolated app state |
-| Observation / verification | ACOS-specific | Frame, tree, screenshot and verdict tooling |
-| Sandbox | Linux isolation plus ACOS orchestration | bwrap namespaces, plus the ACOS launcher and watchdog |
+| Sessions | Raydo-specific (Rust) | Independent processes with isolated app state |
+| Observation / verification | Raydo-specific | Frame, tree, screenshot and verdict tooling |
+| Sandbox | Linux isolation plus Raydo orchestration | bwrap namespaces, plus the Raydo launcher and watchdog |
 | Rust DEX VM | Frozen | Reference and explicit fallback only; no feature work |
 
 Notes on specific rows:
 - **Zygote:** adapt. Real ART with a correctly initialised lightweight fork (warm pool), only after the M-C milestone and only if it clears the gate.
-- **Graphics:** the earlier plan used a software path into `acos-render`. The current choice is stock libhwui with the CPU Skia path first. `acos-render` stays as the oracle-tuned fallback.
+- **Graphics:** the earlier plan used a software path into `raydo-render`. The current choice is stock libhwui with the CPU Skia path first. `raydo-render` stays as the oracle-tuned fallback.
 - **Binder protocol:** reuse. Replace only the transport (socket to the Rust `ServiceHost`). Do not build a larger `/dev/binder` emulation than the `BC_*`/`BR_*` commands the apps hit. A fake `/dev/binder` inside bwrap is not viable.
 
 ## Real Android behaviour
@@ -102,7 +102,7 @@ A missed deadline or failed framework integration does not abandon ART (standalo
 Never silently fall back between engines. The Rust VM stays as reference and explicit fallback. Changing the primary architecture, or abandoning ART, needs the owner's approval (`docs/OWNER_DIRECTION_2026-11-11.md` §10).
 
 ## Avoid rebuilding Android
-- Binder: keep the ACOS transport adapter. Do not commit to a larger `/dev/binder` emulation without verifying that the stock Binder/native object semantics are reusable. One ioctl (`BINDER_WRITE_READ`) is the clean hook.
+- Binder: keep the Raydo transport adapter. Do not commit to a larger `/dev/binder` emulation without verifying that the stock Binder/native object semantics are reusable. One ioctl (`BINDER_WRITE_READ`) is the clean hook.
 - Graphics: stock libhwui/Skia CPU first; our Rust renderer only where it shows a compatibility or performance advantage.
 - system_server: the goal is eliminating its resource cost, not eliminating it. Reuse a slice of Google's services if cheaper, safer and light.
 - SurfaceFlinger and kernel binder: not goals (owner, 2026-11-11).

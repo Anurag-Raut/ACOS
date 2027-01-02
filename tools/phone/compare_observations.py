@@ -2,12 +2,12 @@
 """compare_observations.py -- diff two replay_scenario.py observations.
 
 Usage:
-  tools/phone/compare_observations.py --acos DIR/observations.json \
+  tools/phone/compare_observations.py --raydo DIR/observations.json \
       --phone DIR/observations.json [--out report.md] [--title NAME]
 
 Emits a per-step table an agent can read:
 
-  step | kind | selector | ACOS (status / target / text set size) |
+  step | kind | selector | Raydo (status / target / text set size) |
   phone (same) | differences | class
 
 `class` is deliberately mechanical; PHONE-REF-1.md carries the human
@@ -17,8 +17,8 @@ classification:
   text-set              the visible text set differs
   state                 the target's enabled/checked differs
   status                one side passed and the other failed
-  missing-on-phone      ACOS resolved the selector, the phone did not
-  missing-on-acos       the phone resolved the selector, ACOS did not
+  missing-on-phone      Raydo resolved the selector, the phone did not
+  missing-on-raydo       the phone resolved the selector, Raydo did not
 """
 
 from __future__ import annotations
@@ -70,7 +70,7 @@ def classify(a, p):
         if pt is None and at is not None:
             return "missing-on-phone"
         if at is None and pt is not None:
-            return "missing-on-acos"
+            return "missing-on-raydo"
         return "status"
     cls = "match"
     if at is not None and pt is not None:
@@ -95,13 +95,13 @@ def classify(a, p):
 
 def main(argv=None):
     ap = argparse.ArgumentParser()
-    ap.add_argument("--acos", required=True)
+    ap.add_argument("--raydo", required=True)
     ap.add_argument("--phone", required=True)
     ap.add_argument("--out")
     ap.add_argument("--title", default="")
     args = ap.parse_args(argv)
 
-    A = load(args.acos)
+    A = load(args.raydo)
     P = load(args.phone)
     a_steps = {s["index"]: s for s in A.get("steps") or []}
     p_steps = {s["index"]: s for s in P.get("steps") or []}
@@ -120,7 +120,7 @@ def main(argv=None):
             "kind": ref.get("kind"),
             "selector": json.dumps(ref.get("selector"), sort_keys=True)
             if ref.get("selector") else "-",
-            "acos": "%s / %s / %s" % (
+            "raydo": "%s / %s / %s" % (
                 (a or {}).get("status", "-"), tgt_text((a or {}).get("target")),
                 fmt_bounds(tgt_bounds((a or {}).get("target")))),
             "phone": "%s / %s / %s" % (
@@ -134,11 +134,11 @@ def main(argv=None):
     lines = []
     title = args.title or (A.get("scenario") or {}).get("name") or "scenario"
     lines.append("### %s\n" % title)
-    lines.append("| step | kind | selector | ACOS status/target/bounds | phone status/target/bounds | text only ACOS | text only phone | class |")
+    lines.append("| step | kind | selector | Raydo status/target/bounds | phone status/target/bounds | text only Raydo | text only phone | class |")
     lines.append("|---|---|---|---|---|---|---|---|")
     for r in rows:
         lines.append("| %d | %s | `%s` | %s | %s | %s | %s | **%s** |" % (
-            r["index"], r["kind"], r["selector"][:70], r["acos"], r["phone"],
+            r["index"], r["kind"], r["selector"][:70], r["raydo"], r["phone"],
             ", ".join(r["text_only_ac"])[:90] or "-",
             ", ".join(r["text_only_phone"])[:90] or "-", r["class"]))
     lines.append("")

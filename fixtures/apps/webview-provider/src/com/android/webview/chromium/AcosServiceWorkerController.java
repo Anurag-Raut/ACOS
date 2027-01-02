@@ -18,10 +18,6 @@ public class AcosServiceWorkerController extends ServiceWorkerController {
     @Override
     public void setServiceWorkerClient(ServiceWorkerClient client) {
         mClient = client;
-        if (client != null) {
-            android.util.Log.w(WebViewChromiumFactoryProvider.TAG,
-                    "ServiceWorkerClient set; service worker request interception is unsupported");
-        }
     }
 
     ServiceWorkerClient client() {

@@ -5,7 +5,7 @@
 # Compares the committed physical-device captures (fixtures/reference-device/
 # <app>/snapshot-00-launch.json, API 35 / 400 dpi) with the API-34 ART
 # reference (fixtures/reference/<app>/art-api34-x86_64/ui_initial.xml, 420 dpi)
-# through `acos parity --recorded`. No phone, emulator or VM is required.
+# through `raydo parity --recorded`. No phone, emulator or VM is required.
 #
 # The density/inset ratio is applied to the device bounds first, so a
 # `bounds_differ_density` difference is expected and labelled; a text/class/id
@@ -13,16 +13,16 @@
 #
 # Usage:
 #   tools/parity/recorded.sh                 # writes results/parity/recorded.json
-#   ACOS_BIN=target/debug/acos tools/parity/recorded.sh
+#   RAYDO_BIN=target/debug/raydo tools/parity/recorded.sh
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-BIN="${ACOS_BIN:-$ROOT/target/release/acos}"
-OUT="${ACOS_PARITY_OUT:-$ROOT/results/parity}"
+BIN="${RAYDO_BIN:-$ROOT/target/release/raydo}"
+OUT="${RAYDO_PARITY_OUT:-$ROOT/results/parity}"
 APPS=(counter todo-list multi-activity form-validation)
 
 if [ ! -x "$BIN" ]; then
-    echo "parity-recorded: $BIN is not executable; build it first (cargo build -p acos-cli)" >&2
+    echo "parity-recorded: $BIN is not executable; build it first (cargo build -p raydo-cli)" >&2
     exit 2
 fi
 

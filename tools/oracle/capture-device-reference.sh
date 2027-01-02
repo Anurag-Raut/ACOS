@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# capture-device-reference.sh — capture `physical-device` evidence for the ACOS
+# capture-device-reference.sh — capture `physical-device` evidence for the Raydo
 # fixture apps on a connected physical Android phone.
 #
 # This is the physical-device sibling of capture-app-reference.sh. It records,
@@ -20,13 +20,13 @@
 # never raw `input tap`. Raw adb is used only for device facts, app-state clear,
 # logcat and uninstall fallback.
 #
-# Safety: only the four ACOS fixture packages are installed/uninstalled; no
+# Safety: only the four Raydo fixture packages are installed/uninstalled; no
 # account/security/connectivity/lock setting is touched; rotation goes through
 # `agent-device orientation` and is restored to `auto` at the end.
 #
 # Usage:
 #   tools/oracle/capture-device-reference.sh [app ...]
-#   ACOS_DEVICE_SERIAL=PHONE_SERIAL tools/oracle/capture-device-reference.sh
+#   RAYDO_DEVICE_SERIAL=PHONE_SERIAL tools/oracle/capture-device-reference.sh
 #
 # The APKs must already exist (tools/build/build-apps.sh). The device must be
 # connected, unlocked and authorised for USB debugging.
@@ -35,11 +35,11 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
 ADB="$SDK/platform-tools/adb"
-SERIAL="${ACOS_DEVICE_SERIAL:?set ACOS_DEVICE_SERIAL to the adb serial}"
-OUT_ROOT="${ACOS_DEVICE_REFERENCE_DIR:-$ROOT/fixtures/reference-device}"
-APPS_DIR="${ACOS_APPS_DIR:-$ROOT/fixtures/build/apps}"
-SCENARIO_DIR="${ACOS_SCENARIO_DIR:-$ROOT/scenarios}"
-EMULATOR_REF="${ACOS_EMULATOR_REF:-$ROOT/fixtures/reference}"
+SERIAL="${RAYDO_DEVICE_SERIAL:?set RAYDO_DEVICE_SERIAL to the adb serial}"
+OUT_ROOT="${RAYDO_DEVICE_REFERENCE_DIR:-$ROOT/fixtures/reference-device}"
+APPS_DIR="${RAYDO_APPS_DIR:-$ROOT/fixtures/build/apps}"
+SCENARIO_DIR="${RAYDO_SCENARIO_DIR:-$ROOT/scenarios}"
+EMULATOR_REF="${RAYDO_EMULATOR_REF:-$ROOT/fixtures/reference}"
 AGENT_DEVICE="${AGENT_DEVICE_BIN:-agent-device}"
 PYTHON="${PYTHON:-python3}"
 

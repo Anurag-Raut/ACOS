@@ -1,0 +1,41 @@
+version: 1
+name: guest-free-callback
+description: >-
+  A translated ARM app registers a guest native allocation free function; GC
+  invokes it through applyFreeFunction and the guest callback receives the exact
+  registered native pointer.
+app: fixtures/build/apps/guest-free-probe.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets:
+  memory_mib: 1024
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.guestfreeprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: free_status, text: {exact: "freed=1 bad=0 guest=1"}}
+      timeout_ms: 30000
+  - assert_text:
+      selector: {id: free_status}
+      text: {exact: "freed=1 bad=0 guest=1"}
+  - assert_log:
+      tag: AcosGuestFreeProbe
+      since_previous_step: false
+      patterns:
+        - '^ACOSPROBE guestfree freed=1 bad=0 guest=1$'
+      timeout_ms: 10000
+  - assert_no_crash: {}

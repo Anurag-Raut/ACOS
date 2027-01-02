@@ -8,13 +8,13 @@ cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
 OUT="${1:-results/handoff/PROCUID/scenarios}"
 mkdir -p "$OUT"
-ACOS=.cache/procuid-target/release/acos
+Raydo=.cache/procuid-target/release/raydo
 MAIN_ROOT="$(bash tools/dev/main-root.sh)"
-export ACOS_FONT_DIR=$MAIN_ROOT/.cache/boot/android-34/fonts
-export ACOS_VIEW_TEST_DIR="$PWD/.cache/lv"
-export ACOS_RUNTIME_DIR="$PWD/.cache/run"
-export ACOS_SESSION_SOCKET="$PWD/.cache/session.sock"
-export ACOS_ART_BIN="${ACOS_ART_BIN:-$PWD/.cache/procuid-target/release/acos-art}"
+export RAYDO_FONT_DIR=$MAIN_ROOT/.cache/boot/android-34/fonts
+export RAYDO_VIEW_TEST_DIR="$PWD/.cache/lv"
+export RAYDO_RUNTIME_DIR="$PWD/.cache/run"
+export RAYDO_SESSION_SOCKET="$PWD/.cache/session.sock"
+export RAYDO_ART_BIN="${RAYDO_ART_BIN:-$PWD/.cache/procuid-target/release/raydo-art}"
 
 : > "$OUT/runs.tsv"
 printf 'run_id\tscenario\tverdict\trc\twall_ms\n' >> "$OUT/runs.tsv"
@@ -32,7 +32,7 @@ run() {
     start=$(date +%s%3N)
     tools/art-runtime/run-exclusive.sh --task PROCUID -- \
         tools/guard/guarded.sh --mem 8G --time 500 -- \
-        env -u ACOS_HOME "$ACOS" verify "$scenario" --engine art --artifacts "$dir" \
+        env -u RAYDO_HOME "$Raydo" verify "$scenario" --engine art --artifacts "$dir" \
         > "$OUT/$id.console.txt" 2>&1
     rc=$?
     end=$(date +%s%3N)

@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
-# Install ACOS into a self-contained prefix (REL1a).
+# Install Raydo into a self-contained prefix (REL1a).
 #
 #   tools/release/install.sh [--prefix DIR] [--version V] [--from-target DIR] [--force]
 #                             [--register-mcp] [--strip [--symbols-dir DIR]]
 #                             [--no-boot-image]
 #
 # The install root is a copy of the checkout's *runtime* trees under
-# <prefix>/share/acos/<version>/ with the same relative layout the code already
+# <prefix>/share/raydo/<version>/ with the same relative layout the code already
 # uses (`.cache/art/sysroot`, `.cache/boot/android-34`,
-# `crates/acos-art/guest/java`), plus the five binaries and — when a pinned one
+# `crates/raydo-art/guest/java`), plus the five binaries and — when a pinned one
 # is available — the `network` module's `pasta` transport at `libexec/pasta`
 # together with its upstream licence and source notice under
-# `share/doc/acos/pasta/`. `<prefix>/bin/acos`
-# and `<prefix>/bin/acos-mcp` are thin wrappers that export ACOS_HOME and exec
-# the versioned binary, so ACOS runs from any directory with no checkout.
+# `share/doc/raydo/pasta/`. `<prefix>/bin/raydo`
+# and `<prefix>/bin/raydo-mcp` are thin wrappers that export RAYDO_HOME and exec
+# the versioned binary, so Raydo runs from any directory with no checkout.
 #
 # Nothing here needs root, downloads anything, or touches the source tree.
 #
@@ -24,7 +24,7 @@ set -euo pipefail
 SELF_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 REPO=$(cd -- "$SELF_DIR/../.." && pwd)
 
-PREFIX=${ACOS_PREFIX:-$HOME/.local}
+PREFIX=${RAYDO_PREFIX:-$HOME/.local}
 # The default version is the workspace version (Cargo.toml), so the two cannot drift.
 VERSION=$(awk -F'"' '/^\[workspace\.package\]/{w=1} w && /^version *=/{print $2; exit}' "$REPO/Cargo.toml")
 FROM_TARGET=
@@ -45,17 +45,17 @@ usage() {
     cat <<EOF
 Usage: $(basename "$0") [options]
 
-Builds (or takes) the ACOS binaries, installs them plus their runtime
-assets into <prefix>/share/acos/<version>/, points <prefix>/share/acos/current
-at it, and writes <prefix>/bin/{acos,acos-mcp} wrappers that export ACOS_HOME.
+Builds (or takes) the Raydo binaries, installs them plus their runtime
+assets into <prefix>/share/raydo/<version>/, points <prefix>/share/raydo/current
+at it, and writes <prefix>/bin/{raydo,raydo-mcp} wrappers that export RAYDO_HOME.
 
 Options:
-  --prefix DIR       install prefix (default: \$ACOS_PREFIX, else ~/.local)
+  --prefix DIR       install prefix (default: \$RAYDO_PREFIX, else ~/.local)
   --version V        version directory to install into (default: $VERSION)
   --from-target DIR  use DIR/<profile> binaries instead of building
   --profile P        release (default) | debug
   --pasta PATH       install this \`pasta\` binary as the relay's transport
-                     (default: \$ACOS_NET_PASTA, then <repo>/libexec/pasta, then
+                     (default: \$RAYDO_NET_PASTA, then <repo>/libexec/pasta, then
                      \`pasta\` on PATH); without one the network module stays
                      unavailable and the installer prints how to build it
   --force            overwrite an existing version directory built from
@@ -71,23 +71,23 @@ Options:
                      ~4 s here); the first launch then builds it
   -h, --help         this text
 
-Layout (under <prefix>/share/acos/<version>/):
-  bin/acos bin/acos-art bin/acos-mcp bin/acos-netd bin/acos-webview
+Layout (under <prefix>/share/raydo/<version>/):
+  bin/raydo bin/raydo-art bin/raydo-mcp bin/raydo-netd bin/raydo-webview
   libexec/pasta                   the pinned static transport (ADR-0030)
-  share/doc/acos/pasta/           pasta GPL-2.0-or-later licence + SOURCE.md (when pasta is shipped)
+  share/doc/raydo/pasta/           pasta GPL-2.0-or-later licence + SOURCE.md (when pasta is shipped)
   .cache/art/sysroot              read-only ART sysroot (the framework)
   .cache/boot/android-34          fonts, overlays, bootclasspath, system-apps
-  crates/acos-art/guest/java      guest Java sources (compiled at run time)
+  crates/raydo-art/guest/java      guest Java sources (compiled at run time)
   VERSION MANIFEST.txt            what this root contains
 
 Mutable state (data, sessions, sockets, build caches, the shared boot image)
-is created on demand under the same root: <prefix>/share/acos/<version>/.cache/.
+is created on demand under the same root: <prefix>/share/raydo/<version>/.cache/.
 
 Do not redistribute the prefix: it contains files extracted from Google's Android
 SDK system image, which the Android SDK terms cover (see docs/INSTALL.md).
 
-Uninstall: rm -rf <prefix>/share/acos/<version> <prefix>/bin/acos <prefix>/bin/acos-mcp
-(and <prefix>/share/acos if no other version is left).
+Uninstall: rm -rf <prefix>/share/raydo/<version> <prefix>/bin/raydo <prefix>/bin/raydo-mcp
+(and <prefix>/share/raydo if no other version is left).
 EOF
 }
 
@@ -127,7 +127,7 @@ elif [ -n "$SYMBOLS_DIR" ]; then
     die "--symbols-dir needs --strip"
 fi
 
-SHARE="$PREFIX/share/acos"
+SHARE="$PREFIX/share/raydo"
 FINAL_DEST="$SHARE/$VERSION"
 STAGE=
 STAGE_INSTALL=
@@ -153,11 +153,11 @@ cleanup_install() {
 trap cleanup_install EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-# acos-netd is the network module's relay supervisor (ADR-0030) and acos-webview
+# raydo-netd is the network module's relay supervisor (ADR-0030) and raydo-webview
 # is the webview module's shared host broker (ADR-0031); clients resolve both as
 # siblings of their own executable, so an install without them could never attach
 # `network:real` or `webview:real`.
-BINS=(acos acos-art acos-mcp acos-netd acos-webview)
+BINS=(raydo raydo-art raydo-mcp raydo-netd raydo-webview)
 
 # ---------------------------------------------------------------- binaries
 
@@ -178,10 +178,10 @@ else
     printf 'building %s binaries (%s)\n' "$PROFILE" "$TARGET_DIR"
     if [ "$PROFILE" = release ]; then
         ( cd "$REPO" && CARGO_TARGET_DIR="$TARGET_DIR" \
-            cargo build --release --offline -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview )
+            cargo build --release --offline -p raydo-cli -p raydo-art -p raydo-mcp -p raydo-netd -p raydo-webview )
     else
         ( cd "$REPO" && CARGO_TARGET_DIR="$TARGET_DIR" \
-            cargo build --offline -p acos-cli -p acos-art -p acos-mcp -p acos-netd -p acos-webview )
+            cargo build --offline -p raydo-cli -p raydo-art -p raydo-mcp -p raydo-netd -p raydo-webview )
     fi
     BIN_DIR="$TARGET_DIR/$PROFILE"
 fi
@@ -202,7 +202,7 @@ if [ "$STRIP" -eq 1 ]; then
         esac
     fi
     mkdir -p "$PREFIX"
-    STRIP_DIR=$(mktemp -d "$PREFIX/.acos-strip.XXXXXX")
+    STRIP_DIR=$(mktemp -d "$PREFIX/.raydo-strip.XXXXXX")
     INSTALL_BIN_DIR="$STRIP_DIR"
     for bin in "${BINS[@]}"; do
         # One private copy feeds the hash, the archive and the strip, so a build
@@ -248,7 +248,7 @@ mkdir -p "$DEST/bin"
 # `.cache/art` is a symlink into the main checkout) while symlinks **inside**
 # them are preserved: those are the sysroot's own relative links, and some of
 # them are already dangling in the source extraction. Afterwards the tree is
-# checked for a link that escapes the install root — an installed ACOS must not
+# checked for a link that escapes the install root — an installed Raydo must not
 # point back into a checkout.
 copy_tree() {
     local rel=$1 required=$2
@@ -269,38 +269,41 @@ copy_tree() {
 
 copy_tree ".cache/art/sysroot" 1
 copy_tree ".cache/boot/android-34" 1
-copy_tree "crates/acos-art/guest/java" 1
+copy_tree "crates/raydo-art/guest/java" 1
 copy_tree "research/art-feasibility/a-dalvikvm/bootclasspath.txt" 0
 
-# ------------------------------------------------ framework overlay v3
+# ------------------------------------------------ framework overlay v7
 FRAMEWORK_JAR="$DEST/.cache/art/sysroot/system/framework/framework.jar"
 [ -f "$FRAMEWORK_JAR" ] ||
     die "missing framework.jar at $FRAMEWORK_JAR (the sysroot copy is incomplete)"
-if grep -aqF 'acos-framework-overlay/v3' "$FRAMEWORK_JAR"; then
-    printf 'framework overlay: v3\n'
+[ -f "$DEST/.cache/art/sysroot/system/fonts/Roboto-Regular.ttf" ] ||
+    die "the sysroot has no /system/fonts, so no app can start; run tools/fetch/art-sysroot.sh --force and reinstall"
+if grep -aqF 'raydo-framework-overlay/v7' "$FRAMEWORK_JAR"; then
+    printf 'framework overlay: v6\n'
 elif grep -aqF 'Landroid/graphics/HardwareBitmapOverlay;' "$FRAMEWORK_JAR"; then
-    die "$FRAMEWORK_JAR has an older framework overlay: missing framework overlay v3 (TextureView in software windows); run tools/fetch/art-sysroot.sh --force and reinstall"
+    die "$FRAMEWORK_JAR has an older framework overlay: missing framework overlay v7 (software window surfaces, RenderNodes, background View.invalidate); run tools/fetch/art-sysroot.sh --force and reinstall"
 else
-    die "$FRAMEWORK_JAR is the stock framework.jar: missing framework overlay v3 (TextureView in software windows); run tools/fetch/art-sysroot.sh --force and reinstall"
+    die "$FRAMEWORK_JAR is the stock framework.jar: missing framework overlay v7 (software window surfaces, RenderNodes, background View.invalidate); run tools/fetch/art-sysroot.sh --force and reinstall"
 fi
 
 # ------------------------------------------------- the WebView provider and system apps
 # The `webview` module (ADR-0031) and the system-app modules (`system.launcher`,
 # `system.settings`, `system.permissions`, `system.notifications`) install guest
-# APKs of this repository. An installed ACOS has no checkout to build them from,
+# APKs of this repository. An installed Raydo has no checkout to build them from,
 # so the install carries them.
 #
 # They are always built from the sources of this checkout. The image keeps copies
 # too, but those are as old as the image: the WebView provider and the
-# `acos-webview` binary speak one private protocol, so an older provider must
+# `raydo-webview` binary speak one private protocol, so an older provider must
 # never go next to a newer binary.
 SYSTEM_APPS_DIR_REL=".cache/boot/android-34/system-apps"
 PROVIDER_REL="$SYSTEM_APPS_DIR_REL/com.android.webview.apk"
 SYSTEM_APP_SPECS=(
-    "launcher:com.acos.launcher.apk"
+    "launcher:com.raydo.launcher.apk"
     "settings:com.android.settings.apk"
     "permissioncontroller:com.android.permissioncontroller.apk"
     "systemui:com.android.systemui.apk"
+    "livepicker:com.android.wallpaper.livepicker.apk"
 )
 install_guest_apps() {
     local spec src dst names="" wv_dir="$DEST/.webview-provider-build"
@@ -315,7 +318,7 @@ install_guest_apps() {
     printf 'webview provider: %s (%s bytes)\n' "$PROVIDER_REL" "$(stat -c '%s' "$DEST/$PROVIDER_REL")"
 
     for spec in "${SYSTEM_APP_SPECS[@]}"; do names="$names ${spec%%:*}"; done
-    env -u ACOS_BUILD_ONLY ACOS_APP_ONLY="${names# }" "$REPO/tools/build/build-apps.sh" ||
+    env -u RAYDO_BUILD_ONLY RAYDO_APP_ONLY="${names# }" "$REPO/tools/build/build-apps.sh" ||
         die "building the system apps (${names# }) failed"
     for spec in "${SYSTEM_APP_SPECS[@]}"; do
         src=$(readlink -f -- "$REPO/fixtures/build/apps/${spec%%:*}.apk" || true)
@@ -335,15 +338,15 @@ install_guest_apps
 # binary's sha256, and the relay reports the tag it found next to the expected
 # one.
 #
-# The install must be self-contained (an installed ACOS has no checkout to find
+# The install must be self-contained (an installed Raydo has no checkout to find
 # a binary in), so this block copies the pinned binary to the one location
-# `acos doctor`, the relay supervisor and the scenario runners all read:
-# `<install root>/libexec/pasta` (see crates/acos-netd-ctl/src/pasta.rs).
+# `raydo doctor`, the relay supervisor and the scenario runners all read:
+# `<install root>/libexec/pasta` (see crates/raydo-netd-ctl/src/pasta.rs).
 # Nothing is downloaded: with no pinned binary on the host the installer prints
 # the exact recipe and the install stays honest (`pasta: missing`, and
 # `needs_env: [pasta]` scenarios are skipped rather than faked).
 PASTA_REL="libexec/pasta"
-PASTA_DOC_REL="share/doc/acos/pasta"
+PASTA_DOC_REL="share/doc/raydo/pasta"
 PASTA_RECORD="$REPO/research/spike-net/artifacts/passt-build.txt"
 PASTA_URL="https://passt.top/passt"
 PASTA_TAG=$(awk '/^pasta /{print $2; exit}' "$PASTA_RECORD" 2>/dev/null || true)
@@ -363,15 +366,15 @@ pasta_recipe() {
       make -C pasta-src static VERSION=$PASTA_TAG
       $0 --prefix $PREFIX --pasta pasta-src/pasta
   ...or drop it at <repo>/libexec/pasta and re-run this installer.
-  \`acos doctor\` reports \`pasta: missing\` until then, and scenarios that
-  declare \`needs_env: [pasta]\` are skipped (the default network profile is
-  off, so nothing else is affected).
+  \`raydo doctor\` reports \`pasta: missing\` until then, and scenarios that
+  declare \`needs_env: [pasta]\` are skipped. Apps that declare the INTERNET
+  permission start offline, and the launch reply says why.
 EOF
 }
 
 pasta_source() {
     if [ -n "$PASTA" ]; then printf '%s\n' "$PASTA"; return 0; fi
-    if [ -n "${ACOS_NET_PASTA:-}" ]; then printf '%s\n' "$ACOS_NET_PASTA"; return 0; fi
+    if [ -n "${RAYDO_NET_PASTA:-}" ]; then printf '%s\n' "$RAYDO_NET_PASTA"; return 0; fi
     local cand
     for cand in "$REPO/libexec/pasta" "$REPO/.cache/spike-net/bin/pasta"; do
         [ -f "$cand" ] && { printf '%s\n' "$cand"; return 0; }
@@ -431,10 +434,10 @@ install_pasta() {
     cat >"$doc_dir/SOURCE.md" <<EOF
 # pasta — third-party binary licence and corresponding source notice
 
-This ACOS installation contains the unmodified upstream \`pasta\` static binary at
+This Raydo installation contains the unmodified upstream \`pasta\` static binary at
 \`$PASTA_REL\` for the optional \`network:real\` module (ADR-0030). \`pasta\` is a
-separate standalone executable invoked by \`acos-netd\` and is never linked into
-any ACOS binary (ACOS itself is licensed under Apache-2.0).
+separate standalone executable invoked by \`raydo-netd\` and is never linked into
+any Raydo binary (Raydo itself is licensed under Apache-2.0).
 
 ## Provenance and build
 
@@ -474,9 +477,9 @@ publicly available from the upstream passt project:
 - **Tag:** \`$PASTA_TAG\`
 - **Commit:** \`$PASTA_COMMIT\`
 
-The ACOS project does not distribute \`pasta\` binaries. The installer copied this
+The Raydo project does not distribute \`pasta\` binaries. The installer copied this
 file from the machine that ran it. This notice is not a written offer from the
-ACOS project or its contributors. If you redistribute this binary, you must meet
+Raydo project or its contributors. If you redistribute this binary, you must meet
 the source conditions in section 3 of the GNU General Public License, version 2,
 for example by including the source code from the commit above.
 EOF
@@ -517,10 +520,10 @@ ensure_lz4_boot_image() {
     fi
     printf 'lz4 boot image: rebuilding\n'
     mkdir -p "$bootimg"
-    if ! env -u ACOS_CACHE_DIR -u ACOS_BOOT_IMAGE_CACHE -u ACOS_ART_BOOT_IMAGE \
-        -u ACOS_SHARED_BOOT_IMAGE -u ACOS_ART_DATA \
-        ACOS_HOME="$DEST" ACOS_ART_SYSROOT="$sysroot" \
-        "$DEST/bin/acos-art" build-image --out "$bootimg" --force >"$log" 2>&1; then
+    if ! env -u RAYDO_CACHE_DIR -u RAYDO_BOOT_IMAGE_CACHE -u RAYDO_ART_BOOT_IMAGE \
+        -u RAYDO_SHARED_BOOT_IMAGE -u RAYDO_ART_DATA \
+        RAYDO_HOME="$DEST" RAYDO_ART_SYSROOT="$sysroot" \
+        "$DEST/bin/raydo-art" build-image --out "$bootimg" --force >"$log" 2>&1; then
         tail -20 "$log" >&2 || true
         rm -f -- "$log"
         die "building the lz4 boot image failed"
@@ -543,10 +546,10 @@ MEDIA_LINE="not built (see the warning above); the first media use builds it"
 prebuild_media_bridge() {
     local started log="$DEST/.media-shim-build.log"
     started=$(date +%s%3N)
-    if env -u ACOS_CACHE_DIR -u ACOS_BOOT_IMAGE_CACHE -u ACOS_ART_BOOT_IMAGE \
-        -u ACOS_SHARED_BOOT_IMAGE -u ACOS_ART_DATA -u ACOS_ART_BUILD_CACHE \
-        ACOS_HOME="$DEST" ACOS_ART_SYSROOT="$DEST/.cache/art/sysroot" \
-        "$DEST/bin/acos-art" build-media-shim >"$log" 2>&1; then
+    if env -u RAYDO_CACHE_DIR -u RAYDO_BOOT_IMAGE_CACHE -u RAYDO_ART_BOOT_IMAGE \
+        -u RAYDO_SHARED_BOOT_IMAGE -u RAYDO_ART_DATA -u RAYDO_ART_BUILD_CACHE \
+        RAYDO_HOME="$DEST" RAYDO_ART_SYSROOT="$DEST/.cache/art/sysroot" \
+        "$DEST/bin/raydo-art" build-media-shim >"$log" 2>&1; then
         rm -f -- "$log"
         MEDIA_LINE="built in $(($(date +%s%3N) - started)) ms"
         return 0
@@ -562,7 +565,7 @@ printf 'media bridge: %s\n' "$MEDIA_LINE"
 # The guest's software GL provider (ANGLE on SwiftShader) is part of the sysroot
 # the copy above already carried (`<root>/.cache/art/sysroot/gles/<provider>/`),
 # so an install is GL-capable with no extra step. Report it, and fail closed if
-# the manifest it ships is unreadable: `acos doctor` verifies the bytes on every
+# the manifest it ships is unreadable: `raydo doctor` verifies the bytes on every
 # launch, so a half-copied provider must not look installed.
 GLES_LINE="none"
 GLES_DIR="$DEST/.cache/art/sysroot/gles/angle-swiftshader"
@@ -581,13 +584,13 @@ fi
 # ------------------------------------------------------------- metadata
 
 MANIFEST_ROOTS=()
-for d in bin libexec share .cache/art/sysroot .cache/boot/android-34 crates/acos-art/guest/java; do
+for d in bin libexec share .cache/art/sysroot .cache/boot/android-34 crates/raydo-art/guest/java; do
     [ -e "$DEST/$d" ] && MANIFEST_ROOTS+=("$d")
 done
 
 printf '%s\n' "$VERSION" >"$DEST/VERSION"
 {
-    printf 'ACOS %s\n' "$VERSION"
+    printf 'Raydo %s\n' "$VERSION"
     printf 'installed %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     printf 'source %s\n' "${FROM_TARGET:-$BIN_DIR}"
     printf 'gles %s\n' "$GLES_LINE"
@@ -597,10 +600,11 @@ printf '%s\n' "$VERSION" >"$DEST/VERSION"
 } >"$DEST/MANIFEST.txt"
 
 for rel in "$PROVIDER_REL" \
-    "$SYSTEM_APPS_DIR_REL/com.acos.launcher.apk" \
+    "$SYSTEM_APPS_DIR_REL/com.raydo.launcher.apk" \
     "$SYSTEM_APPS_DIR_REL/com.android.settings.apk" \
     "$SYSTEM_APPS_DIR_REL/com.android.permissioncontroller.apk" \
-    "$SYSTEM_APPS_DIR_REL/com.android.systemui.apk"; do
+    "$SYSTEM_APPS_DIR_REL/com.android.systemui.apk" \
+    "$SYSTEM_APPS_DIR_REL/com.android.wallpaper.livepicker.apk"; do
     grep -Fxq "$rel" "$DEST/MANIFEST.txt" ||
         die "installed MANIFEST.txt is missing required system app $rel"
 done
@@ -683,9 +687,9 @@ BOOT_LINE="not built (--no-boot-image); the first launch builds it"
 warm_boot_image() {
     local started out cache
     started=$(date +%s%3N)
-    if out=$(env -u ACOS_CACHE_DIR -u ACOS_BOOT_IMAGE_CACHE -u ACOS_ART_BOOT_IMAGE \
-        -u ACOS_SHARED_BOOT_IMAGE -u ACOS_ART_SYSROOT -u ACOS_ART_DATA \
-        ACOS_HOME="$DEST" "$DEST/bin/acos-art" warm-boot-image); then
+    if out=$(env -u RAYDO_CACHE_DIR -u RAYDO_BOOT_IMAGE_CACHE -u RAYDO_ART_BOOT_IMAGE \
+        -u RAYDO_SHARED_BOOT_IMAGE -u RAYDO_ART_SYSROOT -u RAYDO_ART_DATA \
+        RAYDO_HOME="$DEST" "$DEST/bin/raydo-art" warm-boot-image); then
         cache=$(sed -n 's/^boot_image: mode=shared-fixed cache=\(built\|hit\) .*/\1/p' <<<"$out")
         if [ -n "$cache" ]; then
             BOOT_LINE="$cache in $(($(date +%s%3N) - started)) ms"
@@ -699,32 +703,32 @@ if [ "$BOOT_IMAGE" -eq 1 ]; then warm_boot_image; fi
 printf 'boot image: %s\n' "$BOOT_LINE"
 
 # -------------------------------------------------------------- wrappers
-# ACOS_HOME resolves to the versioned root named by `current` at each start;
-# an explicit ACOS_HOME wins, and a running process keeps its resolved path.
+# RAYDO_HOME resolves to the versioned root named by `current` at each start;
+# an explicit RAYDO_HOME wins, and a running process keeps its resolved path.
 write_wrapper() {
     local name=$1 target="$SHARE/current"
     local path="$PREFIX/bin/$name"
     local tmp="$PREFIX/bin/.$name.tmp.$$"
     {
         printf '#!/bin/sh\n'
-        printf '# ACOS %s launcher (generated by tools/release/install.sh).\n' "$VERSION"
-        printf '# ACOS_HOME defaults to the version named by current at each start.\n'
-        printf 'if [ -z "${ACOS_HOME:-}" ]; then\n'
+        printf '# Raydo %s launcher (generated by tools/release/install.sh).\n' "$VERSION"
+        printf '# RAYDO_HOME defaults to the version named by current at each start.\n'
+        printf 'if [ -z "${RAYDO_HOME:-}" ]; then\n'
         printf '    if [ -d "%s" ]; then\n' "$target"
-        printf '        ACOS_HOME=$(cd -P -- "%s" && pwd) || ACOS_HOME="%s"\n' "$target" "$DEST"
+        printf '        RAYDO_HOME=$(cd -P -- "%s" && pwd) || RAYDO_HOME="%s"\n' "$target" "$DEST"
         printf '    else\n'
-        printf '        ACOS_HOME="%s"\n' "$DEST"
+        printf '        RAYDO_HOME="%s"\n' "$DEST"
         printf '    fi\n'
         printf 'fi\n'
-        printf 'export ACOS_HOME\n'
-        printf 'exec "$ACOS_HOME/bin/%s" "$@"\n' "$name"
+        printf 'export RAYDO_HOME\n'
+        printf 'exec "$RAYDO_HOME/bin/%s" "$@"\n' "$name"
     } >"$tmp"
     chmod 0755 "$tmp"
     mv -f -- "$tmp" "$path"
     printf 'wrote %s\n' "$path"
 }
-write_wrapper acos
-write_wrapper acos-mcp
+write_wrapper raydo
+write_wrapper raydo-mcp
 
 ln -s "$VERSION" "$SHARE/.current.tmp.$$"
 mv -Tf -- "$SHARE/.current.tmp.$$" "$SHARE/current"
@@ -740,25 +744,25 @@ SIZE=$(du -sh "$DEST" | cut -f1)
 FILES=$(grep -c '^bin/\|^libexec/\|^share/\|^\.cache/\|^crates/' "$DEST/MANIFEST.txt" || true)
 cat <<EOF
 
-installed ACOS $VERSION
+installed Raydo $VERSION
   root    $DEST
   size    $SIZE ($FILES files listed in MANIFEST.txt)
   current $SHARE/current -> $VERSION
-  wrapper $PREFIX/bin/acos, $PREFIX/bin/acos-mcp
+  wrapper $PREFIX/bin/raydo, $PREFIX/bin/raydo-mcp
   gles    $GLES_LINE
   lz4     $LZ4_LINE
   media   $MEDIA_LINE
   boot    $BOOT_LINE
 
 Next steps
-  1. preflight:   $PREFIX/bin/acos doctor   (the network line reads "pasta: <version>" or missing)
-  2. try it:      $PREFIX/bin/acos inspect app.apk
-  3. run:         $PREFIX/bin/acos launch app.apk --engine art --json
+  1. preflight:   $PREFIX/bin/raydo doctor   (the network line reads "pasta: <version>" or missing)
+  2. try it:      $PREFIX/bin/raydo inspect app.apk
+  3. run:         $PREFIX/bin/raydo launch app.apk --engine art --json
   4. real network (optional): the network module's real profile needs the
      pinned pasta; this installer put it at $DEST/libexec/pasta when one was
      available (see docs/INSTALL.md, "The network module's pasta")
   5. MCP (Claude Code, user scope):
-       $PREFIX/bin/acos-mcp is registered by:
+       $PREFIX/bin/raydo-mcp is registered by:
        tools/release/register-mcp.sh --prefix $PREFIX
      (or re-run this installer with --register-mcp; --dry-run prints the command)
 EOF

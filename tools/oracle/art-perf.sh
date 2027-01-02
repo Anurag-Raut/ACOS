@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 #
-# art-perf.sh — record ART-side wall-time reference for later ACOS benchmarks.
+# art-perf.sh — record ART-side wall-time reference for later Raydo benchmarks.
 #
 # Runs the `01_hello` console DEX 20 times on the API-34 emulator and measures
 # each `dalvikvm64` invocation ON DEVICE (nanosecond clock before/after, so adb
 # overhead is excluded).  If a benchmark program exists under
-# crates/acos-vm/benches/java/ (another agent is creating it) it is measured the
+# crates/raydo-vm/benches/java/ (another agent is creating it) it is measured the
 # same way; otherwise it is recorded as absent.
 #
 # Writes results/oracle/art-perf.json.  Labels: emulator under KVM, x86_64,
@@ -15,11 +15,11 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
 ADB="$SDK/platform-tools/adb"
-SERIAL="${ACOS_ORACLE_SERIAL:-emulator-5554}"
+SERIAL="${RAYDO_ORACLE_SERIAL:-emulator-5554}"
 RESULT_DIR="$ROOT/results/oracle"
 OUT="$RESULT_DIR/art-perf.json"
-DEVICE_DIR="/data/local/tmp/acos-perf"
-RUNS="${ACOS_PERF_RUNS:-20}"
+DEVICE_DIR="/data/local/tmp/raydo-perf"
+RUNS="${RAYDO_PERF_RUNS:-20}"
 
 log() { printf '[art-perf] %s\n' "$*"; }
 die() { printf '[art-perf] error: %s\n' "$*" >&2; exit 1; }
@@ -30,7 +30,7 @@ mkdir -p "$RESULT_DIR"
 HELLO_DEX="$ROOT/fixtures/build/dexprogs/01_hello/classes.dex"
 [ -f "$HELLO_DEX" ] || die "missing $HELLO_DEX (run tools/build/build-fixtures.sh)"
 
-BENCH_DEX="$(find "$ROOT/crates/acos-vm/benches/java" -name '*.dex' -print -quit 2>/dev/null || true)"
+BENCH_DEX="$(find "$ROOT/crates/raydo-vm/benches/java" -name '*.dex' -print -quit 2>/dev/null || true)"
 BENCH_CLASS=""
 if [ -n "$BENCH_DEX" ]; then
     # Prefer a class literally named Main; else the first class-ish dir name.
@@ -58,13 +58,13 @@ if [ -n "$BENCH_DEX" ]; then
     log "measuring benchmark: $BENCH_DEX ($RUNS runs)"
     bench_raw="$(push_and_run bench "$BENCH_DEX" "$RUNS")"
 else
-    log "no benchmark dex under crates/acos-vm/benches/java/ — recording as absent"
+    log "no benchmark dex under crates/raydo-vm/benches/java/ — recording as absent"
 fi
 
 # Device/environment facts.
 props="$("$ADB" -s "$SERIAL" shell 'getprop ro.build.type; getprop ro.product.cpu.abi; getprop ro.build.version.sdk; getprop dalvik.vm.usejit; getprop dalvik.vm.jitthreshold; getprop dalvik.vm.isa.x86_64.variant; getprop dalvik.vm.dex2oat-filter' 2>/dev/null | tr -d '\r' || true)"
 
-HELLO_RAW="$hello_raw" BENCH_RAW="$bench_raw" BENCH_DEX="$BENCH_DEX" PROPS="$props" ACOS_ROOT="$ROOT" \
+HELLO_RAW="$hello_raw" BENCH_RAW="$bench_raw" BENCH_DEX="$BENCH_DEX" PROPS="$props" RAYDO_ROOT="$ROOT" \
     "$(command -v python3)" - "$OUT" <<'PYEOF'
 import json, os, sys
 
@@ -131,11 +131,11 @@ doc = {
         "01_hello": dict({"invocation": "dalvikvm64 -cp classes.dex Main"}, **summarize(hello)),
     },
     "benchmark": (
-        dict({"source_dex": os.path.relpath(bench_dex, os.environ.get("ACOS_ROOT", ".")) if bench_dex else None,
+        dict({"source_dex": os.path.relpath(bench_dex, os.environ.get("RAYDO_ROOT", ".")) if bench_dex else None,
               "invocation": "dalvikvm64 -cp classes.dex " + ("Main" if bench_dex else "")},
              **summarize(bench))
         if bench_dex else
-        {"present": False, "note": "crates/acos-vm/benches/java/ had no built .dex at measurement time"}
+        {"present": False, "note": "crates/raydo-vm/benches/java/ had no built .dex at measurement time"}
     ),
     "generated_by": "tools/oracle/art-perf.sh",
 }

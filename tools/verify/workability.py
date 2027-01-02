@@ -15,14 +15,14 @@ import sys
 import time
 from pathlib import Path
 
-SCHEMA = "acos.workability.v1"
+SCHEMA = "raydo.workability.v1"
 ROOT = Path(__file__).resolve().parents[2]
 MANIFEST_PATH = ROOT / "tools" / "verify" / "suites" / "tier1-workability.yaml"
 QUARANTINE_PATH = ROOT / "tools" / "verify" / "quarantine.yaml"
-REQUIRED_BINARIES = ("acos", "acos-art", "acos-mcp", "acos-netd", "acos-webview")
-RUST_IGNORED_COUNTS = {"acos-cli": 30, "acos-mcp": 2}
-WEBVIEW_SETTINGS_TESTS = 9
-SKIP_ENV_VARS = ("ACOS_ALLOW_ART_SKIP", "ACOS_ALLOW_TEST_SKIP")
+REQUIRED_BINARIES = ("raydo", "raydo-art", "raydo-mcp", "raydo-netd", "raydo-webview")
+RUST_IGNORED_COUNTS = {"raydo-cli": 30, "raydo-mcp": 2}
+WEBVIEW_SETTINGS_TESTS = 14
+SKIP_ENV_VARS = ("RAYDO_ALLOW_ART_SKIP", "RAYDO_ALLOW_TEST_SKIP")
 _BUDGET_DEADLINE = None
 _INTERRUPTED_SIGNAL = None
 _INTERRUPT_RAISE = True
@@ -94,8 +94,8 @@ def base_env(root=ROOT, target_dir=None, profile="debug"):
     env = os.environ.copy()
     target = Path(target_dir or target_root(root))
     env["CARGO_TARGET_DIR"] = str(target)
-    env["ACOS_BIN"] = str(target / profile / "acos")
-    env["ACOS_ART_BIN"] = str(target / profile / "acos-art")
+    env["RAYDO_BIN"] = str(target / profile / "raydo")
+    env["RAYDO_ART_BIN"] = str(target / profile / "raydo-art")
     for key in SKIP_ENV_VARS:
         env.pop(key, None)
     return env
@@ -280,7 +280,7 @@ def audit_scenario_apps(root=ROOT):
         total += 1
         if os.path.isabs(raw):
             absolute += 1
-            if not os.path.isfile(raw):
+            if not (os.path.isfile(raw) or os.path.isdir(raw)):
                 errors.append(
                     {"scenario": rel, "app": raw, "error": "absolute app path does not exist"}
                 )
@@ -304,7 +304,7 @@ def audit_scenario_apps(root=ROOT):
                         "error": "relative app path escapes repo root",
                     }
                 )
-            elif not any(os.path.isfile(cand) for cand in candidates):
+            elif not any(os.path.isfile(cand) or os.path.isdir(cand) for cand in candidates):
                 errors.append(
                     {"scenario": rel, "app": raw, "error": "relative app path does not exist"}
                 )
@@ -439,7 +439,7 @@ def load_quarantine(path=QUARANTINE_PATH, today=None):
                 scalar = unquote_scalar(val)
                 if key == "version" and scalar != "1":
                     errors.append(f"line {lineno}: unsupported version {scalar!r}")
-                if key == "schema" and scalar != "acos.workability-quarantine.v1":
+                if key == "schema" and scalar != "raydo.workability-quarantine.v1":
                     errors.append(f"line {lineno}: unsupported schema {scalar!r}")
             elif key == "description" and val in (">", ">-", ">+", "|", "|-", "|+"):
                 block_scalar = True
@@ -1062,11 +1062,11 @@ def interpret_scenario_result(meta, res, scenario_timeout=300):
     }
 
 
-def doctor_capabilities(acos_bin, root, env):
+def doctor_capabilities(raydo_bin, root, env):
     caps = {}
     try:
         proc = subprocess.run(
-            [str(acos_bin), "doctor", "--json"],
+            [str(raydo_bin), "doctor", "--json"],
             cwd=str(root),
             env=env,
             capture_output=True,
@@ -1101,7 +1101,7 @@ def run_scenario_item(rel, pillar, ctx):
     missing_env = []
     if meta["needs_env"]:
         if ctx["caps"] is None:
-            ctx["caps"] = doctor_capabilities(ctx["acos"], ROOT, ctx["env"])
+            ctx["caps"] = doctor_capabilities(ctx["raydo"], ROOT, ctx["env"])
         missing_env = [name for name in meta["needs_env"] if not ctx["caps"].get(name)]
     if missing_env:
         item["status"] = "SKIP"
@@ -1117,7 +1117,7 @@ def run_scenario_item(rel, pillar, ctx):
         shutil.rmtree(adir, ignore_errors=True)
     item["artifacts"] = rel_path(adir)
     cmd = [
-        str(ctx["acos"]),
+        str(ctx["raydo"]),
         "verify",
         rel,
         "--json",
@@ -1294,15 +1294,15 @@ def run_mcp_full_item(ctx):
     except ValueError:
         if fixtures_root.is_dir():
             allowed_roots.append(str(fixtures_root))
-    env["ACOS_ALLOWED_ROOTS"] = os.pathsep.join(allowed_roots)
-    env["ACOS_ARTIFACTS_DIR"] = str(ctx["work_root"] / "mcp-artifacts-dir")
+    env["RAYDO_ALLOWED_ROOTS"] = os.pathsep.join(allowed_roots)
+    env["RAYDO_ARTIFACTS_DIR"] = str(ctx["work_root"] / "mcp-artifacts-dir")
     cmd = [
         sys.executable,
         str(ROOT / "tools" / "release" / "mcp_smoke.py"),
         "--mode",
         "full",
         "--mcp-bin",
-        str(ctx["target"] / ctx["profile"] / "acos-mcp"),
+        str(ctx["target"] / ctx["profile"] / "raydo-mcp"),
         "--apk",
         str(ROOT / "fixtures" / "build" / "apps" / "counter.apk"),
         "--text-apk",
@@ -1409,8 +1409,8 @@ def run_rust_ignored_item(crate, ctx, timeout=None):
         cmd.append("--release")
     cmd += ["-p", crate, "--", "--ignored", "--test-threads=1"]
     env = ctx["env"].copy()
-    env["ACOS_BIN"] = str(ctx["target"] / ctx["profile"] / "acos")
-    env["ACOS_ART_BIN"] = str(ctx["target"] / ctx["profile"] / "acos-art")
+    env["RAYDO_BIN"] = str(ctx["target"] / ctx["profile"] / "raydo")
+    env["RAYDO_ART_BIN"] = str(ctx["target"] / ctx["profile"] / "raydo-art")
     cmd = wrap_exclusive(cmd, "workability-rust-" + crate, "8G", timeout)
     log_path = ctx["logs"] / (re.sub(r"[^A-Za-z0-9_.-]+", "-", item_id) + ".log")
     res = run_command(cmd, ROOT, env, log_path, timeout=timeout)
@@ -1458,14 +1458,14 @@ def run_webview_settings_item(ctx):
     item_id = "webview:wv-settings"
     item = base_item(item_id, "webview_settings")
     env = ctx["env"].copy()
-    env["ACOS_WEBVIEW_TEST"] = "1"
-    cache = Path(env.get("ACOS_WEBVIEW_CACHE") or (ROOT / ".cache" / "wv"))
+    env["RAYDO_WEBVIEW_TEST"] = "1"
+    cache = Path(env.get("RAYDO_WEBVIEW_CACHE") or (ROOT / ".cache" / "wv"))
     cache.mkdir(parents=True, exist_ok=True)
-    env["ACOS_WEBVIEW_CACHE"] = str(cache)
+    env["RAYDO_WEBVIEW_CACHE"] = str(cache)
     cmd = ["tools/dev/q", "test", "--offline"]
     if ctx["profile"] == "release":
         cmd.append("--release")
-    cmd += ["-p", "acos-webview", "--test", "wv_settings", "--", "--test-threads=1"]
+    cmd += ["-p", "raydo-webview", "--test", "wv_settings", "--", "--test-threads=1"]
     timeout = ctx["webview_timeout"]
     cmd = wrap_exclusive(cmd, "workability-wv-settings", "8G", timeout)
     log_path = ctx["logs"] / "webview-wv-settings.log"
@@ -1492,7 +1492,7 @@ def run_webview_settings_item(ctx):
     item["wall_ms"] = res["wall_ms"]
     item["log"] = res["log"]
     item["detail"] = {
-        "crate": "acos-webview",
+        "crate": "raydo-webview",
         "rc": res.get("rc"),
         "q_log": q_log,
         "expected_tests": WEBVIEW_SETTINGS_TESTS,
@@ -1542,17 +1542,17 @@ def run_install_smoke_item(ctx):
     error_code = None
     env_clean = os.environ.copy()
     for key in (
-        "ACOS_HOME",
-        "ACOS_BIN",
-        "ACOS_ART_BIN",
-        "ACOS_SESSION_DAEMON",
-        "ACOS_SESSION_SOCKET",
-        "ACOS_RUNTIME_DIR",
-        "ACOS_LAUNCHER_APK",
-        "ACOS_SETTINGS_APK",
-        "ACOS_PERMISSION_CONTROLLER_APK",
-        "ACOS_SYSTEMUI_APK",
-        "ACOS_ALLOWED_ROOTS",
+        "RAYDO_HOME",
+        "RAYDO_BIN",
+        "RAYDO_ART_BIN",
+        "RAYDO_SESSION_DAEMON",
+        "RAYDO_SESSION_SOCKET",
+        "RAYDO_RUNTIME_DIR",
+        "RAYDO_LAUNCHER_APK",
+        "RAYDO_SETTINGS_APK",
+        "RAYDO_PERMISSION_CONTROLLER_APK",
+        "RAYDO_SYSTEMUI_APK",
+        "RAYDO_ALLOWED_ROOTS",
     ) + SKIP_ENV_VARS:
         env_clean.pop(key, None)
     try:
@@ -1591,7 +1591,7 @@ def run_install_smoke_item(ctx):
         elif res.get("rc") != 0:
             ok = False
             error_code = "INSTALL_FAILED"
-        installed = prefix / "bin" / "acos"
+        installed = prefix / "bin" / "raydo"
         if ok:
             res = run_command(
                 [str(installed), "--version"],
@@ -1693,7 +1693,7 @@ def parse_manifest(path=MANIFEST_PATH):
                 raise ValueError(f"unknown suite manifest key {key!r}")
         if "version" in data and data["version"] != 1:
             raise ValueError(f"unsupported suite manifest version {data['version']!r}")
-        if "schema" in data and data["schema"] != "acos.workability-suite.v1":
+        if "schema" in data and data["schema"] != "raydo.workability-suite.v1":
             raise ValueError(f"unsupported suite manifest schema {data['schema']!r}")
         entries = data.get("scenarios")
         if not isinstance(entries, list) or not entries:
@@ -1783,7 +1783,7 @@ def parse_manifest(path=MANIFEST_PATH):
                 scalar = unquote_scalar(val)
                 if key == "version" and scalar != "1":
                     line_error(lineno, f"unsupported version {scalar!r}")
-                if key == "schema" and scalar != "acos.workability-suite.v1":
+                if key == "schema" and scalar != "raydo.workability-suite.v1":
                     line_error(lineno, f"unsupported schema {scalar!r}")
                 continue
             if key == "description":
@@ -1917,7 +1917,7 @@ def build_plan(args, only_patterns):
     if profile == "release":
         protocol_cmd.append("--release")
     protocol_cmd += [
-        "-p", "acos-protocol",
+        "-p", "raydo-protocol",
         "--lib",
         "--test", "golden",
         "--test", "invariants",
@@ -1932,21 +1932,21 @@ def build_plan(args, only_patterns):
         if profile == "release":
             build_cmd.append("--release")
         if tier == 0:
-            build_cmd += ["-p", "acos-cli"]
+            build_cmd += ["-p", "raydo-cli"]
         else:
-            build_cmd += ["-p", "acos-cli", "-p", "acos-mcp", "-p", "acos-art", "-p", "acos-netd", "-p", "acos-webview"]
+            build_cmd += ["-p", "raydo-cli", "-p", "raydo-mcp", "-p", "raydo-art", "-p", "raydo-netd", "-p", "raydo-webview"]
         add({"id": "check:build", "kind": "check", "action": "build", "payload": build_cmd, "timeout": 900})
 
     mcp_cmd = ["tools/dev/q", "test", "--offline"]
     if profile == "release":
         mcp_cmd.append("--release")
-    mcp_cmd += ["-p", "acos-mcp", "--test", "docs", "--test", "guide", "--test", "documentation_args"]
-    add({"id": "check:mcp-docs-tests", "kind": "check", "action": "check_cmd", "payload": mcp_cmd, "timeout": 300, "acos_bin": True})
+    mcp_cmd += ["-p", "raydo-mcp", "--test", "docs", "--test", "guide", "--test", "documentation_args"]
+    add({"id": "check:mcp-docs-tests", "kind": "check", "action": "check_cmd", "payload": mcp_cmd, "timeout": 300, "raydo_bin": True})
 
     services_cmd = ["tools/dev/q", "test", "--offline"]
     if profile == "release":
         services_cmd.append("--release")
-    services_cmd += ["-p", "acos-services", "--test", "modules_doc", "--test", "module_kit"]
+    services_cmd += ["-p", "raydo-services", "--test", "modules_doc", "--test", "module_kit"]
     add({"id": "check:services-doc-tests", "kind": "check", "action": "check_cmd", "payload": services_cmd, "timeout": 300})
 
     add({"id": "check:scenario-app-audit", "kind": "check", "action": "audit_apps", "timeout": 60})
@@ -1972,8 +1972,8 @@ def build_plan(args, only_patterns):
         add({"id": "smoke:system-apps", "kind": "smoke_system_apps", "action": "smoke_system", "timeout": 360})
 
     if tier >= 2:
-        add({"id": "rust-ignored:acos-cli", "kind": "rust_ignored", "action": "rust_ignored", "payload": "acos-cli", "timeout": 2400})
-        add({"id": "rust-ignored:acos-mcp", "kind": "rust_ignored", "action": "rust_ignored", "payload": "acos-mcp", "timeout": 1200})
+        add({"id": "rust-ignored:raydo-cli", "kind": "rust_ignored", "action": "rust_ignored", "payload": "raydo-cli", "timeout": 2400})
+        add({"id": "rust-ignored:raydo-mcp", "kind": "rust_ignored", "action": "rust_ignored", "payload": "raydo-mcp", "timeout": 1200})
         add({"id": "webview:wv-settings", "kind": "webview_settings", "action": "webview_settings", "aliases": ["wv_settings", "wv_settings.rs"], "timeout": 1800})
         add({"id": "heavy:webview-heavy", "kind": "heavy_test", "action": "heavy", "payload": ("webview-heavy", "tools/art-runtime/test-webview-heavy.sh"), "timeout": 1800})
         add({"id": "heavy:s8-live", "kind": "heavy_test", "action": "heavy", "payload": ("s8-live", "tools/art-runtime/test-s8-live.sh"), "timeout": 1500})
@@ -2478,7 +2478,7 @@ def print_report_summary(report, out_path):
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(
         prog="workability",
-        description="Unified tiered ACOS workability regression suite.",
+        description="Unified tiered Raydo workability regression suite.",
     )
     parser.add_argument("--tier", type=int, choices=[0, 1, 2], default=0)
     parser.add_argument("--strict", action="store_true")
@@ -2570,7 +2570,7 @@ def main(argv=None):
         "target": target,
         "profile": profile,
         "env": env,
-        "acos": target / profile / "acos",
+        "raydo": target / profile / "raydo",
         "logs": logs_dir,
         "artifacts": artifacts_dir,
         "work_root": work_root,
@@ -2582,19 +2582,19 @@ def main(argv=None):
         "heavy_timeout": 1800,
         "webview_timeout": 1800,
     }
-    budget_raw = os.environ.get("ACOS_WORKABILITY_BUDGET_S")
+    budget_raw = os.environ.get("RAYDO_WORKABILITY_BUDGET_S")
     if budget_raw:
         try:
             budget_s = float(budget_raw)
         except ValueError:
             print(
-                f"workability: invalid ACOS_WORKABILITY_BUDGET_S: {budget_raw!r}",
+                f"workability: invalid RAYDO_WORKABILITY_BUDGET_S: {budget_raw!r}",
                 file=sys.stderr,
             )
             return 2
         if budget_s <= 0:
             print(
-                f"workability: invalid ACOS_WORKABILITY_BUDGET_S: {budget_raw!r}",
+                f"workability: invalid RAYDO_WORKABILITY_BUDGET_S: {budget_raw!r}",
                 file=sys.stderr,
             )
             return 2
@@ -2614,9 +2614,9 @@ def main(argv=None):
             action = desc["action"]
             if action == "check_cmd":
                 check_env = env
-                if desc.get("acos_bin"):
+                if desc.get("raydo_bin"):
                     check_env = env.copy()
-                    check_env["ACOS_BIN"] = str(ctx["acos"])
+                    check_env["RAYDO_BIN"] = str(ctx["raydo"])
                 items.append(
                     run_check_command_item(
                         desc["id"], desc["payload"], ctx, desc.get("timeout"), env=check_env

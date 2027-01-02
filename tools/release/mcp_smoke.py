@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""Drive a *installed* `acos-mcp` over MCP stdio and check the agent loop.
+"""Drive a *installed* `raydo-mcp` over MCP stdio and check the agent loop.
 
 This is the REL1c release smoke test: it talks to the server exactly as an MCP
 client would (newline-delimited JSON-RPC 2.0 on stdin/stdout), from an empty
 directory outside any checkout, and proves that the installed server drives a
 real session and a real scenario:
 
-    initialize -> tools/list -> acos_help
-    -> acos_launch (APK) -> acos_observe_tree ("0", "Increment")
-    -> acos_tap Increment -> acos_observe_tree ("1")
-    -> acos_destroy
-    -> acos_verify (optional scenario) -> verdict.json pass
+    initialize -> tools/list -> raydo_help
+    -> raydo_launch (APK) -> raydo_observe_tree ("0", "Increment")
+    -> raydo_tap Increment -> raydo_observe_tree ("1")
+    -> raydo_destroy
+    -> raydo_verify (optional scenario) -> verdict.json pass
 
 Every request and response frame is printed as one JSON line (so a run can be
 recorded verbatim), followed by one `{"check": ...}` line per assertion and a
@@ -18,14 +18,14 @@ final `{"smoke": "ok"|"fail", ...}` line. Exit status is 0 only when every check
 passed: a non-pass envelope or a missing node is a failure, never a skip.
 
 Usage:
-  tools/release/mcp_smoke.py --mcp-bin <prefix>/bin/acos-mcp \\
+  tools/release/mcp_smoke.py --mcp-bin <prefix>/bin/raydo-mcp \\
       --apk /path/to/counter.apk \\
       [--scenario /path/to/refapp-home.yaml --scenario-apk /path/to/refapp.apk \\
        --artifacts /path/to/rel1c-artifacts] [--timeout 600]
 
-The session engine (in-process Rust VM vs a running `acos serve --engine art`
-daemon) is whatever the server's environment selects (`ACOS_SESSION_DAEMON`,
-`ACOS_SESSION_SOCKET`), so the same client covers both.
+The session engine (in-process Rust VM vs a running `raydo serve --engine art`
+daemon) is whatever the server's environment selects (`RAYDO_SESSION_DAEMON`,
+`RAYDO_SESSION_SOCKET`), so the same client covers both.
 """
 
 from __future__ import annotations
@@ -46,32 +46,32 @@ PROTOCOL_VERSION = "2025-03-26"
 TAB_WAIT_SECONDS = 20
 
 FULL_MODE_TOOLS = {
-    "acos_action",
-    "acos_annotations",
-    "acos_capabilities",
-    "acos_destroy",
-    "acos_doctor",
-    "acos_files",
-    "acos_help",
-    "acos_inspect",
-    "acos_key",
-    "acos_launch",
-    "acos_logs",
-    "acos_net",
-    "acos_observe",
-    "acos_observe_tree",
-    "acos_record",
-    "acos_reset",
-    "acos_run",
-    "acos_run_dex",
-    "acos_service_ctl",
-    "acos_services",
-    "acos_status",
-    "acos_swipe",
-    "acos_tap",
-    "acos_test",
-    "acos_text",
-    "acos_verify",
+    "raydo_action",
+    "raydo_annotations",
+    "raydo_capabilities",
+    "raydo_destroy",
+    "raydo_doctor",
+    "raydo_files",
+    "raydo_help",
+    "raydo_inspect",
+    "raydo_key",
+    "raydo_launch",
+    "raydo_logs",
+    "raydo_net",
+    "raydo_observe",
+    "raydo_observe_tree",
+    "raydo_record",
+    "raydo_reset",
+    "raydo_run",
+    "raydo_run_dex",
+    "raydo_service_ctl",
+    "raydo_services",
+    "raydo_status",
+    "raydo_swipe",
+    "raydo_tap",
+    "raydo_test",
+    "raydo_text",
+    "raydo_verify",
 }
 
 
@@ -86,7 +86,7 @@ def reply_names_search_field(target, content_desc):
 
 
 def typed_reply_is_honest(target, query):
-    """The reply to `acos_text` either echoes the typed text, or -- when the engine
+    """The reply to `raydo_text` either echoes the typed text, or -- when the engine
     masks the field as a password -- carries `text_masked` and the exact count.
     Either is honest; a masked reply never proves the query by itself, so the
     flow's proof is the query in the next tree (checked separately)."""
@@ -202,7 +202,7 @@ def guide_text(result: dict) -> str:
 
 
 def envelope(result: dict) -> dict:
-    """The ACOS envelope carried as the tool result's first text item."""
+    """The Raydo envelope carried as the tool result's first text item."""
     content = result.get("content") or []
     if not content or content[0].get("type") != "text":
         raise SmokeError(f"tool result has no text envelope: {result}")
@@ -240,7 +240,7 @@ def named_texts(env: dict) -> list[str]:
     """Every **name** the tree reports: node `text`, else its `content_desc`.
 
     This is the platform's accessible-name composition, i.e. what an agent reads
-    off a node and what `acos_tap {"text": ...}` resolves (see
+    off a node and what `raydo_tap {"text": ...}` resolves (see
     docs/AGENT_GUIDE.md). React Native pressables are text-less `ViewGroup`s whose
     whole name is the content description, so a tab bar is only visible here.
     """
@@ -367,7 +367,7 @@ def png_ihdr(data: bytes):
 
 
 def check_screenshot(env: dict, result: dict, args):
-    """FB2b: `acos_observe_tree {"screenshot": true}` gives a real, bounded PNG."""
+    """FB2b: `raydo_observe_tree {"screenshot": true}` gives a real, bounded PNG."""
     import base64
 
     shot = (env.get("result") or {}).get("screenshot")
@@ -434,8 +434,8 @@ def check_screenshot(env: dict, result: dict, args):
         {"images": len(images), "mime": [i.get("mimeType") for i in images]},
     )
     preview_bytes = base64.b64decode(images[0]["data"])
-    max_bytes = int(os.environ.get("ACOS_MCP_MAX_IMAGE_BYTES", 512 * 1024))
-    max_side = int(os.environ.get("ACOS_MCP_PREVIEW_MAX_SIDE", 1280))
+    max_bytes = int(os.environ.get("RAYDO_MCP_MAX_IMAGE_BYTES", 512 * 1024))
+    max_side = int(os.environ.get("RAYDO_MCP_PREVIEW_MAX_SIDE", 1280))
     preview_ihdr = png_ihdr(preview_bytes)
     check(
         "screenshot_inline_preview_bounded",
@@ -473,16 +473,16 @@ def check_screenshot(env: dict, result: dict, args):
 
 def destroy_and_check(client: "Mcp", sid: str, args):
     destroyed = envelope(
-        client.call_tool("acos_destroy", {"session_id": sid}, timeout=args.timeout)
+        client.call_tool("raydo_destroy", {"session_id": sid}, timeout=args.timeout)
     )
     check(
-        "acos_destroy",
+        "raydo_destroy",
         destroyed.get("status") == "pass"
         and destroyed.get("result", {}).get("destroyed") is True,
         {"status": destroyed.get("status"), "result": destroyed.get("result")},
     )
     gone = envelope(
-        client.call_tool("acos_status", {"session_id": sid}, timeout=args.timeout)
+        client.call_tool("raydo_status", {"session_id": sid}, timeout=args.timeout)
     )
     check(
         "status_after_destroy",
@@ -497,7 +497,7 @@ def destroy_and_check(client: "Mcp", sid: str, args):
 
 
 def full_work_root() -> Path:
-    roots = os.environ.get("ACOS_ALLOWED_ROOTS")
+    roots = os.environ.get("RAYDO_ALLOWED_ROOTS")
     if roots:
         for raw in roots.split(os.pathsep):
             candidate = Path(raw)
@@ -508,18 +508,18 @@ def full_work_root() -> Path:
 
 def full_prelaunch(client: "Mcp", args, apk: Path, dex: Path,
                    test_app_apk: Path, test_apk: Path):
-    caps = envelope(client.call_tool("acos_capabilities", {}))
+    caps = envelope(client.call_tool("raydo_capabilities", {}))
     check(
-        "acos_capabilities",
+        "raydo_capabilities",
         caps.get("status") == "pass" and isinstance(caps.get("result"), dict),
         {"status": caps.get("status"), "error": caps.get("error")},
     )
     doctor = envelope(
-        client.call_tool("acos_doctor", {"base": {}}, timeout=args.timeout)
+        client.call_tool("raydo_doctor", {"base": {}}, timeout=args.timeout)
     )
     doctor_result = doctor.get("result") or {}
     check(
-        "acos_doctor",
+        "raydo_doctor",
         doctor.get("status") == "pass"
         and isinstance(doctor_result.get("checks"), list)
         and len(doctor_result.get("checks") or []) > 0,
@@ -531,13 +531,13 @@ def full_prelaunch(client: "Mcp", args, apk: Path, dex: Path,
     )
     inspected = envelope(
         client.call_tool(
-            "acos_inspect",
+            "raydo_inspect",
             {"apk": str(apk), "base": {}},
             timeout=args.timeout,
         )
     )
     check(
-        "acos_inspect",
+        "raydo_inspect",
         inspected.get("status") == "pass"
         and isinstance(inspected.get("result"), dict)
         and bool(inspected.get("result")),
@@ -545,17 +545,17 @@ def full_prelaunch(client: "Mcp", args, apk: Path, dex: Path,
     )
     ran_dex = envelope(
         client.call_tool(
-            "acos_run_dex",
+            "raydo_run_dex",
             {"base": {}, "path": str(dex)},
             timeout=args.timeout,
         )
     )
     dex_result = ran_dex.get("result") or {}
     check(
-        "acos_run_dex",
+        "raydo_run_dex",
         ran_dex.get("status") == "pass"
         and dex_result.get("exit_code") == 0
-        and "Hello, ACOS!" in (dex_result.get("stdout") or ""),
+        and "Hello, Raydo!" in (dex_result.get("stdout") or ""),
         {
             "status": ran_dex.get("status"),
             "exit_code": dex_result.get("exit_code"),
@@ -565,7 +565,7 @@ def full_prelaunch(client: "Mcp", args, apk: Path, dex: Path,
     )
     tested = envelope(
         client.call_tool(
-            "acos_test",
+            "raydo_test",
             {
                 "apk": str(test_app_apk),
                 "test_apk": str(test_apk),
@@ -578,7 +578,7 @@ def full_prelaunch(client: "Mcp", args, apk: Path, dex: Path,
     tested_result = tested.get("result") or {}
     tested_counts = tested_result.get("counts") or {}
     check(
-        "acos_test",
+        "raydo_test",
         tested.get("status") == "pass"
         and tested_result.get("outcome") == "finished"
         and (tested_counts.get("passed") or 0) >= 1
@@ -592,14 +592,14 @@ def full_prelaunch(client: "Mcp", args, apk: Path, dex: Path,
     )
     ran = envelope(
         client.call_tool(
-            "acos_run",
+            "raydo_run",
             {"apk": str(apk), "name": "mcp-full-smoke"},
             timeout=args.timeout,
         )
     )
     run_sid = ran.get("session_id") or (ran.get("result") or {}).get("session_id")
     check(
-        "acos_run",
+        "raydo_run",
         ran.get("status") == "pass" and bool(run_sid),
         {
             "status": ran.get("status"),
@@ -609,21 +609,21 @@ def full_prelaunch(client: "Mcp", args, apk: Path, dex: Path,
     )
     run_status = envelope(
         client.call_tool(
-            "acos_status", {"session_id": run_sid}, timeout=args.timeout
+            "raydo_status", {"session_id": run_sid}, timeout=args.timeout
         )
     )
     check(
-        "acos_run_session_status",
+        "raydo_run_session_status",
         run_status.get("status") == "pass",
         {"status": run_status.get("status"), "error": run_status.get("error")},
     )
     run_destroyed = envelope(
         client.call_tool(
-            "acos_destroy", {"session_id": run_sid}, timeout=args.timeout
+            "raydo_destroy", {"session_id": run_sid}, timeout=args.timeout
         )
     )
     check(
-        "acos_run_session_destroy",
+        "raydo_run_session_destroy",
         run_destroyed.get("status") == "pass"
         and (run_destroyed.get("result") or {}).get("destroyed") is True,
         {
@@ -636,20 +636,20 @@ def full_prelaunch(client: "Mcp", args, apk: Path, dex: Path,
 def full_primary_extras(client: "Mcp", args, sid: str, host_dir: Path):
     observed = envelope(
         client.call_tool(
-            "acos_observe",
+            "raydo_observe",
             {"session_id": sid, "tree": True},
             timeout=args.timeout,
         )
     )
     check(
-        "acos_observe",
+        "raydo_observe",
         observed.get("status") == "pass"
         and isinstance(observed.get("result"), dict),
         {"status": observed.get("status"), "error": observed.get("error")},
     )
     action = envelope(
         client.call_tool(
-            "acos_action",
+            "raydo_action",
             {
                 "session_id": sid,
                 "action": {"kind": "tap", "text": "Increment"},
@@ -658,7 +658,7 @@ def full_primary_extras(client: "Mcp", args, sid: str, host_dir: Path):
         )
     )
     check(
-        "acos_action",
+        "raydo_action",
         action.get("status") == "pass"
         and (action.get("result") or {}).get("accepted") is True,
         {
@@ -669,13 +669,13 @@ def full_primary_extras(client: "Mcp", args, sid: str, host_dir: Path):
     )
     swipe = envelope(
         client.call_tool(
-            "acos_swipe",
+            "raydo_swipe",
             {"session_id": sid, "direction": "up"},
             timeout=args.timeout,
         )
     )
     check(
-        "acos_swipe",
+        "raydo_swipe",
         swipe.get("status") == "pass"
         and (swipe.get("result") or {}).get("accepted") is True,
         {
@@ -686,25 +686,25 @@ def full_primary_extras(client: "Mcp", args, sid: str, host_dir: Path):
     )
     logs = envelope(
         client.call_tool(
-            "acos_logs",
+            "raydo_logs",
             {"session_id": sid, "all": True},
             timeout=args.timeout,
         )
     )
     check(
-        "acos_logs",
+        "raydo_logs",
         logs.get("status") == "pass" and isinstance(logs.get("result"), dict),
         {"status": logs.get("status"), "error": logs.get("error")},
     )
     listed = envelope(
         client.call_tool(
-            "acos_files",
+            "raydo_files",
             {"session_id": sid, "op": "ls", "path": "files"},
             timeout=args.timeout,
         )
     )
     check(
-        "acos_files_ls",
+        "raydo_files_ls",
         listed.get("status") == "pass",
         {"status": listed.get("status"), "error": listed.get("error")},
     )
@@ -714,7 +714,7 @@ def full_primary_extras(client: "Mcp", args, sid: str, host_dir: Path):
     host_dst = host_dir / "host-dst.txt"
     pushed = envelope(
         client.call_tool(
-            "acos_files",
+            "raydo_files",
             {
                 "session_id": sid,
                 "op": "push",
@@ -725,25 +725,25 @@ def full_primary_extras(client: "Mcp", args, sid: str, host_dir: Path):
         )
     )
     check(
-        "acos_files_push",
+        "raydo_files_push",
         pushed.get("status") == "pass",
         {"status": pushed.get("status"), "error": pushed.get("error")},
     )
     read = envelope(
         client.call_tool(
-            "acos_files",
+            "raydo_files",
             {"session_id": sid, "op": "read", "path": "files/full-smoke.txt"},
             timeout=args.timeout,
         )
     )
     check(
-        "acos_files_read",
+        "raydo_files_read",
         read.get("status") == "pass",
         {"status": read.get("status"), "error": read.get("error")},
     )
     pulled = envelope(
         client.call_tool(
-            "acos_files",
+            "raydo_files",
             {
                 "session_id": sid,
                 "op": "pull",
@@ -755,7 +755,7 @@ def full_primary_extras(client: "Mcp", args, sid: str, host_dir: Path):
         )
     )
     check(
-        "acos_files_pull",
+        "raydo_files_pull",
         pulled.get("status") == "pass"
         and host_dst.is_file()
         and host_dst.read_text(encoding="utf-8") == secret + "\n",
@@ -767,26 +767,26 @@ def full_primary_extras(client: "Mcp", args, sid: str, host_dir: Path):
     )
     removed = envelope(
         client.call_tool(
-            "acos_files",
+            "raydo_files",
             {"session_id": sid, "op": "rm", "path": "files/full-smoke.txt"},
             timeout=args.timeout,
         )
     )
     check(
-        "acos_files_rm",
+        "raydo_files_rm",
         removed.get("status") == "pass",
         {"status": removed.get("status"), "error": removed.get("error")},
     )
     services = envelope(
         client.call_tool(
-            "acos_services",
+            "raydo_services",
             {"base": {"session_id": sid}, "op": "list"},
             timeout=args.timeout,
         )
     )
     service_result = services.get("result") or {}
     check(
-        "acos_services",
+        "raydo_services",
         services.get("status") == "pass"
         and isinstance(service_result.get("modules"), list)
         and len(service_result.get("modules") or []) > 0,
@@ -798,7 +798,7 @@ def full_primary_extras(client: "Mcp", args, sid: str, host_dir: Path):
     )
     controlled = envelope(
         client.call_tool(
-            "acos_service_ctl",
+            "raydo_service_ctl",
             {
                 "base": {"session_id": sid},
                 "module": "ui",
@@ -809,13 +809,13 @@ def full_primary_extras(client: "Mcp", args, sid: str, host_dir: Path):
         )
     )
     check(
-        "acos_service_ctl",
+        "raydo_service_ctl",
         controlled.get("status") == "pass",
         {"status": controlled.get("status"), "error": controlled.get("error")},
     )
     net = envelope(
         client.call_tool(
-            "acos_net",
+            "raydo_net",
             {"base": {"session_id": sid}, "action": "status"},
             timeout=args.timeout,
         )
@@ -846,7 +846,7 @@ def full_primary_extras(client: "Mcp", args, sid: str, host_dir: Path):
         and '"status" was not applied' in net_text
     )
     check(
-        "acos_net",
+        "raydo_net",
         net.get("status") == "pass" or net_refused,
         {
             "status": net.get("status"),
@@ -855,19 +855,19 @@ def full_primary_extras(client: "Mcp", args, sid: str, host_dir: Path):
     )
     annotations = envelope(
         client.call_tool(
-            "acos_annotations",
+            "raydo_annotations",
             {"session_id": sid, "action": "list"},
             timeout=args.timeout,
         )
     )
     check(
-        "acos_annotations_list",
+        "raydo_annotations_list",
         annotations.get("status") == "pass",
         {"status": annotations.get("status"), "error": annotations.get("error")},
     )
     added = envelope(
         client.call_tool(
-            "acos_annotations",
+            "raydo_annotations",
             {
                 "session_id": sid,
                 "action": "add",
@@ -883,7 +883,7 @@ def full_primary_extras(client: "Mcp", args, sid: str, host_dir: Path):
         annotation = added_result
     annotation_id = annotation.get("id")
     check(
-        "acos_annotations_add",
+        "raydo_annotations_add",
         added.get("status") == "pass" and isinstance(annotation_id, int),
         {
             "status": added.get("status"),
@@ -893,7 +893,7 @@ def full_primary_extras(client: "Mcp", args, sid: str, host_dir: Path):
     )
     resolved = envelope(
         client.call_tool(
-            "acos_annotations",
+            "raydo_annotations",
             {
                 "session_id": sid,
                 "action": "resolve",
@@ -904,19 +904,19 @@ def full_primary_extras(client: "Mcp", args, sid: str, host_dir: Path):
         )
     )
     check(
-        "acos_annotations_resolve",
+        "raydo_annotations_resolve",
         resolved.get("status") == "pass",
         {"status": resolved.get("status"), "error": resolved.get("error")},
     )
     recording_idle = envelope(
         client.call_tool(
-            "acos_record",
+            "raydo_record",
             {"session_id": sid, "action": "status"},
             timeout=args.timeout,
         )
     )
     check(
-        "acos_record_status",
+        "raydo_record_status",
         recording_idle.get("status") == "pass",
         {
             "status": recording_idle.get("status"),
@@ -925,7 +925,7 @@ def full_primary_extras(client: "Mcp", args, sid: str, host_dir: Path):
     )
     recording = envelope(
         client.call_tool(
-            "acos_record",
+            "raydo_record",
             {
                 "session_id": sid,
                 "action": "start",
@@ -938,7 +938,7 @@ def full_primary_extras(client: "Mcp", args, sid: str, host_dir: Path):
     recording_result = recording.get("result") or {}
     recording_id = recording_result.get("recording_id")
     check(
-        "acos_record_start",
+        "raydo_record_start",
         recording.get("status") == "pass" and bool(recording_id),
         {
             "status": recording.get("status"),
@@ -949,14 +949,14 @@ def full_primary_extras(client: "Mcp", args, sid: str, host_dir: Path):
     time.sleep(1.0)
     stopped = envelope(
         client.call_tool(
-            "acos_record",
+            "raydo_record",
             {"session_id": sid, "action": "stop"},
             timeout=args.timeout,
         )
     )
     stopped_result = stopped.get("result") or {}
     check(
-        "acos_record_stop",
+        "raydo_record_stop",
         stopped.get("status") == "pass"
         and stopped_result.get("recording_id") == recording_id
         and (stopped_result.get("frames") or 0) >= 1,
@@ -969,14 +969,14 @@ def full_primary_extras(client: "Mcp", args, sid: str, host_dir: Path):
     )
     reset_task = envelope(
         client.call_tool(
-            "acos_reset",
+            "raydo_reset",
             {"session_id": sid, "scope": "task"},
             timeout=args.timeout,
         )
     )
     reset_task_result = reset_task.get("result") or {}
     check(
-        "acos_reset_task",
+        "raydo_reset_task",
         reset_task.get("status") == "pass"
         and reset_task_result.get("state_reset") is True
         and reset_task_result.get("data_cleared") is False,
@@ -992,7 +992,7 @@ def full_primary_extras(client: "Mcp", args, sid: str, host_dir: Path):
 def full_text_actions(client: "Mcp", args, sid: str, host_src: Path, secret: str):
     tapped = envelope(
         client.call_tool(
-            "acos_tap", {"session_id": sid, "id": "input"}, timeout=args.timeout
+            "raydo_tap", {"session_id": sid, "id": "input"}, timeout=args.timeout
         )
     )
     check(
@@ -1007,7 +1007,7 @@ def full_text_actions(client: "Mcp", args, sid: str, host_src: Path, secret: str
     )
     typed = envelope(
         client.call_tool(
-            "acos_text", {"session_id": sid, "text": "abc"}, timeout=args.timeout
+            "raydo_text", {"session_id": sid, "text": "abc"}, timeout=args.timeout
         )
     )
     check(
@@ -1023,7 +1023,7 @@ def full_text_actions(client: "Mcp", args, sid: str, host_src: Path, secret: str
     )
     cleared = envelope(
         client.call_tool(
-            "acos_text", {"session_id": sid, "clear": True}, timeout=args.timeout
+            "raydo_text", {"session_id": sid, "clear": True}, timeout=args.timeout
         )
     )
     check(
@@ -1040,7 +1040,7 @@ def full_text_actions(client: "Mcp", args, sid: str, host_src: Path, secret: str
     secret_file.write_text(secret + "\n", encoding="utf-8")
     from_file = envelope(
         client.call_tool(
-            "acos_text",
+            "raydo_text",
             {"session_id": sid, "from_file": str(secret_file)},
             timeout=args.timeout,
         )
@@ -1058,7 +1058,7 @@ def full_text_actions(client: "Mcp", args, sid: str, host_src: Path, secret: str
     )
     key = envelope(
         client.call_tool(
-            "acos_key", {"session_id": sid, "code": "back"}, timeout=args.timeout
+            "raydo_key", {"session_id": sid, "code": "back"}, timeout=args.timeout
         )
     )
     check(
@@ -1073,7 +1073,7 @@ def full_text_actions(client: "Mcp", args, sid: str, host_src: Path, secret: str
     )
     status = envelope(
         client.call_tool(
-            "acos_status", {"session_id": sid}, timeout=args.timeout
+            "raydo_status", {"session_id": sid}, timeout=args.timeout
         )
     )
     check(
@@ -1083,7 +1083,7 @@ def full_text_actions(client: "Mcp", args, sid: str, host_src: Path, secret: str
     )
     destroyed = envelope(
         client.call_tool(
-            "acos_destroy", {"session_id": sid}, timeout=args.timeout
+            "raydo_destroy", {"session_id": sid}, timeout=args.timeout
         )
     )
     check(
@@ -1099,9 +1099,9 @@ def full_text_actions(client: "Mcp", args, sid: str, host_src: Path, secret: str
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--mcp-bin", required=True, help="the acos-mcp binary or wrapper")
+    ap.add_argument("--mcp-bin", required=True, help="the raydo-mcp binary or wrapper")
     ap.add_argument("--apk", required=True, help="APK to launch (must be readable from here)")
-    ap.add_argument("--scenario", help="optional scenario YAML to run with acos_verify")
+    ap.add_argument("--scenario", help="optional scenario YAML to run with raydo_verify")
     ap.add_argument("--scenario-apk", help="APK the scenario should use (app: rewritten)")
     ap.add_argument("--artifacts", help="artifacts dir for the verify call")
     ap.add_argument("--timeout", type=float, default=600.0, help="per tool call, seconds")
@@ -1112,8 +1112,8 @@ def main() -> int:
         help="counter: 0 -> tap Increment -> 1 -> reset -> 0; refapp: launch, read the "
         "real RN tree, tap a bottom tab and require the tree to change; "
         "refapp-search: focus the search field by its `content_desc`, type with "
-        "`acos_text`, and require the query/results in the next tree; refapp-shot: "
-        "launch and ask acos_observe_tree for {screenshot: true}, then check the PNG "
+        "`raydo_text`, and require the query/results in the next tree; refapp-shot: "
+        "launch and ask raydo_observe_tree for {screenshot: true}, then check the PNG "
         "on disk (exists, < 1 MB, decodes, IHDR size, display_origin) and that the "
         "reply carries a bounded inline preview; full: exercise all 26 advertised "
         "real-ART MCP tools including counter, instrumented-test and text-input flows",
@@ -1137,7 +1137,7 @@ def main() -> int:
     )
     ap.add_argument(
         "--verify-engine",
-        help="optional engine argument for acos_verify. Omitted means the tool's "
+        help="optional engine argument for raydo_verify. Omitted means the tool's "
         "default (real ART); pass rust-vm only for the frozen VM",
     )
     ap.add_argument(
@@ -1146,22 +1146,22 @@ def main() -> int:
     )
     ap.add_argument(
         "--dex",
-        help="full mode: path to classes.dex for acos_run_dex",
+        help="full mode: path to classes.dex for raydo_run_dex",
     )
     ap.add_argument(
         "--test-app-apk",
-        help="full mode: app APK under test for acos_test "
+        help="full mode: app APK under test for raydo_test "
         "(default: fixtures/build/apps/testlab.apk)",
     )
     ap.add_argument(
         "--test-apk",
-        help="full mode: androidTest APK for acos_test "
+        help="full mode: androidTest APK for raydo_test "
         "(default: fixtures/build/apps/testlab-android-test.apk)",
     )
     args = ap.parse_args()
     labels = {}
     if args.mode.startswith("refapp"):
-        refapp_dir = os.environ.get("ACOS_REFAPP_DIR") or Path(__file__).resolve().parents[2] / ".cache/refapp"
+        refapp_dir = os.environ.get("RAYDO_REFAPP_DIR") or Path(__file__).resolve().parents[2] / ".cache/refapp"
         path = Path(refapp_dir) / "refapp-labels.json"
         if not path.is_file():
             print(f"mcp_smoke: --mode {args.mode} needs the private {path}", file=sys.stderr)
@@ -1218,10 +1218,10 @@ def main() -> int:
             "mcp_bin": str(mcp_bin),
             "apk": str(apk),
             "cwd": os.getcwd(),
-            "acos_home": env.get("ACOS_HOME"),
-            "acos_bin": env.get("ACOS_BIN"),
-            "allowed_roots": env.get("ACOS_ALLOWED_ROOTS"),
-            "session_daemon": env.get("ACOS_SESSION_DAEMON"),
+            "raydo_home": env.get("RAYDO_HOME"),
+            "raydo_bin": env.get("RAYDO_BIN"),
+            "allowed_roots": env.get("RAYDO_ALLOWED_ROOTS"),
+            "session_daemon": env.get("RAYDO_SESSION_DAEMON"),
         }
     )
 
@@ -1240,7 +1240,7 @@ def main() -> int:
         )
         check(
             "initialize",
-            init.get("serverInfo", {}).get("name") == "acos-mcp"
+            init.get("serverInfo", {}).get("name") == "raydo-mcp"
             and init.get("protocolVersion") == PROTOCOL_VERSION,
             init.get("serverInfo"),
         )
@@ -1249,13 +1249,13 @@ def main() -> int:
         tools = client.request("tools/list", {}).get("tools", [])
         names = {t.get("name") for t in tools}
         need = {
-            "acos_help",
-            "acos_launch",
-            "acos_observe_tree",
-            "acos_tap",
-            "acos_destroy",
-            "acos_verify",
-            "acos_doctor",
+            "raydo_help",
+            "raydo_launch",
+            "raydo_observe_tree",
+            "raydo_tap",
+            "raydo_destroy",
+            "raydo_verify",
+            "raydo_doctor",
         }
         check("tools/list", need <= names, sorted(names & need))
         available = {
@@ -1263,48 +1263,48 @@ def main() -> int:
         }
         check(
             "tools/available",
-            available.get("acos_launch") is True
-            and available.get("acos_verify") is True
-            and available.get("acos_observe_tree") is True,
+            available.get("raydo_launch") is True
+            and available.get("raydo_verify") is True
+            and available.get("raydo_observe_tree") is True,
             available,
         )
 
-        # acos_help with no topic returns the short overview (REL3b); the whole
+        # raydo_help with no topic returns the short overview (REL3b); the whole
         # guide is topic "all".
-        help_env = envelope(client.call_tool("acos_help", {}))
+        help_env = envelope(client.call_tool("raydo_help", {}))
         overview = help_env.get("result", {}).get("guide") or ""
-        full_env = envelope(client.call_tool("acos_help", {"topic": "all"}))
+        full_env = envelope(client.call_tool("raydo_help", {"topic": "all"}))
         guide = guide_text(full_env.get("result", {}))
         check(
-            "acos_help",
+            "raydo_help",
             help_env.get("status") == "pass"
             and 1000 < len(overview) < 6000
             and full_env.get("status") == "pass"
             and len(guide) > 20000
-            and "acos_tap" in guide,
+            and "raydo_tap" in guide,
             {"overview_chars": len(overview), "full_chars": len(guide)},
         )
-        full_env = envelope(client.call_tool("acos_help", {"topic": "all"}))
+        full_env = envelope(client.call_tool("raydo_help", {"topic": "all"}))
         full_guide = guide_text(full_env.get("result", {}))
         check(
-            "acos_help all",
+            "raydo_help all",
             full_env.get("status") == "pass"
             and len(full_guide) > 20000
-            and "acos_tap" in full_guide,
+            and "raydo_tap" in full_guide,
             {"chars": len(full_guide)},
         )
 
         if args.mode == "full":
             full_tmp = Path(
-                tempfile.mkdtemp(prefix="acos-mcp-full-", dir=str(full_work_root()))
+                tempfile.mkdtemp(prefix="raydo-mcp-full-", dir=str(full_work_root()))
             )
             full_prelaunch(client, args, apk, dex_path, test_app_apk, test_apk)
 
         launched = envelope(
-            client.call_tool("acos_launch", {"apk": str(apk)}, timeout=args.timeout)
+            client.call_tool("raydo_launch", {"apk": str(apk)}, timeout=args.timeout)
         )
         check(
-            "acos_launch",
+            "raydo_launch",
             launched.get("status") == "pass",
             {
                 "status": launched.get("status"),
@@ -1344,7 +1344,7 @@ def main() -> int:
             # already calls, not a separate capture tool.
             observe_args["screenshot"] = True
         tree0_result = client.call_tool(
-            "acos_observe_tree", observe_args, timeout=args.timeout
+            "raydo_observe_tree", observe_args, timeout=args.timeout
         )
         tree0 = envelope(tree0_result)
         texts0 = tree_texts(tree0)
@@ -1398,7 +1398,7 @@ def main() -> int:
                 check("refapp_onboarding_control_present", cta is not None, {"names": names[:40]})
                 stepped = envelope(
                     client.call_tool(
-                        "acos_tap", {"session_id": sid, "text": cta}, timeout=args.timeout
+                        "raydo_tap", {"session_id": sid, "text": cta}, timeout=args.timeout
                     )
                 )
                 check(
@@ -1409,7 +1409,7 @@ def main() -> int:
                 )
                 tree0 = envelope(
                     client.call_tool(
-                        "acos_observe_tree", {"session_id": sid}, timeout=args.timeout
+                        "raydo_observe_tree", {"session_id": sid}, timeout=args.timeout
                     )
                 )
                 texts0 = tree_texts(tree0)
@@ -1434,7 +1434,7 @@ def main() -> int:
             # FB1: the live channel types. Three claims, each an agent call:
             #  1. the field is named by its `content_desc` (its `text` is the
             #     placeholder), and the tap lands on it;
-            #  2. `acos_text` types after that tap -- the same guest `type_text`
+            #  2. `raydo_text` types after that tap -- the same guest `type_text`
             #     command a scenario `type` step sends;
             #  3. the next tree carries the query and the result list, so the
             #     flow is proven by the app's state, never by the call's status.
@@ -1464,7 +1464,7 @@ def main() -> int:
                 time.sleep(1)
                 current_env = envelope(
                     client.call_tool(
-                        "acos_observe_tree", {"session_id": sid}, timeout=args.timeout
+                        "raydo_observe_tree", {"session_id": sid}, timeout=args.timeout
                     )
                 )
                 current = field_geometry(current_env)
@@ -1473,7 +1473,7 @@ def main() -> int:
                 previous = current
             focused_tap = envelope(
                 client.call_tool(
-                    "acos_tap",
+                    "raydo_tap",
                     {"session_id": sid, "content_desc": field["content_desc"]},
                     timeout=args.timeout,
                 )
@@ -1515,7 +1515,7 @@ def main() -> int:
             for _ in range(10):
                 focus_env = envelope(
                     client.call_tool(
-                        "acos_observe_tree", {"session_id": sid}, timeout=args.timeout
+                        "raydo_observe_tree", {"session_id": sid}, timeout=args.timeout
                     )
                 )
                 focus_nodes = content_desc_nodes(focus_env, args.search_content_desc)
@@ -1535,13 +1535,13 @@ def main() -> int:
             )
             typed = envelope(
                 client.call_tool(
-                    "acos_text",
+                    "raydo_text",
                     {"session_id": sid, "text": args.search_text},
                     timeout=args.timeout,
                 )
             )
             check(
-                "acos_text_live",
+                "raydo_text_live",
                 typed.get("status") == "pass"
                 and typed.get("result", {}).get("action") == "text"
                 and typed.get("result", {}).get("accepted") is True
@@ -1578,7 +1578,7 @@ def main() -> int:
 
             typed_env = envelope(
                 client.call_tool(
-                    "acos_observe_tree", {"session_id": sid}, timeout=args.timeout
+                    "raydo_observe_tree", {"session_id": sid}, timeout=args.timeout
                 )
             )
             for _ in range(TAB_WAIT_SECONDS):
@@ -1587,7 +1587,7 @@ def main() -> int:
                 time.sleep(1)
                 typed_env = envelope(
                     client.call_tool(
-                        "acos_observe_tree", {"session_id": sid}, timeout=args.timeout
+                        "raydo_observe_tree", {"session_id": sid}, timeout=args.timeout
                     )
                 )
             typed_texts = tree_texts(typed_env)
@@ -1618,13 +1618,13 @@ def main() -> int:
         elif args.mode in {"counter", "full"}:
             tap_args = {"session_id": sid, "text": tap_text}
         tapped = (
-            envelope(client.call_tool("acos_tap", tap_args, timeout=args.timeout))
+            envelope(client.call_tool("raydo_tap", tap_args, timeout=args.timeout))
             if tap_args is not None
             else None
         )
         if tapped is not None:
             check(
-                "acos_tap",
+                "raydo_tap",
                 tapped.get("status") == "pass"
                 and tapped.get("result", {}).get("accepted") is True,
                 {
@@ -1668,7 +1668,7 @@ def main() -> int:
 
         tree1 = envelope(
             client.call_tool(
-                "acos_observe_tree", {"session_id": sid}, timeout=args.timeout
+                "raydo_observe_tree", {"session_id": sid}, timeout=args.timeout
             )
         )
         texts1 = tree_texts(tree1)
@@ -1682,7 +1682,7 @@ def main() -> int:
             # is confirmation rather than the only way to learn the count moved.
             changes = (tapped.get("result") or {}).get("changes")
             check(
-                "acos_tap_changes",
+                "raydo_tap_changes",
                 isinstance(changes, dict)
                 and changes.get("baseline") == "session"
                 and changes.get("truncated") is False
@@ -1696,7 +1696,7 @@ def main() -> int:
                 if "text" in (entry.get("fields") or {})
             ]
             check(
-                "acos_tap_changes_count_text",
+                "raydo_tap_changes_count_text",
                 len(text_changes) == 1
                 and text_changes[0]["fields"]["text"] == {"old": "0", "new": "1"}
                 and (changes or {}).get("added") == []
@@ -1707,13 +1707,13 @@ def main() -> int:
             # `diff: false` is the pre-FB3 reply: no `changes` key at all.
             no_diff = envelope(
                 client.call_tool(
-                    "acos_tap",
+                    "raydo_tap",
                     {"session_id": sid, "text": tap_text, "diff": False},
                     timeout=args.timeout,
                 )
             )
             check(
-                "acos_tap_diff_false",
+                "raydo_tap_diff_false",
                 no_diff.get("status") == "pass"
                 and no_diff.get("result", {}).get("accepted") is True
                 and "changes" not in (no_diff.get("result") or {}),
@@ -1724,7 +1724,7 @@ def main() -> int:
                 },
             )
         elif args.mode == "refapp-search":
-            # The search flow already proved its own state (`acos_text_live` +
+            # The search flow already proved its own state (`raydo_text_live` +
             # `refapp_search_results_after_typing`); nothing else is claimed here.
             pass
         else:
@@ -1740,7 +1740,7 @@ def main() -> int:
                     time.sleep(1)
                     tree1 = envelope(
                         client.call_tool(
-                            "acos_observe_tree", {"session_id": sid}, timeout=args.timeout
+                            "raydo_observe_tree", {"session_id": sid}, timeout=args.timeout
                         )
                     )
                     texts1 = tree_texts(tree1)
@@ -1770,21 +1770,21 @@ def main() -> int:
         if args.mode in {"counter", "full"}:
             reset = envelope(
                 client.call_tool(
-                    "acos_reset",
+                    "raydo_reset",
                     {"session_id": sid, "scope": "app"},
                     timeout=args.timeout,
                 )
             )
             reset_result = reset.get("result") or {}
             check(
-                "acos_reset",
+                "raydo_reset",
                 reset.get("status") == "pass"
                 and reset_result.get("data_cleared") is True,
                 {"status": reset.get("status"), "result": reset_result},
             )
             tree2 = envelope(
                 client.call_tool(
-                    "acos_observe_tree", {"session_id": sid}, timeout=args.timeout
+                    "raydo_observe_tree", {"session_id": sid}, timeout=args.timeout
                 )
             )
             texts2 = tree_texts(tree2)
@@ -1795,17 +1795,17 @@ def main() -> int:
             )
 
         destroyed = envelope(
-            client.call_tool("acos_destroy", {"session_id": sid}, timeout=args.timeout)
+            client.call_tool("raydo_destroy", {"session_id": sid}, timeout=args.timeout)
         )
         check(
-            "acos_destroy",
+            "raydo_destroy",
             destroyed.get("status") == "pass"
             and destroyed.get("result", {}).get("destroyed") is True,
             {"status": destroyed.get("status"), "result": destroyed.get("result")},
         )
         # After destroy the id is gone: status must say so, never `live: true`.
         gone = envelope(
-            client.call_tool("acos_status", {"session_id": sid}, timeout=args.timeout)
+            client.call_tool("raydo_status", {"session_id": sid}, timeout=args.timeout)
         )
         check(
             "status_after_destroy",
@@ -1823,7 +1823,7 @@ def main() -> int:
         if args.mode == "full":
             text_launched = envelope(
                 client.call_tool(
-                    "acos_launch", {"apk": str(text_apk)}, timeout=args.timeout
+                    "raydo_launch", {"apk": str(text_apk)}, timeout=args.timeout
                 )
             )
             sid = text_launched.get("session_id") or (
@@ -1845,7 +1845,7 @@ def main() -> int:
 
         if args.mode == "full" and not args.scenario:
             scratch_dir = Path(
-                tempfile.mkdtemp(prefix="acos-mcp-scenario-", dir=str(full_work_root()))
+                tempfile.mkdtemp(prefix="raydo-mcp-scenario-", dir=str(full_work_root()))
             )
             generated = scratch_dir / "mcp-full-smoke.scenario.yaml"
             generated.write_text(
@@ -1885,7 +1885,7 @@ def main() -> int:
 
         if args.scenario:
             scenario = Path(args.scenario).resolve()
-            artifacts = Path(args.artifacts or (Path.cwd() / "acos-artifacts")).resolve()
+            artifacts = Path(args.artifacts or (Path.cwd() / "raydo-artifacts")).resolve()
             if not scenario.is_file():
                 raise SmokeError(f"--scenario {scenario} is not a file")
             artifacts.mkdir(parents=True, exist_ok=True)
@@ -1893,7 +1893,7 @@ def main() -> int:
                 if scratch_dir is None:
                     scratch_dir = Path(
                         tempfile.mkdtemp(
-                            prefix="acos-mcp-scenario-", dir=str(full_work_root())
+                            prefix="raydo-mcp-scenario-", dir=str(full_work_root())
                         )
                     )
                 run_scenario = scratch_dir / (scenario.stem + ".scenario.yaml")
@@ -1929,7 +1929,7 @@ def main() -> int:
             )
             verified = envelope(
                 client.call_tool(
-                    "acos_verify",
+                    "raydo_verify",
                     {
                         "scenario": str(run_scenario),
                         "artifacts": str(artifacts),
@@ -1952,7 +1952,7 @@ def main() -> int:
                 None if verdict is None else (verdict.get("verdict") or verdict.get("status"))
             )
             check(
-                "acos_verify",
+                "raydo_verify",
                 verified.get("status") == "pass"
                 and verdict_state == "pass"
                 and verified.get("fidelity") == "art-reference"
@@ -1996,7 +1996,7 @@ def main() -> int:
     finally:
         try:
             if sid:
-                client.call_tool("acos_destroy", {"session_id": sid}, timeout=120)
+                client.call_tool("raydo_destroy", {"session_id": sid}, timeout=120)
         except Exception as e:
             print(f"mcp_smoke: destroy during teardown failed: {e}", file=sys.stderr)
         for directory in (full_tmp, scratch_dir):

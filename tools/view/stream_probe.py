@@ -5,11 +5,11 @@ This is the reference consumer of protocol v1 (`docs/LIVE_VIEW.md`). It saves th
 frames it receives and the action/event feed to a directory, then prints a JSON
 summary on stdout, so a test can assert on both without decoding images.
 
-    tools/view/stream_probe.py --socket /run/user/1000/acos-art-1-0/view.sock \
+    tools/view/stream_probe.py --socket /run/user/1000/raydo-art-1-0/view.sock \
         --out .cache/view1-probe/run1 --frames 4 --seconds 20
 
 Exit status is 0 when the hello arrived (and, with `--frames N`, when N frames
-arrived), 1 otherwise. Standard library only: it runs anywhere `acos` runs.
+arrived), 1 otherwise. Standard library only: it runs anywhere `raydo` runs.
 """
 
 from __future__ import annotations

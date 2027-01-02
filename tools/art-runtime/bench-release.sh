@@ -10,7 +10,7 @@
 # Examples
 #   tools/art-runtime/bench-release.sh --check
 #       Build (unless --no-build) and print the provenance stamp for
-#       target/release/{acos,acos-art}: profile, full sha256, verdict eligibility,
+#       target/release/{raydo,raydo-art}: profile, full sha256, verdict eligibility,
 #       host gate. No ART guest is started.
 #   tools/art-runtime/bench-release.sh --script tools/art-runtime/bench-session.sh \
 #       -- --n 1 --modes full --reps 5 --out results/bench/w29-session
@@ -18,10 +18,10 @@
 #   tools/art-runtime/bench-release.sh --script tools/art-runtime/bench-n.sh -- art 10
 #
 # Build: CARGO_TARGET_DIR=<target-dir> tools/guard/guarded.sh --mem ... -- cargo build
-# --release -p acos-cli -p acos-art  (the same guarded path the harnesses use).
+# --release -p raydo-cli -p raydo-art  (the same guarded path the harnesses use).
 #
 # Release-only rule (BENCHMARKS.md section 11): this wrapper refuses to hand a
-# debug binary to a harness. It exports ACOS_BENCH_PROFILE=release and passes
+# debug binary to a harness. It exports RAYDO_BENCH_PROFILE=release and passes
 # --target-dir/--profile to bench-session.sh; bench-n.sh and bench.sh already
 # read target/release and are refused here when --target-dir is custom.
 set -uo pipefail
@@ -35,8 +35,8 @@ TARGET_DIR="${CARGO_TARGET_DIR:-target}"
 NO_BUILD=0
 CHECK=0
 SCRIPT="$ROOT/tools/art-runtime/bench-session.sh"
-MEM="${ACOS_BENCH_MEM:-12G}"
-TIME="${ACOS_BENCH_TIME:-1200}"
+MEM="${RAYDO_BENCH_MEM:-12G}"
+TIME="${RAYDO_BENCH_TIME:-1200}"
 PASSTHRU=()
 
 while [ $# -gt 0 ]; do
@@ -57,8 +57,8 @@ case "$TARGET_DIR" in
     /*) BIN_ROOT="$TARGET_DIR" ;;
     *)  BIN_ROOT="$ROOT/$TARGET_DIR" ;;
 esac
-ACOS="$BIN_ROOT/release/acos"
-ACOS_ART="$BIN_ROOT/release/acos-art"
+Raydo="$BIN_ROOT/release/raydo"
+RAYDO_ART="$BIN_ROOT/release/raydo-art"
 
 echo "bench-release: repo $ROOT" >&2
 echo "bench-release: profile release, target dir $TARGET_DIR" >&2
@@ -66,12 +66,12 @@ echo "bench-release: profile release, target dir $TARGET_DIR" >&2
 # ---- build (guarded; same memory ceiling as the harnesses) ----
 if [ "$NO_BUILD" -eq 0 ]; then
     if ! CARGO_TARGET_DIR="$TARGET_DIR" "$ROOT/tools/guard/guarded.sh" --mem "$MEM" --time "$TIME" -- \
-            cargo build --release -p acos-cli -p acos-art; then
+            cargo build --release -p raydo-cli -p raydo-art; then
         echo "bench-release: release build failed; no benchmark was run" >&2
         exit 3
     fi
 fi
-for b in "$ACOS" "$ACOS_ART"; do
+for b in "$Raydo" "$RAYDO_ART"; do
     if [ ! -x "$b" ]; then
         echo "bench-release: $b missing (build it with this script, or --target-dir)" >&2
         exit 3
@@ -79,14 +79,14 @@ for b in "$ACOS" "$ACOS_ART"; do
 done
 
 # ---- provenance stamp (also used by --check) ----
-STAMP_JSON="$(python3 -I - "$ROOT" "$ACOS" "$ACOS_ART" <<'PY'
+STAMP_JSON="$(python3 -I - "$ROOT" "$Raydo" "$RAYDO_ART" <<'PY'
 import json
 import sys
 sys.path.insert(0, sys.argv[1] + "/tools/bench")
 import benchlib
-root, acos, acos_art = sys.argv[1], sys.argv[2], sys.argv[3]
+root, raydo, raydo_art = sys.argv[1], sys.argv[2], sys.argv[3]
 stamp = benchlib.provenance(
-    root, [acos, acos_art], profile="release",
+    root, [raydo, raydo_art], profile="release",
     gate=benchlib.host_gate(root, check_lock=False), engine="art")
 print(json.dumps(stamp, indent=2, sort_keys=True))
 PY
@@ -128,6 +128,6 @@ case "$(basename "$SCRIPT")" in
         ;;
 esac
 
-export ACOS_BENCH_PROFILE=release
+export RAYDO_BENCH_PROFILE=release
 echo "bench-release: running $SCRIPT ${PASSTHRU[*]}" >&2
 exec "$SCRIPT" "${PASSTHRU[@]}"

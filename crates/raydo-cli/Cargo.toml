@@ -1,0 +1,46 @@
+[package]
+name = "raydo-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "The `raydo` command-line interface."
+
+[[bin]]
+name = "raydo"
+path = "src/main.rs"
+
+[dependencies]
+raydo-apk = { path = "../raydo-apk" }
+raydo-art = { path = "../raydo-art" }
+# GLSHIP: the doctor reports the guest GL provider from the shared contract
+# (`raydo-gles-provider`), not from a second copy of the selection rule.
+raydo-gles-provider = { path = "../raydo-gles-provider" }
+raydo-jni = { path = "../raydo-jni" }
+raydo-dex = { path = "../raydo-dex" }
+raydo-mcp = { path = "../raydo-mcp" }
+raydo-native-loader = { path = "../raydo-native-loader" }
+# NET2: the session API's net controls (`raydo_net` serve verb) speak the relay
+# supervisor's own control protocol.
+raydo-netd = { path = "../raydo-netd" }
+raydo-protocol = { path = "../raydo-protocol" }
+raydo-render = { path = "../raydo-render" }
+raydo-wm = { path = "../raydo-wm" }
+raydo-runtime = { path = "../raydo-runtime" }
+raydo-sandbox = { path = "../raydo-sandbox" }
+raydo-services = { path = "../raydo-services" }
+raydo-verify = { path = "../raydo-verify" }
+raydo-vm = { path = "../raydo-vm" }
+raydo-webview = { path = "../raydo-webview" }
+clap = { version = "4", features = ["derive"] }
+crc32fast = "1"
+libc = "0.2"
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+assert_cmd = "2"
+raydo-test-support = { path = "../raydo-test-support" }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }

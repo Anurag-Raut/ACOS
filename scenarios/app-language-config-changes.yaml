@@ -1,0 +1,71 @@
+version: 1
+name: app-language-config-changes
+description: >-
+  An activity with configChanges locale and layoutDirection receives resolved
+  multi-tag application locale configurations and layout direction after an app
+  language change and after a system locale change, including the live ui
+  control reply direction.
+app: fixtures/build/apps/app-language.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.applanguage/.MainActivity
+      clear_state: true
+
+  - wait_for:
+      selector: {id: status, text: {contains: "loc=en-US"}}
+      timeout_ms: 15000
+
+  - tap:
+      selector: {id: btn_config}
+
+  - wait_for:
+      selector: {id: newcfg, text: {contains: "new=loc:en-US,dir:ltr"}}
+      timeout_ms: 15000
+
+  - tap:
+      selector: {id: btn_fr_ar}
+
+  - wait_for:
+      selector: {id: status, text: {contains: "res=loc:ar,fr,en-US,dir:rtl"}}
+      timeout_ms: 15000
+
+  - assert_text:
+      selector: {id: newcfg}
+      text: {exact: "new=loc:ar,fr,en-US,dir:rtl"}
+
+  - assert_text:
+      selector: {id: message}
+      text: {exact: "مرحبا"}
+
+  - service_ctl:
+      module: ui
+      op: set_locale
+      args: {locale: de-DE}
+      expect:
+        ok: true
+        module: ui
+        op: set_locale
+        locale: de-DE
+        layout_direction: 1
+        broadcast_action: android.intent.action.LOCALE_CHANGED
+
+  - wait_for:
+      selector: {id: status, text: {contains: "res=loc:ar,fr,de-DE,dir:rtl"}}
+      timeout_ms: 15000
+
+  - assert_text:
+      selector: {id: newcfg}
+      text: {exact: "new=loc:ar,fr,de-DE,dir:rtl"}
+
+  - assert_text:
+      selector: {id: message}
+      text: {exact: "مرحبا"}
+
+  - assert_no_crash: {}

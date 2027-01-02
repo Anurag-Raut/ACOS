@@ -37,17 +37,17 @@
 #   # 1. build both arms into their own target dirs (no shared lock needed)
 #   cd <worktree A>; git checkout mproc1
 #   CARGO_TARGET_DIR=<A>/.cache/ab-target CARGO_PROFILE_DEV_DEBUG=0 \
-#     cargo build --release -p acos-cli -p acos-art
+#     cargo build --release -p raydo-cli -p raydo-art
 #   cd <worktree B>; git checkout mproc2
 #   CARGO_TARGET_DIR=<B>/.cache/ab-target CARGO_PROFILE_DEV_DEBUG=0 \
-#     cargo build --release -p acos-cli -p acos-art
+#     cargo build --release -p raydo-cli -p raydo-art
 #
 #   # 2. run the arms (each acquires the shared lock per phase internally)
 #   tools/bench/mproc2-ab.sh --arm a --root <worktree A> --target <A>/.cache/ab-target
 #   tools/bench/mproc2-ab.sh --arm b --root <worktree B> --target <B>/.cache/ab-target
 #   tools/bench/mproc2-ab.sh --compare <run-a-dir> <run-b-dir>
 #
-# The script never invents numbers: it shells out to tools/bench/acos-bench.sh
+# The script never invents numbers: it shells out to tools/bench/raydo-bench.sh
 # with `--no-build --phases memory,cold,latency` and then compares the two stored
 # runs with tools/bench/ab-compare.py. A missing run directory or a failed phase
 # is a hard error.
@@ -90,16 +90,16 @@ if [ "$mode" = arm ]; then
     [ -n "$target" ] && [ -d "$target" ] || { echo "mproc2-ab: --target must be a built target dir" >&2; exit 2; }
     out="$ROOT/results/bench/mproc2-ab-$arm"
     mkdir -p "$out"
-    # `acos-bench.sh` reads the arm's binaries from its own checkout + target;
+    # `raydo-bench.sh` reads the arm's binaries from its own checkout + target;
     # run it from that worktree so `resolve_binary` finds the arm's build, and
-    # pin ACOS_ART_BIN explicitly so the engine never falls back to another
+    # pin RAYDO_ART_BIN explicitly so the engine never falls back to another
     # arm's binary.
     exec env \
         CARGO_TARGET_DIR="$target" \
-        ACOS_ART_BIN="$target/release/acos-art" \
-        ACOS_BENCH_TASK="MPROC2-AB-$arm" \
-        ACOS_BENCH_SCRATCH="$ROOT/.cache/mproc2-ab-$arm" \
-        "$worktree/tools/bench/acos-bench.sh" \
+        RAYDO_ART_BIN="$target/release/raydo-art" \
+        RAYDO_BENCH_TASK="MPROC2-AB-$arm" \
+        RAYDO_BENCH_SCRATCH="$ROOT/.cache/mproc2-ab-$arm" \
+        "$worktree/tools/bench/raydo-bench.sh" \
         --no-build \
         --reps "$reps" \
         --phases memory,cold,latency \

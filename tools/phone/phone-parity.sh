@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 #
-# phone-parity.sh -- phone-vs-ACOS **frame** parity for the counter fixture.
+# phone-parity.sh -- phone-vs-Raydo **frame** parity for the counter fixture.
 #
 # Installs ONE of our own fixture APKs (`dev.acos.fixtures.counter`) on the
 # explicitly named device, launches it, screenshots before/after a tap of the
-# increment button, captures the matching ACOS frames through the `acos serve`
+# increment button, captures the matching Raydo frames through the `raydo serve`
 # daemon, uninstalls the fixture, and reports the before/after SSIM with the
 # status and navigation bars masked.
 #
 # Rules (enforced here, never overridable):
-#   * only the named serial is touched (`ACOS_DEVICE`, required);
+#   * only the named serial is touched (`RAYDO_DEVICE`, required);
 #   * only the `dev.acos.fixtures.*` fixture is installed/uninstalled;
 #   * no device setting is changed (no `settings put`, no `svc`, no reboot);
 #   * work is done in a scratch directory that is removed on exit.
@@ -19,8 +19,8 @@
 # interactively, but a repeatable parity harness installs its own fixture,
 # taps it, and uninstalls it with the documented adb primitives.
 #
-# The tap coordinates come from the ACOS `observe --tree` `id/inc` node (the
-# same resource-id selector the product path uses), so the phone and ACOS are
+# The tap coordinates come from the Raydo `observe --tree` `id/inc` node (the
+# same resource-id selector the product path uses), so the phone and Raydo are
 # driven from one source of truth.
 #
 # Exit codes: 0 = parity captured, 2 = usage/environment error, 3 = skipped
@@ -28,18 +28,18 @@
 #
 # Usage:
 #   tools/phone/phone-parity.sh [APK]
-#   ACOS_BIN=target/release/acos ACOS_DEVICE=PHONE_SERIAL tools/phone/phone-parity.sh
+#   RAYDO_BIN=target/release/raydo RAYDO_DEVICE=PHONE_SERIAL tools/phone/phone-parity.sh
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-SERIAL="${ACOS_DEVICE:-}"
-[ -n "$SERIAL" ] || { echo "phone-parity: ACOS_DEVICE is not set to an adb serial; SKIPPED (no false pass)" >&2; exit 3; }
-APK="${1:-${ACOS_PHONE_APK:-$ROOT/fixtures/build/apps/counter.apk}}"
+SERIAL="${RAYDO_DEVICE:-}"
+[ -n "$SERIAL" ] || { echo "phone-parity: RAYDO_DEVICE is not set to an adb serial; SKIPPED (no false pass)" >&2; exit 3; }
+APK="${1:-${RAYDO_PHONE_APK:-$ROOT/fixtures/build/apps/counter.apk}}"
 PKG="dev.acos.fixtures.counter"
 ACTIVITY="$PKG/.MainActivity"
-BIN="${ACOS_BIN:-$ROOT/target/release/acos}"
-OUT="${ACOS_PHONE_PARITY_OUT:-$ROOT/results/parity}"
-SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/acos-phone-parity.XXXXXX")"
+BIN="${RAYDO_BIN:-$ROOT/target/release/raydo}"
+OUT="${RAYDO_PHONE_PARITY_OUT:-$ROOT/results/parity}"
+SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/raydo-phone-parity.XXXXXX")"
 # Masked bands: the phone's status bar at the top and navigation bar at the
 # bottom. 150 px covers a 1080-wide display at 400-420 dpi.
 MASK_TOP=150
@@ -73,7 +73,7 @@ if [ ! -f "$APK" ]; then
     exit 2
 fi
 if [ ! -x "$BIN" ]; then
-    echo "phone-parity: $BIN is not executable (build acos-cli first)" >&2
+    echo "phone-parity: $BIN is not executable (build raydo-cli first)" >&2
     exit 2
 fi
 if ! command -v python3 >/dev/null 2>&1; then
@@ -89,34 +89,34 @@ mkdir -p "$OUT" "$SCRATCH"
 echo "phone-parity: serial=$SERIAL apk=$APK scratch=$SCRATCH"
 
 # ---------------------------------------------------------------------------
-# ACOS side: daemon session, before frame, tree coordinates.
+# Raydo side: daemon session, before frame, tree coordinates.
 # ---------------------------------------------------------------------------
-export ACOS_BOOT_DIR="${ACOS_BOOT_DIR:-$ROOT/.cache/boot/android-34}"
-export ACOS_RUNTIME_DIR="$SCRATCH/rt"
-mkdir -p "$ACOS_RUNTIME_DIR"
+export RAYDO_BOOT_DIR="${RAYDO_BOOT_DIR:-$ROOT/.cache/boot/android-34}"
+export RAYDO_RUNTIME_DIR="$SCRATCH/rt"
+mkdir -p "$RAYDO_RUNTIME_DIR"
 "$BIN" serve >"$SCRATCH/serve.log" 2>&1 &
 DAEMON_PID=$!
 for _ in $(seq 1 100); do
-    [ -S "$ACOS_RUNTIME_DIR/session.sock" ] && break
+    [ -S "$RAYDO_RUNTIME_DIR/session.sock" ] && break
     sleep 0.1
 done
-if [ ! -S "$ACOS_RUNTIME_DIR/session.sock" ]; then
-    echo "phone-parity: ACOS daemon did not start; see $SCRATCH/serve.log" >&2
+if [ ! -S "$RAYDO_RUNTIME_DIR/session.sock" ]; then
+    echo "phone-parity: Raydo daemon did not start; see $SCRATCH/serve.log" >&2
     exit 1
 fi
 
-"$BIN" launch "$APK" --keep --timeout 900 --json >"$SCRATCH/acos-launch.json" 2>/dev/null || {
-    echo "phone-parity: acos launch failed" >&2
+"$BIN" launch "$APK" --keep --timeout 900 --json >"$SCRATCH/raydo-launch.json" 2>/dev/null || {
+    echo "phone-parity: raydo launch failed" >&2
     exit 1
 }
-"$BIN" observe --frame --screenshot "$SCRATCH/acos-before.png" --json \
-    >"$SCRATCH/acos-before.json" 2>/dev/null || {
-    echo "phone-parity: acos before frame failed" >&2
+"$BIN" observe --frame --screenshot "$SCRATCH/raydo-before.png" --json \
+    >"$SCRATCH/raydo-before.json" 2>/dev/null || {
+    echo "phone-parity: raydo before frame failed" >&2
     exit 1
 }
-"$BIN" observe --tree --json >"$SCRATCH/acos-tree.json" 2>/dev/null
+"$BIN" observe --tree --json >"$SCRATCH/raydo-tree.json" 2>/dev/null
 
-coords="$(python3 - "$SCRATCH/acos-tree.json" <<'PY'
+coords="$(python3 - "$SCRATCH/raydo-tree.json" <<'PY'
 import json, sys
 
 def find(node):
@@ -142,10 +142,10 @@ for root in roots:
 PY
 )"
 if [ -z "$coords" ]; then
-    echo "phone-parity: could not find the increment button in the ACOS tree" >&2
+    echo "phone-parity: could not find the increment button in the Raydo tree" >&2
     exit 1
 fi
-echo "phone-parity: ACOS increment centre = ($coords)"
+echo "phone-parity: Raydo increment centre = ($coords)"
 
 # ---------------------------------------------------------------------------
 # Phone side: install our fixture, launch, before screenshot, tap, after.
@@ -165,8 +165,8 @@ sleep 3
 adb -s "$SERIAL" exec-out screencap -p >"$SCRATCH/phone-before.png" 2>/dev/null
 
 # Locate the button on the phone from its own screenshot (the phone's API/theme
-# layout differs from ACOS's, so the ACOS tree centre is not guaranteed to land
-# on the phone's button). Used as a fallback after the ACOS-tree tap.
+# layout differs from Raydo's, so the Raydo tree centre is not guaranteed to land
+# on the phone's button). Used as a fallback after the Raydo-tree tap.
 phone_coords="$(python3 - "$SCRATCH/phone-before.png" <<'PY'
 import sys
 
@@ -208,15 +208,15 @@ if best:
 PY
 )"
 
-# Tap the ACOS tree's increment centre first (the product selector).
+# Tap the Raydo tree's increment centre first (the product selector).
 # shellcheck disable=SC2086
 adb -s "$SERIAL" shell input tap $coords >/dev/null 2>&1
 sleep 2
 adb -s "$SERIAL" exec-out screencap -p >"$SCRATCH/phone-after.png" 2>/dev/null
 
-# If the ACOS-tree point missed (layouts differ on a real device), retry at the
+# If the Raydo-tree point missed (layouts differ on a real device), retry at the
 # phone's own button centre so the parity "after" state is a real increment.
-tap_used="acos-tree"
+tap_used="raydo-tree"
 if [ -n "$phone_coords" ] && ! python3 - "$SCRATCH/phone-before.png" "$SCRATCH/phone-after.png" <<'PY'
 import sys
 
@@ -240,14 +240,14 @@ then
     adb -s "$SERIAL" exec-out screencap -p >"$SCRATCH/phone-after.png" 2>/dev/null
     tap_used="phone-located"
 fi
-echo "phone-parity: ACOS centre=($coords) phone-located=(${phone_coords:-none}) tap=$tap_used"
+echo "phone-parity: Raydo centre=($coords) phone-located=(${phone_coords:-none}) tap=$tap_used"
 
 # ---------------------------------------------------------------------------
-# ACOS after: tap the same selector and capture the post-tap frame.
+# Raydo after: tap the same selector and capture the post-tap frame.
 # ---------------------------------------------------------------------------
-"$BIN" tap --id inc --json >"$SCRATCH/acos-tap.json" 2>/dev/null
-"$BIN" observe --frame --screenshot "$SCRATCH/acos-after.png" --json \
-    >"$SCRATCH/acos-after.json" 2>/dev/null
+"$BIN" tap --id inc --json >"$SCRATCH/raydo-tap.json" 2>/dev/null
+"$BIN" observe --frame --screenshot "$SCRATCH/raydo-after.png" --json \
+    >"$SCRATCH/raydo-after.json" 2>/dev/null
 
 adb -s "$SERIAL" uninstall "$PKG" >/dev/null 2>&1 || true
 INSTALLED=0
@@ -255,7 +255,7 @@ INSTALLED=0
 # ---------------------------------------------------------------------------
 # SSIM (masked status + navigation bars) and the Markdown report.
 # ---------------------------------------------------------------------------
-export W167A_ACOS_COORDS="$coords"
+export W167A_RAYDO_COORDS="$coords"
 export W167A_PHONE_COORDS="$phone_coords"
 export W167A_TAP_USED="$tap_used"
 python3 - "$SCRATCH" "$OUT" "$MASK_TOP" "$MASK_BOTTOM" "$SERIAL" "$APK" <<'PY'
@@ -329,17 +329,17 @@ def frame_hash(path):
     except Exception:
         return None, None
 
-before_hash, before_seq = frame_hash(os.path.join(scratch, "acos-before.png"))
-after_hash, after_seq = frame_hash(os.path.join(scratch, "acos-after.png"))
+before_hash, before_seq = frame_hash(os.path.join(scratch, "raydo-before.png"))
+after_hash, after_seq = frame_hash(os.path.join(scratch, "raydo-after.png"))
 
 pairs = {
-    "before": ("phone-before.png", "acos-before.png"),
-    "after": ("phone-after.png", "acos-after.png"),
+    "before": ("phone-before.png", "raydo-before.png"),
+    "after": ("phone-after.png", "raydo-after.png"),
 }
 results = {}
-for name, (phone, acos) in pairs.items():
+for name, (phone, raydo) in pairs.items():
     pa = os.path.join(scratch, phone)
-    aa = os.path.join(scratch, acos)
+    aa = os.path.join(scratch, raydo)
     if not (os.path.isfile(pa) and os.path.isfile(aa)):
         results[name] = {"ssim": None, "error": "missing capture"}
         continue
@@ -350,15 +350,15 @@ for name, (phone, acos) in pairs.items():
         "error": err,
         "mad": mad(pimg, aimg),
         "phone": {"path": phone, "size": list(pimg.shape[::-1])},
-        "acos": {"path": acos, "size": list(aimg.shape[::-1])},
-        "acos_content_hash": before_hash if name == "before" else after_hash,
-        "acos_frame_seq": before_seq if name == "before" else after_seq,
+        "raydo": {"path": raydo, "size": list(aimg.shape[::-1])},
+        "raydo_content_hash": before_hash if name == "before" else after_hash,
+        "raydo_frame_seq": before_seq if name == "before" else after_seq,
     }
 
 # Persist the captures into the results directory for evidence.
 import shutil
 
-for fname in ("phone-before.png", "phone-after.png", "acos-before.png", "acos-after.png"):
+for fname in ("phone-before.png", "phone-after.png", "raydo-before.png", "raydo-after.png"):
     src = os.path.join(scratch, fname)
     if os.path.isfile(src):
         shutil.copy2(src, os.path.join(out, "w167a-" + fname))
@@ -367,7 +367,7 @@ payload = {
     "serial": serial,
     "apk": apk,
     "mask": {"top_px": top, "bottom_px": bottom},
-    "acos_tree_coords": os.environ.get("W167A_ACOS_COORDS"),
+    "raydo_tree_coords": os.environ.get("W167A_RAYDO_COORDS"),
     "phone_located_coords": os.environ.get("W167A_PHONE_COORDS"),
     "tap_used": os.environ.get("W167A_TAP_USED"),
     "before": results["before"],
@@ -380,32 +380,32 @@ with open(os.path.join(out, "w167a-phone-parity.json"), "w") as fh:
 def fmt(v):
     return "n/a" if v is None else f"{v:.4f}"
 
-report = f"""# W167-A phone-vs-ACOS frame parity (counter)
+report = f"""# W167-A phone-vs-Raydo frame parity (counter)
 
 Device `{serial}` (moto g35 5G, API 35, 1080x2400 @ 400 dpi), fixture
-`counter.apk`. The phone tap first used the ACOS `observe --tree` `id/inc`
-centre (recorded here as `{os.environ.get('W167A_ACOS_COORDS')}`); the phone's own
-layout differs from ACOS's, so when that point did not change the phone frame the
+`counter.apk`. The phone tap first used the Raydo `observe --tree` `id/inc`
+centre (recorded here as `{os.environ.get('W167A_RAYDO_COORDS')}`); the phone's own
+layout differs from Raydo's, so when that point did not change the phone frame the
 harness retried at the button centre located from the phone screenshot
 (`{os.environ.get('W167A_PHONE_COORDS')}`, `tap_used={os.environ.get('W167A_TAP_USED')}`).
-The ACOS frames came from the `acos serve` daemon
+The Raydo frames came from the `raydo serve` daemon
 (`observe --frame --screenshot`). SSIM and MAD are computed with the top
 {top} px (status bar) and bottom {bottom} px (navigation bar) masked.
 
-| phase | SSIM (masked) | MAD (masked) | ACOS frame seq | ACOS content hash |
+| phase | SSIM (masked) | MAD (masked) | Raydo frame seq | Raydo content hash |
 |---|---:|---:|---:|---|
-| before tap | {fmt(results['before'].get('ssim'))} | {fmt(results['before'].get('mad'))} | {results['before'].get('acos_frame_seq')} | `{results['before'].get('acos_content_hash')}` |
-| after tap  | {fmt(results['after'].get('ssim'))} | {fmt(results['after'].get('mad'))} | {results['after'].get('acos_frame_seq')} | `{results['after'].get('acos_content_hash')}` |
+| before tap | {fmt(results['before'].get('ssim'))} | {fmt(results['before'].get('mad'))} | {results['before'].get('raydo_frame_seq')} | `{results['before'].get('raydo_content_hash')}` |
+| after tap  | {fmt(results['after'].get('ssim'))} | {fmt(results['after'].get('mad'))} | {results['after'].get('raydo_frame_seq')} | `{results['after'].get('raydo_content_hash')}` |
 
-* The ACOS post-tap content hash differs from the pre-tap hash
+* The Raydo post-tap content hash differs from the pre-tap hash
   (`{before_hash}` vs `{after_hash}`), i.e. the tap repainted the frame.
-* The ACOS frame is the app **window** rendered from its own top-left, while
+* The Raydo frame is the app **window** rendered from its own top-left, while
   the phone screenshot is the whole display; the masked bands make the two
   comparable but the window/status-bar origin difference and the phone's
-  400 dpi vs ACOS's 420 dpi still account for most of the residual distance.
+  400 dpi vs Raydo's 420 dpi still account for most of the residual distance.
 
 Artifacts: `w167a-phone-before.png`, `w167a-phone-after.png`,
-`w167a-acos-before.png`, `w167a-acos-after.png`, `w167a-phone-parity.json`.
+`w167a-raydo-before.png`, `w167a-raydo-after.png`, `w167a-phone-parity.json`.
 """
 with open(os.path.join(out, "W167A.md"), "w") as fh:
     fh.write(report)

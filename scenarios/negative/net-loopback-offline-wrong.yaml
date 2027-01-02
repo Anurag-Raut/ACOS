@@ -4,6 +4,9 @@ description: >-
   With the network module off the external connect must fail; asserting it
   connected fails with ASSERTION_FAILED.
 app: fixtures/build/apps/net-loopback-probe.apk
+services:
+  - id: network
+    profile: "off"
 engine: art
 fallback: forbid
 api_level: 34

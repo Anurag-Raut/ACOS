@@ -2,11 +2,22 @@ package com.android.webview.chromium;
 
 import android.webkit.WebIconDatabase;
 
-/** Deprecated since API 18; Android's own provider does nothing here either. */
+/** Deprecated since API 18; `open` enables favicon downloads like Chromium's adapter. */
 @SuppressWarnings("deprecation")
 final class AcosWebIconDatabase extends WebIconDatabase {
+    private static volatile boolean sOpen;
+
+    static boolean isOpen() {
+        return sOpen;
+    }
+
     @Override
-    public void open(String path) {}
+    public void open(String path) {
+        if (!sOpen) {
+            sOpen = true;
+            WebViewChromiumCore.onIconDatabaseOpened();
+        }
+    }
 
     @Override
     public void close() {}

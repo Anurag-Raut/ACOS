@@ -1,0 +1,42 @@
+version: 1
+name: camera-record-wrong
+description: >-
+  NEGATIVE: camera2 recording decodes to colour-bar frames, so claiming a black
+  first frame must fail with ASSERTION_FAILED.
+app: fixtures/build/apps/camera-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+capabilities: [ui.offscreen, ui.text, input]
+services:
+  - id: system.permissions
+    profile: real
+  - id: hw.camera
+    profile: stub
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets: {memory_mib: 1024, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.cameraprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {text: {contains: "READY mgr=present feat_cam=true feat_any=true"}}
+      timeout_ms: 20000
+  - service_ctl:
+      module: system.permissions
+      op: grant
+      args: {permission: "android.permission.CAMERA"}
+      expect: {ok: true}
+  - tap:
+      selector: {id: record}
+  - wait_for:
+      selector: {id: status, text: {contains: "RECORD ok bytes="}}
+      timeout_ms: 30000
+  - assert_log:
+      tag: cameraprobe
+      patterns:
+        - '^VIDEO label=record w=640 h=480 .* first=#000000,#000000,#000000 .*'
+      timeout_ms: 3000

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# g1-c1-run.sh -- G1 item 2: stock libgui BufferQueue producer (inside the ACOS
+# g1-c1-run.sh -- G1 item 2: stock libgui BufferQueue producer (inside the Raydo
 # bwrap mini-Android root) with C1's `surface_client` as the buffer consumer.
 #
 #   tools/art-runtime/g1-c1-run.sh

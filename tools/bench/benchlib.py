@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""benchlib -- the one place ACOS benchmark statistics, noise rules, host gates,
+"""benchlib -- the one place Raydo benchmark statistics, noise rules, host gates,
 memory-type comparison, provenance and result validation live (W29, 2026-11-12).
 
 Pure standard library. Importable with ``python3 -I`` (callers add the repo's
@@ -12,16 +12,16 @@ BENCHMARKS.md section 11:
 
 * **spread** = ``(p95 - p5) / p50``; a row with spread > 15 % is ``noisy`` and
   can never PASS.
-* **noise** = ``max(spread(acos), spread(legacy), 5 %)``.
+* **noise** = ``max(spread(raydo), spread(legacy), 5 %)``.
 * **PASS** iff the two rows are the same metric type *and* state, both have
-  enough samples, neither is noisy, and ``acos_p50 <= legacy_p50 * (1 - noise)``.
+  enough samples, neither is noisy, and ``raydo_p50 <= legacy_p50 * (1 - noise)``.
   A **TIE** (within noise) is **not a pass**. Worse than ``legacy * (1 + noise)``
   is FAIL. Missing data is NOT_MEASURED. A metric-type/state mismatch is
   NOT_COMPARABLE. None of NON-PASS verdicts may be rendered as a win.
 * **A/B** is interleaved ABBA, at least 3 pairs, in one host window.
 * **host gate**: ``loadavg1 <= 4.0``, ``MemAvailable >= 30 GiB``, and no other
   holder of the host-wide ``art.lock``. In isolated mode
-  (``ACOS_METRICS_ISOLATION=container``), the gate uses allocation-local
+  (``RAYDO_METRICS_ISOLATION=container``), the gate uses allocation-local
   signals instead: cgroup memory headroom, CPU affinity/cpuset, cgroup CPU
   pressure, and a container-local process scan.
 * **memory**: cgroup ``memory.current`` sampled every 100 ms gives the peak and
@@ -33,7 +33,7 @@ CLI (convenience only; the test suite is ``tools/tests/test-benchlib.py``):
 
     python3 tools/bench/benchlib.py stats 1.0 2.0 3.0 ...
     python3 tools/bench/benchlib.py host-gate
-    python3 tools/bench/benchlib.py provenance --profile release target/release/acos
+    python3 tools/bench/benchlib.py provenance --profile release target/release/raydo
 """
 
 from __future__ import annotations
@@ -68,8 +68,8 @@ BOOTSTRAP_SEED = 20261112
 DEFAULT_LOADAVG1_MAX = 4.0
 DEFAULT_MIN_AVAIL_GIB = 30.0
 DEFAULT_CPU_PRESSURE_MAX = 10.0   # % of wall time tasks stalled on CPU (some avg10)
-ISOLATION_ENV = "ACOS_METRICS_ISOLATION"
-CGROUP_ROOT_ENV = "ACOS_CGROUP_ROOT"
+ISOLATION_ENV = "RAYDO_METRICS_ISOLATION"
+CGROUP_ROOT_ENV = "RAYDO_CGROUP_ROOT"
 MEMORY_SAMPLE_MS = 100
 LEGACY_ANON_SHMEM_SETTLE_S = 60
 
@@ -155,7 +155,7 @@ def _clean(values):
 
 
 def stats(values, resamples=BOOTSTRAP_RESAMPLES, seed=BOOTSTRAP_SEED, ci=0.95):
-    """Distribution summary used by every ACOS benchmark row.
+    """Distribution summary used by every Raydo benchmark row.
 
     Keys: ``n, min, max, mean, median (== p50), p5, p50, p95, spread, spread_pct,
     stdev, cv, ci95_low, ci95_high, resamples, method``.
@@ -390,22 +390,22 @@ def _as_stats(value):
     return stats(value)
 
 
-def verdict(acos, legacy, *, metric_type=None, legacy_type=None, state=None,
+def verdict(raydo, legacy, *, metric_type=None, legacy_type=None, state=None,
             legacy_state=None, max_spread=MAX_SPREAD, min_noise=MIN_NOISE,
             min_samples=3, lower_is_better=True):
     """The decided D2 row rule: beat legacy by more than noise, a tie is not a pass.
 
-    ``acos`` and ``legacy`` are either stats dicts (from :func:`stats`) or raw
+    ``raydo`` and ``legacy`` are either stats dicts (from :func:`stats`) or raw
     sample sequences. Returns a dict with ``verdict`` one of
     ``PASS | TIE | FAIL | NOISY | NOT_COMPARABLE | NOT_MEASURED | INSUFFICIENT``,
-    a boolean ``pass`` (True only for PASS), ``ratio`` (acos/legacy), the noise
+    a boolean ``pass`` (True only for PASS), ``ratio`` (raydo/legacy), the noise
     used, the threshold and human-readable ``reasons``.
 
     Order of checks matters and is deliberate: missing data first, then
     comparability, then sample sufficiency, then noise, then the ratio.
     """
     reasons = []
-    a = _as_stats(acos) if acos not in (None, [], ()) else None
+    a = _as_stats(raydo) if raydo not in (None, [], ()) else None
     b = _as_stats(legacy) if legacy not in (None, [], ()) else None
     out = {
         "verdict": "NOT_MEASURED",
@@ -413,7 +413,7 @@ def verdict(acos, legacy, *, metric_type=None, legacy_type=None, state=None,
         "ratio": None,
         "noise": None,
         "threshold": None,
-        "acos_p50": None,
+        "raydo_p50": None,
         "legacy_p50": None,
         "reasons": reasons,
         "metric_type": canonical_metric_type(metric_type),
@@ -422,11 +422,11 @@ def verdict(acos, legacy, *, metric_type=None, legacy_type=None, state=None,
         "legacy_state": canonical_state(legacy_state if legacy_state is not None else state),
     }
     if a is None or a.get("p50") is None:
-        reasons.append("ACOS row missing (NOT_MEASURED = not pass)")
+        reasons.append("Raydo row missing (NOT_MEASURED = not pass)")
     if b is None or b.get("p50") is None:
         reasons.append("legacy row missing (NOT_MEASURED = not pass)")
     if a is not None:
-        out["acos_p50"] = a.get("p50")
+        out["raydo_p50"] = a.get("p50")
     if b is not None:
         out["legacy_p50"] = b.get("p50")
     if a is None or b is None or a.get("p50") is None or b.get("p50") is None:
@@ -443,7 +443,7 @@ def verdict(acos, legacy, *, metric_type=None, legacy_type=None, state=None,
         return out
     if a.get("n", 0) < min_samples or b.get("n", 0) < min_samples:
         out["verdict"] = "INSUFFICIENT"
-        reasons.append("samples below %d (acos n=%s, legacy n=%s); not a pass"
+        reasons.append("samples below %d (raydo n=%s, legacy n=%s); not a pass"
                        % (min_samples, a.get("n"), b.get("n")))
         return out
 
@@ -453,7 +453,7 @@ def verdict(acos, legacy, *, metric_type=None, legacy_type=None, state=None,
     out["noise_components"] = nf
     if is_noisy(a, max_spread):
         out["verdict"] = "NOISY"
-        reasons.append("ACOS row noisy: spread %s > %.0f%% gate"
+        reasons.append("Raydo row noisy: spread %s > %.0f%% gate"
                        % (_fmt_pct(a.get("spread")), 100 * max_spread))
         return out
     if is_noisy(b, max_spread):
@@ -475,15 +475,15 @@ def verdict(acos, legacy, *, metric_type=None, legacy_type=None, state=None,
         if p50a <= pass_line:
             out["verdict"] = "PASS"
             out["pass"] = True
-            reasons.append("acos p50 %.6g <= legacy %.6g * (1 - noise %.3f) = %.6g"
+            reasons.append("raydo p50 %.6g <= legacy %.6g * (1 - noise %.3f) = %.6g"
                            % (p50a, p50b, noise, pass_line))
         elif p50a <= tie_hi:
             out["verdict"] = "TIE"
-            reasons.append("acos p50 %.6g is within noise of legacy %.6g (tie = not pass)"
+            reasons.append("raydo p50 %.6g is within noise of legacy %.6g (tie = not pass)"
                            % (p50a, p50b))
         else:
             out["verdict"] = "FAIL"
-            reasons.append("acos p50 %.6g > legacy %.6g * (1 + noise %.3f) = %.6g"
+            reasons.append("raydo p50 %.6g > legacy %.6g * (1 + noise %.3f) = %.6g"
                            % (p50a, p50b, noise, tie_hi))
     else:  # higher-is-better (throughput)
         pass_line = p50b * (1.0 + noise)
@@ -492,15 +492,15 @@ def verdict(acos, legacy, *, metric_type=None, legacy_type=None, state=None,
         if p50a >= pass_line:
             out["verdict"] = "PASS"
             out["pass"] = True
-            reasons.append("acos %.6g >= legacy %.6g * (1 + noise %.3f) = %.6g"
+            reasons.append("raydo %.6g >= legacy %.6g * (1 + noise %.3f) = %.6g"
                            % (p50a, p50b, noise, pass_line))
         elif p50a >= tie_lo:
             out["verdict"] = "TIE"
-            reasons.append("acos %.6g is within noise of legacy %.6g (tie = not pass)"
+            reasons.append("raydo %.6g is within noise of legacy %.6g (tie = not pass)"
                            % (p50a, p50b))
         else:
             out["verdict"] = "FAIL"
-            reasons.append("acos %.6g < legacy %.6g * (1 - noise %.3f) = %.6g"
+            reasons.append("raydo %.6g < legacy %.6g * (1 - noise %.3f) = %.6g"
                            % (p50a, p50b, noise, tie_lo))
     return out
 
@@ -743,8 +743,8 @@ def _own_process_tree(proc_root="/proc"):
     return mine
 
 
-def local_other_acos_processes(proc_root="/proc"):
-    """ACOS server/guest processes visible in this PID namespace (never ours)."""
+def local_other_raydo_processes(proc_root="/proc"):
+    """Raydo server/guest processes visible in this PID namespace (never ours)."""
     root = Path(proc_root)
     ours = _own_process_tree(proc_root)
     out = []
@@ -766,11 +766,11 @@ def local_other_acos_processes(proc_root="/proc"):
         argv = [part.decode("utf-8", "replace") for part in raw.split(b"\0") if part]
         cmd = " ".join(argv).strip()
         base = os.path.basename(argv[0]) if argv else ""
-        match = (base == "acos-art"
-                 or (base == "acos" and "serve" in argv[1:])
+        match = (base == "raydo-art"
+                 or (base == "raydo" and "serve" in argv[1:])
                  or comm.startswith("dalvikvm64"))
         if match:
-            if ("acos-bench" in cmd or "run-metrics.py" in cmd
+            if ("raydo-bench" in cmd or "run-metrics.py" in cmd
                     or "h6" in cmd):
                 continue
             out.append({"pid": pid, "comm": comm, "cmd": cmd[:160]})
@@ -906,9 +906,9 @@ def _isolated_host_gate(mode, *, min_avail_gib, cgroup_root, cpu_pressure_max,
                                % (aff, cpuset))
         except ValueError as exc:
             reasons.append("CPU affinity/cpuset parse error: %s" % exc)
-    others = local_other_acos_processes(proc_root)
+    others = local_other_raydo_processes(proc_root)
     if others:
-        reasons.append("container-local process scan found another ACOS "
+        reasons.append("container-local process scan found another Raydo "
                        "process: %s"
                        % ", ".join("%d %s" % (p["pid"], p["comm"])
                                    for p in others[:3]))
@@ -932,7 +932,7 @@ def _isolated_host_gate(mode, *, min_avail_gib, cgroup_root, cpu_pressure_max,
         "cpu_pressure_some_avg60": some.get("avg60"),
         "cpu_pressure_full_avg10": full.get("avg10"),
         "visible_processes": info.get("visible_processes"),
-        "other_acos": others,
+        "other_raydo": others,
         "art_lock_held": None,
         "art_lock_checked": False,
         "last_art_run": None,
@@ -950,7 +950,7 @@ def host_gate(repo_root=None, *, loadavg1_max=DEFAULT_LOADAVG1_MAX,
     """Pre-flight conditions. Refuses (``ok: False``) on load, RAM, or lock.
 
     Host mode uses global loadavg/MemAvailable and the host-wide ``art.lock``.
-    Isolated mode (``ACOS_METRICS_ISOLATION=container``) gates only on
+    Isolated mode (``RAYDO_METRICS_ISOLATION=container``) gates only on
     allocation-local signals: cgroup memory headroom, CPU affinity/cpuset,
     cgroup CPU pressure, and a local process scan. The lock check only probes
     the host-wide ``art.lock``; callers that already own it pass
@@ -1048,7 +1048,7 @@ def detect_profile(binary_path):
         return "release"
     if "debug" in parts:
         return "debug"
-    env = os.environ.get("ACOS_BENCH_PROFILE")
+    env = os.environ.get("RAYDO_BENCH_PROFILE")
     if env:
         return env.strip().lower()
     return "unknown"
@@ -1152,7 +1152,7 @@ def provenance(repo_root, binaries=(), profile=None, *, gate=None, engine=None,
     elif isolation_mode():
         isolation = isolation_info()
     out = {
-        "schema": "acos-bench-provenance/1",
+        "schema": "raydo-bench-provenance/1",
         "utc": utc_now(),
         "host": {**read_meminfo(), **read_loadavg(), "nproc": os.cpu_count()},
         "git_head": _git(repo_root, "rev-parse", "HEAD"),
@@ -1223,7 +1223,7 @@ def memory_row(row):
     }
 
 
-def compare_memory(acos_row, legacy_row):
+def compare_memory(raydo_row, legacy_row):
     """Same-type memory comparison; a mismatch is NOT_COMPARABLE, never a pass.
 
     Rules (ADVISOR global decisions, item 6): the only column compared with the
@@ -1232,7 +1232,7 @@ def compare_memory(acos_row, legacy_row):
     columns and are never compared across types. A row whose ``metric_type`` or
     ``state`` differs renders NOT_COMPARABLE (not-pass).
     """
-    a = memory_row(acos_row)
+    a = memory_row(raydo_row)
     b = memory_row(legacy_row)
     reasons = []
     comparable = True
@@ -1255,7 +1255,7 @@ def compare_memory(acos_row, legacy_row):
         "verdict": "COMPARABLE" if comparable else "NOT_COMPARABLE",
         "comparable": comparable,
         "ratio": ratio,
-        "acos": a,
+        "raydo": a,
         "legacy": b,
         "reasons": reasons,
         "note": "never sum cgroup and PSS; cgroup anon+shmem is the legacy-comparable column",
@@ -1276,7 +1276,7 @@ def legacy_memory_reference(mib=130.3):
 _CLASS_BY_CODE = {
     # app / assertion behaviour.
     #
-    # This block is `acos_protocol::ErrorCode::default_status() == Status::Fail`
+    # This block is `raydo_protocol::ErrorCode::default_status() == Status::Fail`
     # verbatim: an assertion outcome is the app's or the expectation's answer, so
     # an expected negative that fails with one of them is a `correct_negative`,
     # never an unclassified row. `ELEMENT_OFFSCREEN` was missing here, which made
@@ -1338,7 +1338,7 @@ _CLASS_BY_CODE = {
     "RAM_ABORT": "host_guard",
     "CONFINEMENT_UNAVAILABLE": "host_guard",
     "LANDLOCK_UNAVAILABLE": "host_guard",
-    # harness (ACOS bug or bad request/scenario/artifact)
+    # harness (Raydo bug or bad request/scenario/artifact)
     "INTERNAL": "harness",
     "VM_INTERNAL": "harness",
     "APK_IO": "harness",
@@ -1368,7 +1368,7 @@ _RETRYABLE = {"infra_timeout", "step_timeout", "host_guard"}
 
 
 def classify_error(code, message=None, retryable=None, hint=None, deadline="step"):
-    """Map an ``acos_protocol::ErrorCode`` string to the matrix failure taxonomy.
+    """Map an ``raydo_protocol::ErrorCode`` string to the matrix failure taxonomy.
 
     Returns ``{code, class, retryable, hint}`` with ``class`` one of
     ``assertion | app_crash | unsupported | harness | infra_timeout |
@@ -1414,7 +1414,7 @@ def _default_hint(code, cls):
     if cls == "host_guard":
         return "The host guard fired (RAM/confinement); free memory and retry."
     if cls == "harness":
-        return ("Harness/ACOS-side failure; keep the evidence bundle and report it as a "
+        return ("Harness/Raydo-side failure; keep the evidence bundle and report it as a "
                 "harness item (counts against the <=2% harness gate).")
     return ("Unclassified error code %s: add it to tools/bench/benchlib.py classify_error; the "
             "matrix gate requires unclassified == 0." % code)
@@ -1424,7 +1424,7 @@ def _default_hint(code, cls):
 # Result-schema validation (results/bench/schema/matrix.schema.json)
 # --------------------------------------------------------------------------- #
 
-MATRIX_SCHEMA = "acos-bench-matrix/1"
+MATRIX_SCHEMA = "raydo-bench-matrix/1"
 
 _REQUIRED_RUN_FIELDS = {
     "run_id": str,
@@ -1551,7 +1551,7 @@ def write_json(path, obj, indent=2):
 # --------------------------------------------------------------------------- #
 # Cgroup scope sampling for one variant (W45: the trustworthy M11 denominator)
 # --------------------------------------------------------------------------- #
-# W41 found three measurement defects in the suite denominator: (1) `acos-art`
+# W41 found three measurement defects in the suite denominator: (1) `raydo-art`
 # creates the guest in a *sibling* systemd scope, so the runner's cgroup does not
 # contain it at all; (2) shared read-only page cache is charged to whichever
 # cgroup faults it in first, so the same binary swings >1.7x; (3) the suite used
@@ -1694,10 +1694,10 @@ def classify_comm(comm, tier="job"):
         return "guest-dalvikvm" if comm.startswith("dalvikvm") else "guest-app"
     if comm.startswith("dalvikvm"):
         return "guest-dalvikvm"
-    if comm.startswith("acos-art"):
-        return "acos-art-launcher"
-    if comm.startswith("acos"):
-        return "acos-host"
+    if comm.startswith("raydo-art"):
+        return "raydo-art-launcher"
+    if comm.startswith("raydo"):
+        return "raydo-host"
     if comm == "bwrap":
         return "bwrap"
     if comm.startswith("python"):
@@ -1737,7 +1737,7 @@ def _is_descendant(pid, root_pid, ppid):
 def _run_owner_pid(evidence_path):
     """Owner pid of a launcher run dir (`<data>/runs/<pid>-<seq>/cgroup`).
 
-    Under concurrency every run shares one `ACOS_ART_DATA`, so one sampler's
+    Under concurrency every run shares one `RAYDO_ART_DATA`, so one sampler's
     evidence scan sees every run's `<pid>-<seq>/cgroup`. The directory prefix is
     the launcher pid; a run whose launcher is not a descendant of this sampler
     belongs to another concurrent job and must not be charged here. A path that
@@ -1857,7 +1857,7 @@ class ScopeSampler(threading.Thread):
                     if owner is not None and not _is_descendant(owner, self.root_pid,
                                                                  ppid):
                         # Another concurrent run's evidence file under the shared
-                        # ACOS_ART_DATA: charging it here would double count the
+                        # RAYDO_ART_DATA: charging it here would double count the
                         # guest (W52 concurrency defect).
                         continue
                     cg = cgroup_from_info_file(p, self.cgroup_root)
@@ -2054,7 +2054,7 @@ class ChurnSampler(threading.Thread):
     def _session_of(self, cg):
         """Session id of a guest scope, from a run tree path in its cmdline.
 
-        ``acos serve`` puts every session's run tree under
+        ``raydo serve`` puts every session's run tree under
         ``<artifacts>/<session_id>/`` (engine/serve.rs), so one cmdline read
         attributes the scope to a session id -- which is what makes the Pss
         figure per *session* instead of per current launcher child.
@@ -2584,7 +2584,7 @@ def memory_denominators(job_samples, guest_series, *, sampler_mib=None,
         infra = max(0.0, file_incl - (shmem or 0.0))
 
     return {
-        "schema": "acos-scope-denominators/1",
+        "schema": "raydo-scope-denominators/1",
         "primary": entry("anon+shmem", primary_raw, PRIMARY_METRIC_TYPE, True,
                          "job cgroup + every guest cgroup (memory.stat anon+shmem)",
                          excl_value=primary,
@@ -2940,7 +2940,7 @@ def sample_scope(argv):
                               window_s=t1 - t0, interval_s=opts["interval"],
                               job_cgroup=job, closing_sample=True)
     result = {
-        "schema": "acos-scope-sample/1",
+        "schema": "raydo-scope-sample/1",
         "utc": utc_now(),
         "label": opts["label"],
         "command": cmd,
@@ -3016,7 +3016,7 @@ def _cli(argv):
             else:
                 rest.append(args[i])
                 i += 1
-        root = os.environ.get("ACOS_REPO_ROOT", ".")
+        root = os.environ.get("RAYDO_REPO_ROOT", ".")
         print(json.dumps(provenance(root, rest, profile), indent=2, sort_keys=True))
         return 0
     if cmd == "classify":

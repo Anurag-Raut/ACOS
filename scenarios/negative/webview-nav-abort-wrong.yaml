@@ -9,6 +9,8 @@ fallback: report-and-escalate
 api_level: 34
 isolation: process
 services:
+  - id: network
+    profile: "off"
   - id: webview
     profile: real
 display:
@@ -24,7 +26,7 @@ expectation: fail
 expectation_reason: >-
   The scenario starts the fixture's host-side counted-resource server through
   the repo's `dev_server` step, so it requires the node + Metro host capability.
-needs_env: [metro]
+needs_env: [pasta, metro]
 expect_error: {code: ASSERTION_FAILED}
 budgets:
   memory_mib: 768
@@ -35,7 +37,7 @@ steps:
       project: fixtures/apps/webview-probe
       node_modules: fixtures/apps/webview-probe/devserver
       port: 18081
-      expose_to_guest: false
+      expose_to_guest: true
       timeout_ms: 30000
   - launch:
       activity: dev.acos.fixtures.webview/.MainActivity

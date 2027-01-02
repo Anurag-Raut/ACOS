@@ -8,7 +8,7 @@ It follows simple ``const-string`` / ``move`` / ``sget-object`` register flows
 and resolves non-inlined ``static final String`` fields from the DEX ``<clinit>``
 bodies.
 
-Two supplementary sources are added so the property table is complete for ACOS
+Two supplementary sources are added so the property table is complete for Raydo
 bring-up, and each row records its ``origin``:
 
 * ``android.os.Build.<clinit>`` / ``android.os.Build$VERSION.<clinit>`` — the
@@ -20,7 +20,7 @@ bring-up, and each row records its ``origin``:
 
 Output ``research/ambient-state/sysprops.tsv`` gives the key, the caller
 default, the accessor, the calling method(s), the phase(s) in which the call
-site executes, and the value ACOS should serve (from the extracted Android 14
+site executes, and the value Raydo should serve (from the extracted Android 14
 ``build.prop`` or a documented AOSP default).  Keys with no image value are
 emitted with ``status=gap``.
 
@@ -37,7 +37,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import acos_ambient as A  # noqa: E402
+import raydo_ambient as A  # noqa: E402
 
 SYSPROP_CLASS = "Landroid/os/SystemProperties;"
 BUILD_CLASS = "Landroid/os/Build;"

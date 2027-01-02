@@ -1,21 +1,21 @@
 #!/usr/bin/env bash
 #
-# frame-diff -- compare an ACOS-rendered frame against an art-reference capture.
+# frame-diff -- compare an Raydo-rendered frame against an art-reference capture.
 #
-# A thin, dependency-free front-end for `acos frame-diff` (the real
-# implementation lives in crates/acos-render/src/diff.rs and
-# crates/acos-cli/src/frame_diff.rs). It reports per-pixel error (MAE/RMSE/max/
+# A thin, dependency-free front-end for `raydo frame-diff` (the real
+# implementation lives in crates/raydo-render/src/diff.rs and
+# crates/raydo-cli/src/frame_diff.rs). It reports per-pixel error (MAE/RMSE/max/
 # PSNR), the differing-pixel fraction and bounding box, and structural SSIM +
 # block statistics. No image is resized or cropped; mismatched dimensions are an
 # error.
 #
 # Usage:
-#   tools/probes/frame-diff <reference.png> <candidate.png> [extra acos frame-diff args]
+#   tools/probes/frame-diff <reference.png> <candidate.png> [extra raydo frame-diff args]
 #   tools/probes/frame-diff --default          # hello-views synthetic vs its ART capture
 #
 # Env:
-#   ACOS_BIN   path to the `acos` binary (otherwise target/{release,debug}/acos,
-#              otherwise `cargo run -q -p acos-cli --`).
+#   RAYDO_BIN   path to the `raydo` binary (otherwise target/{release,debug}/raydo,
+#              otherwise `cargo run -q -p raydo-cli --`).
 #
 # Examples:
 #   tools/probes/frame-diff \
@@ -36,31 +36,31 @@ if [ "${1:-}" = "--default" ]; then
         "$@"
 fi
 
-find_acos() {
-    if [ -n "${ACOS_BIN:-}" ]; then
-        printf '%s\n' "$ACOS_BIN"
+find_raydo() {
+    if [ -n "${RAYDO_BIN:-}" ]; then
+        printf '%s\n' "$RAYDO_BIN"
         return
     fi
-    if [ -x "$ROOT/target/release/acos" ]; then
-        printf '%s\n' "$ROOT/target/release/acos"
+    if [ -x "$ROOT/target/release/raydo" ]; then
+        printf '%s\n' "$ROOT/target/release/raydo"
         return
     fi
-    if [ -x "$ROOT/target/debug/acos" ]; then
-        printf '%s\n' "$ROOT/target/debug/acos"
+    if [ -x "$ROOT/target/debug/raydo" ]; then
+        printf '%s\n' "$ROOT/target/debug/raydo"
         return
     fi
-    if [ -n "${CARGO_TARGET_DIR:-}" ] && [ -x "$CARGO_TARGET_DIR/debug/acos" ]; then
-        printf '%s\n' "$CARGO_TARGET_DIR/debug/acos"
+    if [ -n "${CARGO_TARGET_DIR:-}" ] && [ -x "$CARGO_TARGET_DIR/debug/raydo" ]; then
+        printf '%s\n' "$CARGO_TARGET_DIR/debug/raydo"
         return
     fi
     printf '%s\n' ""
 }
 
-ACOS="$(find_acos)"
-if [ -z "$ACOS" ]; then
-    echo "frame-diff: building acos-cli ..." >&2
-    cargo build -q -p acos-cli
-    ACOS="$ROOT/target/debug/acos"
+Raydo="$(find_raydo)"
+if [ -z "$Raydo" ]; then
+    echo "frame-diff: building raydo-cli ..." >&2
+    cargo build -q -p raydo-cli
+    Raydo="$ROOT/target/debug/raydo"
 fi
 
-exec "$ACOS" frame-diff "$@"
+exec "$Raydo" frame-diff "$@"

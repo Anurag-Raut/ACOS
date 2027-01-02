@@ -1,20 +1,93 @@
-# ACOS — Status
+# Raydo — Status
 
-**As of 2026-12-25, HEAD `f9306c362` (v0.11.1 release candidate, `release/0.11.1`)**
+**As of 2027-01-02, HEAD `5518ad4b2` (Raydo v0.12.0 release candidate, branch `release/0.12.0`)**
+
+## Raydo v0.12.0 release candidate (2027-01-02)
+
+- **Product rename:** ACOS is now **Raydo** across all 30 crates (`raydo-*`), CLI (`raydo`), MCP tools (`raydo_*`), env vars (`RAYDO_*`), tools, and docs.
+- **Compatibility:** Unseen New 100 Set 3 final exam: **55 / 63 (87.3 %)** of real emulator-working apps (**81 / 100** total, 0 code changes for Set 3; [`V012-NEW-APPS-3`](results/handoff/V012-NEW-APPS-3/REPORT.md)).
+- **Speed and memory:** Container-isolated metrics at `5518ad4b2`: warm launch 217.81 ms (fast) / 349.79 ms (strict), counter tap 33.37 ms, UI tree 0.54 ms, screenshot 9.62 ms, per-session anon+shmem 64.41 MiB at N=10 (`11.47 MiB` PSS), `loop_n10` 523.13 tasks/GiB-min. See [`results/metrics/v0.12.0.md`](results/metrics/v0.12.0.md) and [`results/release/v0.12.0-NOTES.md`](results/release/v0.12.0-NOTES.md).
+
+## v0.12.0 hot reload and ARM round 2 (2026-12-26)
+
+- **Hot reload:** `raydo session reload` puts changed Kotlin/Java code and
+  resources into the running app (median 214 ms). A change that ART cannot take
+  starts the app again and says why. Split APK Sessions are refused.
+  Evidence: `results/handoff/V012-HOT-RELOAD/REPORT.md`.
+- **Live view:** one box for each paragraph and link of a long `TextView`.
+  Compose texts have no such boxes yet. Evidence:
+  `results/handoff/V012-TEXT-BOXES/REPORT.md`.
+- **Web pages in apps:** a CSS or JS change from a dev server shows in the picture
+  in about 0.3 s without a page reload. The live view shows the React Native
+  `testID`. Evidence: `results/handoff/V012-LIVE-WEB/REPORT.md`.
+- **Internet by default:** an app that declares `INTERNET` gets a real network, as
+  on the emulator. `network: off` wins. It adds about 22 ms (7 %) to a start;
+  that is work for v0.13.0. Evidence:
+  `results/handoff/V012-INTERNET-DEFAULT/REPORT.md`.
+- **ARM-only apps:** two sets of 30 apps. Raydo works on 43 of 60. Of the 39 apps
+  that work on the emulator, 35 work on Raydo (90 %). Isolated services run in
+  their own process. Evidence: `results/handoff/V012-ARM/REPORT.md`.
+
+## v0.12.0 keyboard and microphone (2026-12-26)
+
+- **Keyboard:** the on-screen keyboard has the height of a real phone (883 px
+  portrait, 686 px landscape at 420 dpi). A touch on it does not reach the app.
+- **Microphone:** apps record silence or a WAV file through `AudioRecord`.
+  `MediaRecorder` records 3GP, MP4 and OGG files, with pause and resume. AAudio
+  and OpenSL ES input do not work yet.
+- **Evidence:** `results/handoff/V012-IME-MIC/REPORT.md`.
+
+## v0.12 round 2 compatibility fixes (2026-12-26)
+
+- **Fixes:** the activity manager reports the caller's own running services and
+  real process error state; `telephony.registry` publishes an honest no-SIM
+  state on first lookup; default-apps settings renders and `system.settings`
+  auto-attaches on handled `android.settings.*` actions; MediaRouter2 system
+  session and the API 34 14-field `RoutingSessionInfo` parcel; `android.os.Debug`
+  natives; the compatibility checker proves endless animation windows and
+  covered text strips by painted state and records ignored uniform labels.
+- **Compatibility:** new 100 both / emulator **81 / 84** (Raydo 90 / 100); old 50
+  **49 / 49** (Raydo 50 / 50); all 150 **130 / 133** (was 126 / 133). Open:
+  Matrix Rain (no live wallpaper chooser), Valencia Transit (network off by
+  default, ADR-0030), Assistral (Cloudflare challenge).
+- **Evidence:** `results/handoff/V012-ROUND2/REPORT.md`.
+
+## v0.12 split-APK development (2026-12-25)
+
+- **New:** apps that ship as a base APK plus config and feature splits now run on
+  the ART path. Inputs: multiple APK paths, one `.apks`/`.xapk`/`.apkm` archive,
+  or a folder of APKs. Supported in `raydo launch`, `raydo inspect`, `raydo verify`,
+  scenario YAML, MCP (`apk` plus `splits`), and ADB commits
+  (`install-multiple`, `install-create/_write/_commit/_abandon`).
+- **Split checks:** package name, version code, signer, single base, duplicate
+  split name, required splits, and ABI gate match Android rules. Archive
+  selection picks ABI/density/locale splits for the Session and reports selected
+  and skipped splits.
+- **Runtime:** `ApplicationInfo`/`PackageInfo` split fields, split DEX,
+  resources, assets, native libraries, and components declared in feature splits
+  load through the stock ART framework. `--replace` keeps app data with a
+  different split set.
+- **Known limits (v0.12 branch):** split APKs need the ART engine. Pocket Casts
+  reports an honest `UNSUPPORTED_ANDROID_API` for
+  `IMediaRouterService.getSystemRoutes` at launch. The frozen Rust VM does not
+  run split packages. The corpus editor APK and `testlab` APKs are build
+  prerequisites for two crate test targets (see `fixtures/build` and
+  `.cache/corpus`).
+- **Evidence:** `results/handoff/V012-SPLITS/REPORT.md`.
 
 ## v0.11.1 release candidate (2026-12-25)
 
-- **Baseline:** what works on the stock API 34 emulator must work on ACOS. Last release: v0.11.0 (`1e9860c14`). Notes: [`results/release/v0.11.1-NOTES.md`](results/release/v0.11.1-NOTES.md).
+- **Baseline:** what works on the stock API 34 emulator must work on Raydo. Last release: v0.11.0 (`1e9860c14`). Notes: [`results/release/v0.11.1-NOTES.md`](results/release/v0.11.1-NOTES.md).
 - **New:** the WebView API that real apps use (callbacks, history, POST, dialogs, keys, size), named CLI Sessions, a private runtime folder, the keyboard rules of Android 14, touch mode as on the emulator.
 - **Compatibility:** 49 of 50 real apps work (measured with v0.11.0).
 - **Speed and memory:** the same as v0.11.0, see [`results/metrics/v0.11.1.md`](results/metrics/v0.11.1.md).
-- **Known limits:** some WebView callbacks are missing (see the notes), audio effects do not change the sound, no microphone, no split APKs, service worker requests are not intercepted, `am instrument` runs in its own Session.
+- **Known limits:** some WebView callbacks are missing (see the notes), audio effects do not change the sound, the microphone source is silence or a WAV file (no real microphone; `MediaRecorder` and speech recognition are not supported), no split APKs, service worker requests are not intercepted, `am instrument` runs in its own Session.
 
 ## Current direction (ART)
 
 Direction set 2026-11-11 in `docs/OWNER_DIRECTION_2026-11-11.md` (the owner's
 consolidated direction, which wins on conflict), `docs/DECISION_ART_RUNTIME.md`,
-`docs/PLAN_V2.md` and `docs/ENGINEERING_POLICY.md`. ACOS is an agent-first
+`docs/PLAN_V2.md` and `docs/ENGINEERING_POLICY.md`. Raydo is an agent-first
 environment for running real Android APKs and verifying app changes, not a
 replacement OS. The agent-day estimates and kill criteria in
 `docs/ART_RUNTIME_PLAN.md` are void (its header says so). The Rust VM track is
@@ -26,11 +99,11 @@ frozen; its old status is kept below under "Rust VM track (frozen)".
   APEX, device boot classpath) inside a bwrap user+mount namespace. No init,
   zygote, system_server, servicemanager or kernel `/dev/binder`
   (`results/art-feasibility/E1A.md`, `results/art-runtime/P2a.md`). Product
-  sysroot: `tools/fetch/art-sysroot.sh`; crate `crates/acos-art`.
+  sysroot: `tools/fetch/art-sysroot.sh`; crate `crates/raydo-art`.
 - **Reuse ladder:** stock `libandroid_runtime`, stock `libbinder` with a
   userspace `/dev/binder` emulation (`LD_PRELOAD`), stock `libhwui` on the
   CPU Skia path, stock `AssetManager`/idmap2 overlays. Rust owns the services
-  (`crates/acos-services`, `crates/acos-binder-peer`), window/frame and
+  (`crates/raydo-services`, `crates/raydo-binder-peer`), window/frame and
   verify tooling (`docs/PLAN_V2.md` §2, `docs/ENGINEERING_POLICY.md`).
 - **Frozen:** the Rust VM stays in the tree as the fallback and deterministic
   reference, with no new features (`docs/PLAN_V2.md` §1).
@@ -47,7 +120,7 @@ frozen; its old status is kept below under "Rust VM track (frozen)".
 
 ### Milestone 1 reached (2026-11-11, 9b20f1b)
 
-Real `counter.apk` on real ART: `acos verify --engine art scenarios/v2-art-counter.yaml`
+Real `counter.apk` on real ART: `raydo verify --engine art scenarios/v2-art-counter.yaml`
 passes live (engine art, 11/11 steps, ~8.8 s): live frame from the Activity (C1 buffer
 capture, labelled not a device capture), live in-guest UI tree, tap Increment 0->1
 (selector resolved from the tree), Reset, clean teardown, structured failure on a missing
@@ -60,14 +133,14 @@ untrusted APKs, phone parity, other app types (RN/Compose/RefApp/ARM64), stock-S
 
 ### Overnight progress (2026-11-11 evening, 2375798)
 
-On the real ART engine (`acos verify --engine art`): live tree with hint/screen bounds/content-desc,
+On the real ART engine (`raydo verify --engine art`): live tree with hint/screen bounds/content-desc,
 taps, host-injected keys and `type_text` (stock KeyCharacterMap), real `reset` (fresh process),
 `assert_log`, `wait_for` that polls, region/pixel assertions, evidence provenance and trust modes.
 Matrix over fixture apps: 25 strict passes of 32 scenario runs (W22), including native JNI apps
 (NDK libs), sqlite, canvas, dialogs, fragments, lists, forms, and rn-hello (renders and reacts).
 Sandbox: C1 bounds + fd validation (S7), verdict-integrity decision implemented (S8); untrusted
 APKs remain refused (`UNTRUSTED_APK_NOT_CERTIFIED`) until the section 5 gates in
-`docs/SANDBOX_CERTIFICATION.md` pass. Phone parity: phone not connected (W18), ACOS side captured.
+`docs/SANDBOX_CERTIFICATION.md` pass. Phone parity: phone not connected (W18), Raydo side captured.
 Open: Activity title/all-caps/colour fidelity (W24 running), RefApp recon (W25 running), dialog-window
 tree probe, `rotate`, guest `startActivity` (multi-activity), todo-list text width, counter cold-start
 flake, ARM64, Compose, stock-SurfaceFlinger cost comparison.
@@ -94,25 +167,25 @@ Status values (`docs/OWNER_DIRECTION_2026-11-11.md` §12):
 | Component | Google/Rust/Hybrid | Status | Working now | Missing | Priority |
 |---|---|---|---|---|---|
 | ART runtime (`dalvikvm64`) | Google | PARTIAL | Console corpus: 27 pass, 0 fail, 1 skipped (`28_sqlite_basic`, dex not built), 0 fatal logs, unchanged after sandbox hardening (`verify-27-f2.json`, S3 §2). The launch reaches `Application.onCreate` and `Activity.onCreate/onStart/onResume` (P4b §0, P4c). | Real window attach/draw not reached (`IWindowManager.openSession` unsupported, P4c). AOT vs JIT on the APK path is not measured in the listed files. | P0 |
-| Framework classes (`ActivityThread`, `Instrumentation`, `Application`, `Activity`) | Google | PARTIAL | Real `ActivityThread`: `BIND_APPLICATION` (110) finishes on the main Looper. `Instrumentation` is created by the framework (`instrumentationName=null`). A `ClientTransaction` with `LaunchActivityItem` and `ResumeActivityItem` is built by framework code and delivered (code 54). `Activity.attach`, `PhoneWindow.<init>`, `Activity.onCreate`, `onStart` and `onResume` run (AcosCounter logs, commit `3ae77ce`, P4c). | `ViewRootImpl` construction fails at `IWindowManager.openSession` (P4c; W1 in progress). | P0 |
-| Settings content provider (`settings`) | Rust (`acos-services` `ProviderRegistry`) | PARTIAL | Rust route: `getContentProvider` is answered from the registry with a real `ContentProviderHolder`. `GET_config`, `LIST_config` and `query` return registry data. 7/7 `ams_java` tests pass (Q2b §2). | P4c fixed the hang (the binder peer closed the reply's fd before sending); `GET_config` through the ART peer now answers and the Activity resumes. `query` bulk-cursor path and other providers are not exercised on ART. | P0 |
+| Framework classes (`ActivityThread`, `Instrumentation`, `Application`, `Activity`) | Google | PARTIAL | Real `ActivityThread`: `BIND_APPLICATION` (110) finishes on the main Looper. `Instrumentation` is created by the framework (`instrumentationName=null`). A `ClientTransaction` with `LaunchActivityItem` and `ResumeActivityItem` is built by framework code and delivered (code 54). `Activity.attach`, `PhoneWindow.<init>`, `Activity.onCreate`, `onStart` and `onResume` run (RaydoCounter logs, commit `3ae77ce`, P4c). | `ViewRootImpl` construction fails at `IWindowManager.openSession` (P4c; W1 in progress). | P0 |
+| Settings content provider (`settings`) | Rust (`raydo-services` `ProviderRegistry`) | PARTIAL | Rust route: `getContentProvider` is answered from the registry with a real `ContentProviderHolder`. `GET_config`, `LIST_config` and `query` return registry data. 7/7 `ams_java` tests pass (Q2b §2). | P4c fixed the hang (the binder peer closed the reply's fd before sending); `GET_config` through the ART peer now answers and the Activity resumes. `query` bulk-cursor path and other providers are not exercised on ART. | P0 |
 | Bionic / linker (APK native libraries) | Google | PARTIAL | `hello-jni` natives return the V1 values, 12/12 (R2 §2), with an app-namespace `PathClassLoader`. The RN native closure (6 libraries, `BIND_NOW`) loads (R2 §4). | Only in the R2 harness, not through the `ActivityThread` launch path (R2 §4.3). | P2 |
 | JNI | Google | PARTIAL | `hello-jni` natives run through `RegisterNatives` and `ThrowNew`. RN's merged `JNI_OnLoad` completes (R2 §2, §4). | `AndroidRuntime::mJavaVM` is null in the `dalvikvm64` guest, so a JNI upcall on an error path crashes at 0x0 (Q3 §1.1, §8 defect 4). App logging needs one framework registration, `register_android_util_Log`, through a shim (R2 §3.2). | P1 |
 | libandroid_runtime (framework natives) | Google | PARTIAL | The stock library runs under `dalvikvm64`. Parcel, Looper and the other framework natives run on the launch path (P4b §0). `NativeDisplayEventReceiver` runs its native path (Q3 §1). | `AndroidRuntime::start()` never runs, so `mJavaVM` and `gCurRuntime` stay null (Q3 §1, §8). The display event receiver fails and then segfaults in its destructor (Q3 §1). | P0 |
 | libbinder / Parcel | Google | PARTIAL | Stock `libbinder` talks to the Rust peer. `attachApplication`, `bindApplication` (1324 bytes, code 5) and `scheduleTransaction` (2108 bytes, code 54) reach the real `ApplicationThread` (P4b §0, §3). `servicemanager.ready=true` ends the libbinder wait loop, so the R1 log spin is gone (P4b §6). | `Parcel.marshall()` cannot carry binder objects, so the activity token and three system tokens are `null` (P4b §3, §7). The arg tables for `notifyDexLoad` (106) and `handleApplicationWtf` (101) are stale and return `SERVICE_BAD_REQUEST`, and their descriptor reads `<unknown>` (P4b §9). | P0 |
-| Binder transport (ACOS adapter) | Hybrid (stock libbinder + Rust peer) | PARTIAL | Reverse delivery through the userspace driver: the same `F_TXN` path carries `bindApplication` and the `ClientTransaction` (P4b §3). No kernel binder is used (P4b §7). | Binder objects do not cross the transport; see the token stand-in above. No transport optimisation is measured, and none is claimed. | P0 |
+| Binder transport (Raydo adapter) | Hybrid (stock libbinder + Rust peer) | PARTIAL | Reverse delivery through the userspace driver: the same `F_TXN` path carries `bindApplication` and the `ClientTransaction` (P4b §3). No kernel binder is used (P4b §7). | Binder objects do not cross the transport; see the token stand-in above. No transport optimisation is measured, and none is claimed. | P0 |
 | System services (`ServiceHost`, Rust) | Rust | PARTIAL | On the ART launch path, `attachApplication`, `getActivityClientController` (18) and `getDisplayId` (21) are answered (P4b §5 item 4). The `IDisplayManager.getDisplayInfo` codec matches the API-34 layout byte for byte: 260-byte reply, 6 tests (D1 §4). Unsupported transactions are recorded as structured records (P4b §9). | The D1 codec is not on the launch path; the guest still pushes its template (D1 §5). `getApplicationInfo` and `getInstrumentationInfoAsUser` are guest-marshalled templates (P4b §7). Stock vs lightweight is not yet evaluated per service in the listed files. | P0 |
-| Window / surface (`IWindowSession`, `Surface`) | Hybrid (stock `PhoneWindow`/`DecorView`; the ACOS window service is to be decided) | PARTIAL | One-shot `render-app` frame through stock `PhoneWindow`/`DecorView`: SSIM 0.99351, 8/8 structural nodes, tree 12/12, md5 `9ec17f05…` (P4b §0, S3 §2). | No live window lifecycle. `addToDisplayAsUser`, `relayout` and a `Surface`/`SurfaceControl` are not reached (P4b §5). The rung is undecided: a null `SurfaceControl` first, or a shmem `ANativeWindow` (P4b §5.2). | P0 |
+| Window / surface (`IWindowSession`, `Surface`) | Hybrid (stock `PhoneWindow`/`DecorView`; the Raydo window service is to be decided) | PARTIAL | One-shot `render-app` frame through stock `PhoneWindow`/`DecorView`: SSIM 0.99351, 8/8 structural nodes, tree 12/12, md5 `9ec17f05…` (P4b §0, S3 §2). | No live window lifecycle. `addToDisplayAsUser`, `relayout` and a `Surface`/`SurfaceControl` are not reached (P4b §5). The rung is undecided: a null `SurfaceControl` first, or a shmem `ANativeWindow` (P4b §5.2). | P0 |
 | ViewRootImpl | Google | NOT STARTED | Nothing on the live path. The frame comes from `render-app`, not from a `ViewRootImpl` traversal. | `setView`, `addToDisplay`, `relayout`, `performTraversals` and the input channel (P4b §5). | P0 |
-| Choreographer and vsync | Google, with an ACOS vsync source | NOT STARTED | Isolated only, from the Q3 harness, not an APK run. The first unpressed draw of a ripple starts a `ValueAnimator`, which builds `Choreographer` and `DisplayEventReceiver`. Without SurfaceFlinger the process hangs (property absent) or segfaults (property served) (Q3 §2, §4). Chosen routes: a guest settle policy now, a vsync peer later (Q3 §5). | No vsync source on any path. The settle policy is not in the guest yet (Q3 §8). `Choreographer` is constructed before any traversal (P4b §5.3). | P0 |
+| Choreographer and vsync | Google, with an Raydo vsync source | NOT STARTED | Isolated only, from the Q3 harness, not an APK run. The first unpressed draw of a ripple starts a `ValueAnimator`, which builds `Choreographer` and `DisplayEventReceiver`. Without SurfaceFlinger the process hangs (property absent) or segfaults (property served) (Q3 §2, §4). Chosen routes: a guest settle policy now, a vsync peer later (Q3 §5). | No vsync source on any path. The settle policy is not in the guest yet (Q3 §8). `Choreographer` is constructed before any traversal (P4b §5.3). | P0 |
 | HWUI / Skia | Google | PARTIAL | Stock libhwui on the CPU Skia path draws the counter frame: SSIM 0.99351, 8/8 structural nodes, md5 stable (P4b §0, S3 §2, R1 §3.3). A pressed and focused `Button` frame draws in the harness with no crash, with the ripple downgraded to a content layer (Q3 §6). | The frame is one-shot, not from a live session. Settled animation frames (ripple, halo, shadow) need a clock (Q3 §6). `drawRenderNode` is unavailable on a software canvas (Q3 §4 row 6). | P0 |
 | AssetManager / overlays | Google | PARTIAL | Static overlays through stock `ApkAssets`, with no hardcoding (commit `5351f86`). The counter frame depends on them. | Not exercised through a live `Activity` launch. `hello-views` inflation is blocked upstream by the settings provider (P4b §4). | P0 |
-| Sessions (independent processes) | ACOS (Rust) | PARTIAL | N=10 independent ART processes, each rendering `counter.apk`, verified 10/10 in all 3 reps. Peak PSS sum 1386.1 MiB. Median 326.4 verified tasks per GiB-minute (Q1 §1). | The Q1 run has no LLM agent in the loop (Q1 §3.1). The `session` route never reaches its ready line: it aborts in `StateListAnimator` → `Choreographer` (R1 §5). Every run writes the same `/data` tree (S3 §5). | P1 |
-| Input and live interaction (tap, key, live tree, reset, relaunch) | ACOS (input) with the stock `ViewRootImpl` | NOT STARTED | No ART input result in the listed files. | Everything. P4b stops before `onResume`, so no input reaches a live view. | P0 |
-| Observation and verification | ACOS | PARTIAL | `render-app` plus `tools/probes/art-render-app-compare.py`: `ok` and exit 0 means SSIM at least 0.99 and 8/8 structural nodes (Q1 §1; S3 §2). Tree 12/12 (P4b §0). | Frame and tree from a single shot. No `acos verify --engine art` result in the listed files. No live tree. | P0 |
-| Sandbox (Linux isolation + ACOS orchestration) | ACOS (bwrap, Rust launcher) | PARTIAL | Hardened argv: `--unshare-pid/net/ipc/uts/cgroup-try`, `--die-with-parent`, `--clearenv`, `--cap-drop ALL`. Corpus unchanged. Killing the launcher leaves no guest or bwrap (S3 §2, §2.1; S2). Memory: logd cap 50 000 entries, 8 MiB stream caps, 2 GiB RSS watchdog (R1 §2). | `/data` is writable by any guest, and `boot.art` can be overwritten (S2 item 5; S3 §5). No mandatory cgroup memory limit (S3 §3). No seccomp or Landlock on the ART route (S3 §3). | P0 |
-| Rust DEX VM (`acos-vm`) | Rust | PARTIAL | Frozen as reference and fallback. `acos verify`: 10/10 at N=10 on the 13-step counter scenario, median 52.2 verified tasks per GiB-minute, about 578 MiB PSS per agent (Q1 §1). | No feature work (owner). Not comparable with the ART workload (Q1 §3.2). | frozen |
-| Warm-fork / shared pages | ACOS on Google ART | NOT STARTED | Nothing measured in the listed files beyond per-agent PSS (Q1 §1). | Gated after M-C, and only if it clears the gate (`docs/PLAN_V2.md` §2). | P2 |
+| Sessions (independent processes) | Raydo (Rust) | PARTIAL | N=10 independent ART processes, each rendering `counter.apk`, verified 10/10 in all 3 reps. Peak PSS sum 1386.1 MiB. Median 326.4 verified tasks per GiB-minute (Q1 §1). | The Q1 run has no LLM agent in the loop (Q1 §3.1). The `session` route never reaches its ready line: it aborts in `StateListAnimator` → `Choreographer` (R1 §5). Every run writes the same `/data` tree (S3 §5). | P1 |
+| Input and live interaction (tap, key, live tree, reset, relaunch) | Raydo (input) with the stock `ViewRootImpl` | NOT STARTED | No ART input result in the listed files. | Everything. P4b stops before `onResume`, so no input reaches a live view. | P0 |
+| Observation and verification | Raydo | PARTIAL | `render-app` plus `tools/probes/art-render-app-compare.py`: `ok` and exit 0 means SSIM at least 0.99 and 8/8 structural nodes (Q1 §1; S3 §2). Tree 12/12 (P4b §0). | Frame and tree from a single shot. No `raydo verify --engine art` result in the listed files. No live tree. | P0 |
+| Sandbox (Linux isolation + Raydo orchestration) | Raydo (bwrap, Rust launcher) | PARTIAL | Hardened argv: `--unshare-pid/net/ipc/uts/cgroup-try`, `--die-with-parent`, `--clearenv`, `--cap-drop ALL`. Corpus unchanged. Killing the launcher leaves no guest or bwrap (S3 §2, §2.1; S2). Memory: logd cap 50 000 entries, 8 MiB stream caps, 2 GiB RSS watchdog (R1 §2). | `/data` is writable by any guest, and `boot.art` can be overwritten (S2 item 5; S3 §5). No mandatory cgroup memory limit (S3 §3). No seccomp or Landlock on the ART route (S3 §3). | P0 |
+| Rust DEX VM (`raydo-vm`) | Rust | PARTIAL | Frozen as reference and fallback. `raydo verify`: 10/10 at N=10 on the 13-step counter scenario, median 52.2 verified tasks per GiB-minute, about 578 MiB PSS per agent (Q1 §1). | No feature work (owner). Not comparable with the ART workload (Q1 §3.2). | frozen |
+| Warm-fork / shared pages | Raydo on Google ART | NOT STARTED | Nothing measured in the listed files beyond per-agent PSS (Q1 §1). | Gated after M-C, and only if it clears the gate (`docs/PLAN_V2.md` §2). | P2 |
 | Compatibility apps (RN, Flutter, RefApp) | Google (app code) | NOT STARTED | In the R2 harness, the RN native closure loads and `JNI_OnLoad` completes. RN's first blocker is `SoLoader.init()` (R2 §4.2). | No ART run of an RN, Flutter or RefApp app through the launch path. No Flutter evidence in the listed files. | P2 |
 
 **Decisive test (owner §11, `counter.apk`): NOT PASSED (update after P4c, `3ae77ce`: launch now reaches `Activity.onResume`; next blocker `IWindowManager.openSession`; no live frame, tap or `--engine art` yet).**
@@ -125,7 +198,7 @@ Status values (`docs/OWNER_DIRECTION_2026-11-11.md` §12):
 
 **Smallest next actions, from the result files (in order):**
 
-1. Serve the `settings` provider to the ART peer, or fail the call with a structured error. A hang is not allowed (P4b §4). Verify with `tools/guard/guarded.sh --mem 4G --time 300 -- ./target/debug/acos-art launch --apk fixtures/build/apps/counter.apk --until activity-resumed` (P4b §10).
+1. Serve the `settings` provider to the ART peer, or fail the call with a structured error. A hang is not allowed (P4b §4). Verify with `tools/guard/guarded.sh --mem 4G --time 300 -- ./target/debug/raydo-art launch --apk fixtures/build/apps/counter.apk --until activity-resumed` (P4b §10).
 2. Serve `addToDisplayAsUser` and `relayout` with a null `SurfaceControl` (rung 0), so `performTraversals` gets past `relayout` (P4b §5.2).
 3. Provide a vsync peer node for `createDisplayEventConnection`, or the guest settle policy, so no animator starts during draw (P4b §5.3; Q3 §5, §8).
 4. Per-run `/data` root and a mandatory cgroup before any untrusted APK runs (S3 §3, §5).
@@ -159,8 +232,8 @@ live session. P3c's numbers are uncommitted at the time of writing.
   runs with `instrumentationName=null`, and the framework creates
   `Instrumentation` (`results/art-runtime/P4b.md` §1–§2). The `ClientTransaction`
   reaches `Activity.attach`. `Activity.onCreate` is blocked by the `settings`
-  provider (P4b §4). Code: `crates/acos-art/src/launch.rs`,
-  `crates/acos-art/guest/java/dev/acos/art/LaunchMain.java` (uncommitted, P4b §8).
+  provider (P4b §4). Code: `crates/raydo-art/src/launch.rs`,
+  `crates/raydo-art/guest/java/dev/acos/art/LaunchMain.java` (uncommitted, P4b §8).
 - **Content provider (Settings).** The Rust route is fixed: `Q2b` made
   `getContentProvider`, `call` and `query` registry-backed (7/7 `ams_java`
   tests). The ART path still blocks: `Settings.Global` →
@@ -171,12 +244,12 @@ live session. P3c's numbers are uncommitted at the time of writing.
   (`results/art-runtime/Q1-baselines.md`). The `session` route never reaches its
   ready line: it aborts in `StateListAnimator` → `Choreographer`
   (`results/art-runtime/R1.md` §5). Every run shares one writable `/data` tree
-  (`results/art-runtime/S3.md` §5). `crates/acos-art/src/session.rs`,
+  (`results/art-runtime/S3.md` §5). `crates/raydo-art/src/session.rs`,
   `tools/probes/art-session-drive.py` and `tools/art-runtime/bench.sh` (ART engine row)
   are untracked. There is no ART session result file in `results/`.
 - **`results/art-runtime/p3d/`** holds a frame, tree and `compare.json`
   (tree identical to `p3c`). There is no `P3d.md` report, so its status is unknown.
-- **Working tree.** Most ART work is uncommitted (`git status`: `crates/acos-art`,
+- **Working tree.** Most ART work is uncommitted (`git status`: `crates/raydo-art`,
   `results/art-runtime/P3c.md`, `P4a.md`, `p3c/`, `p3d/`, `tools/art-runtime/`).
 
 ### Milestones (`docs/PLAN_V2.md` §3, `docs/ART_RUNTIME_PLAN.md` §5)
@@ -197,7 +270,7 @@ live session. P3c's numbers are uncommitted at the time of writing.
    The peer also logs `descriptor "<unknown>"` (P4a §5).
 4. No ART input path (tap, type, back) and no ART reset or recreate is recorded
    (unknown).
-5. The `acos verify --engine art` selector is required by `docs/PLAN_V2.md`
+5. The `raydo verify --engine art` selector is required by `docs/PLAN_V2.md`
    (phase 2, T2.5). Whether it exists is unknown; no ART verify result is recorded.
 6. Fixed-core memory and N=10 measurements (M12, `docs/ENGINEERING_POLICY.md`)
    on the ART path exist only for the one-shot `render-app` workload: median
@@ -239,32 +312,32 @@ declaration) because `a39c610` did not compile standalone; W172-A has since
 committed them and `main` advanced to `25d976c` (§9.8 records it). §9.1
 (W160-A) and §9.7 (W165-A) are earlier tables/history and their M8/M10/M11
 notes are stale: the tap now lands (`results/m2/M2_LOG.md` §W161-A,
-`crates/acos-runtime/tests/counter_interaction.rs`) and W167-A added the post-tap
+`crates/raydo-runtime/tests/counter_interaction.rs`) and W167-A added the post-tap
 repaint invalidation. `TASKS.md` is the plan;
 `docs/V1.md` is the V1 definition; `docs/FINDINGS.md` is the append-only
 findings log; `EXPERIMENTS.md` is history; `docs/SECURITY.md` lists the
-safety-relevant `ACOS_*` knobs and the private-root rule.
+safety-relevant `RAYDO_*` knobs and the private-root rule.
 
 ## One line
 
 **`counter.apk` reaches `first_frame` through a real launched Activity
 (`ThreadedRenderer.draw` → `FrameStore`), and a tap on it now lands: the app's
 own `onClick` runs and the live tree shows `count=1` (W161-A,
-`crates/acos-runtime/tests/counter_interaction.rs`, un-ignored). `hello-views`,
+`crates/raydo-runtime/tests/counter_interaction.rs`, un-ignored). `hello-views`,
 `form-validation` and `list-scroll` reach `first_frame` at W147-A; the W166-A
 fixtures `dialogs-menus`, `list-adapter` and `fragments-nav` reach it too. The
 default boot-cache **restore** path is fixed (W154-A carried native regions,
-W160-A records their file source and re-reads it): a warm `acos launch`
+W160-A records their file source and re-reads it): a warm `raydo launch`
 reaches `first_frame` **5/5** at 0.806 s p50 with a **25.58 MB** cache entry. A
 live `View` tree is observable (M7 49.8 ms p50). The pressed-state **ripple** is
 a **declared flat-colour fallback** (W167-A implemented the AGSL/RippleShader
 natives to draw the declared flat colour, not the agsl shader); it is a named
 visual divergence, not a fake frame.** The
 Rust VM runs the real Android 14 core-library bytecode, the real boot-classpath
-DEX is extracted unprivileged, `acos inspect`/`run-dex`/`verify` exist, and the
-Rust service layer (`acos-services`, `acos-wm`), the SQLite engine
-(`acos-sqlite`), the confinement layer (`acos-sandbox`) and the renderer
-(`acos-render`) have their own acceptance tests. The V1 benchmark at
+DEX is extracted unprivileged, `raydo inspect`/`run-dex`/`verify` exist, and the
+Rust service layer (`raydo-services`, `raydo-wm`), the SQLite engine
+(`raydo-sqlite`), the confinement layer (`raydo-sandbox`) and the renderer
+(`raydo-render`) have their own acceptance tests. The V1 benchmark at
 `db7a169`+W160-A beats legacy on **5 of 11** metrics (**5 PASS / 6 not-pass** vs
 owner directive D2; see `BENCHMARKS.md` §9); the frame, live UI tree and fresh
 screenshot now land, while input, reset, independence and the V1 verdict remain
@@ -278,13 +351,13 @@ summary" (M1..M5); M0 is the P0/P1 static-analysis foundation in
 
 | Gate | Requirement | State | Evidence |
 |---|---|---|---|
-| **M0** static APK/DEX analysis | parse/verify/decode APK + DEX; differential vs `dexdump`/`aapt2` | **done** (static-analysis tier) | `crates/acos-dex/tests/diff_dexdump.sh` → 3 files / 380 methods / 4,253 insns / 0 mismatches (`docs/FINDINGS.md` F-0004); `crates/acos-apk/tests/differential_aapt2.rs`; `docs/FINDINGS.md` F-0002 |
+| **M0** static APK/DEX analysis | parse/verify/decode APK + DEX; differential vs `dexdump`/`aapt2` | **done** (static-analysis tier) | `crates/raydo-dex/tests/diff_dexdump.sh` → 3 files / 380 methods / 4,253 insns / 0 mismatches (`docs/FINDINGS.md` F-0004); `crates/raydo-apk/tests/differential_aapt2.rs`; `docs/FINDINGS.md` F-0002 |
 | **M1** println on the real core library | console programs execute on real `core-oj`/`core-libart`/`core-icu4j` DEX and match the ART oracle | **done** (art-reference) | `results/m1/README.md` (20/20 byte-identical, normal + GC-stress); `results/vm/OS_NATIVES_AUDIT.md` §3 (`--corelib real`: 25 pass / 0 fail / 0 unsupported of 25); `results/vm/dexprogs-real-normal.json` |
-| **M2** `Application` + `Activity.onCreate` | `bindApplication` delivered; lifecycle `onCreate→onStart→onResume` matches ART | **done for counter** (gate enabled W147-A) | `bindApplication` + `Application.onCreate` run; the launch reaches `on_resume` and `first_frame` on `counter.apk` (`results/m2/M2_LOG.md`; `BENCHMARKS.md` §9.1 M3); `hello-views`/`form-validation`/`list-scroll` reach `first_frame` at W147-A (`0b4c747`); `crates/acos-runtime/tests/m2.rs` |
-| **M3** first frame in `acos-render` | real non-black frame with `frame_seq`/cause/hash from a launched Activity | **done for counter** (W133-A) | `results/render/M3_LOG.md`, `results/render/m3-hello-views-vs-art.json`, `crates/acos-runtime/src/frame_handoff.rs`; framework-bound `acos launch counter.apk` → `first_frame` in **0.806 s p50** on the **default warm path** (5/5; cold control 1.073 s p50), `BENCHMARKS.md` §9.1 M3; the launched frame is not yet ART-scored |
-| **M4** input + UI tree | `ui_initial.json` equality; tap → `clicks: 1` | **partial** — tree live, tap lands on `counter` | live `View` tree via `acos observe --tree` (M7 49.9 ms, `results/wm/README.md`); `acos tap --text Increment` on a kept session runs the app's `onClick` and the tree shows `count=1` (`results/m2/M2_LOG.md` §W161-A, `crates/acos-runtime/tests/counter_interaction.rs`); still missing: `ui_initial.json` equality against ART and the real AGSL shader (the ripple is a declared flat-colour fallback, W167-A). The §9.1 M8 row predates the tap fix (§9.5 item 3 is stale); §9.7 (W165-A) is the newer measurement |
+| **M2** `Application` + `Activity.onCreate` | `bindApplication` delivered; lifecycle `onCreate→onStart→onResume` matches ART | **done for counter** (gate enabled W147-A) | `bindApplication` + `Application.onCreate` run; the launch reaches `on_resume` and `first_frame` on `counter.apk` (`results/m2/M2_LOG.md`; `BENCHMARKS.md` §9.1 M3); `hello-views`/`form-validation`/`list-scroll` reach `first_frame` at W147-A (`0b4c747`); `crates/raydo-runtime/tests/m2.rs` |
+| **M3** first frame in `raydo-render` | real non-black frame with `frame_seq`/cause/hash from a launched Activity | **done for counter** (W133-A) | `results/render/M3_LOG.md`, `results/render/m3-hello-views-vs-art.json`, `crates/raydo-runtime/src/frame_handoff.rs`; framework-bound `raydo launch counter.apk` → `first_frame` in **0.806 s p50** on the **default warm path** (5/5; cold control 1.073 s p50), `BENCHMARKS.md` §9.1 M3; the launched frame is not yet ART-scored |
+| **M4** input + UI tree | `ui_initial.json` equality; tap → `clicks: 1` | **partial** — tree live, tap lands on `counter` | live `View` tree via `raydo observe --tree` (M7 49.9 ms, `results/wm/README.md`); `raydo tap --text Increment` on a kept session runs the app's `onClick` and the tree shows `count=1` (`results/m2/M2_LOG.md` §W161-A, `crates/raydo-runtime/tests/counter_interaction.rs`); still missing: `ui_initial.json` equality against ART and the real AGSL shader (the ripple is a declared flat-colour fallback, W167-A). The §9.1 M8 row predates the tap fix (§9.5 item 3 is stale); §9.7 (W165-A) is the newer measurement |
 | **M5** interaction trace | `lifecycle-summary.txt` + `ui_after_*` + native-diff | **not started** | depends on M2–M4 |
-| **V1 gate** `acos verify` full verdict | `acos verify --apk … --scenario … --json --artifacts …` passes on the two fixtures with no Android boot | **partial (W180-A)** | `NativeBackend` now drives the product `AgentSession`: `counter.apk` core loop **passes** 13/13 (`scenarios/v1-counter.yaml`, 16.8 s, fresh capture frame 10, `results/v1/w180a/counter/verdict.json`); negative suite `fail`/`crash`/`unsupported` with **0 false passes** (`crates/acos-cli/tests/negative_verify.rs`); `hello-views` is blocked after typing by a >120 s traversal spin; `hello-jni` reports `UNSUPPORTED_NATIVE_SYMBOL` for an exported symbol (W93-A); rotation and ART bounds are open (W179-A). Full item-by-item status in `docs/V1.md` §W180-A and `results/v1/W180A.md` |
+| **V1 gate** `raydo verify` full verdict | `raydo verify --apk … --scenario … --json --artifacts …` passes on the two fixtures with no Android boot | **partial (W180-A)** | `NativeBackend` now drives the product `AgentSession`: `counter.apk` core loop **passes** 13/13 (`scenarios/v1-counter.yaml`, 16.8 s, fresh capture frame 10, `results/v1/w180a/counter/verdict.json`); negative suite `fail`/`crash`/`unsupported` with **0 false passes** (`crates/raydo-cli/tests/negative_verify.rs`); `hello-views` is blocked after typing by a >120 s traversal spin; `hello-jni` reports `UNSUPPORTED_NATIVE_SYMBOL` for an exported symbol (W93-A); rotation and ART bounds are open (W179-A). Full item-by-item status in `docs/V1.md` §W180-A and `results/v1/W180A.md` |
 
 ## V1 benchmark (2026-11-11, W160-A)
 
@@ -297,7 +370,7 @@ Reproduce with `tools/bench/bench-v1.sh --rounds 3`.
 Against owner directive D2 (W176-A, §9.8): **9 PASS / 2 FAIL / 0 NOT_MEASURED**
 (was 7 PASS / 4 FAIL at W165-A). Passes: M1 fixed idle core **133.90 MiB** vs
 206.0 (W1); M2 N=5 per-session **39.40 MiB** vs 78.7 (v9); M3 framework-bound
-`acos launch counter.apk` → `first_frame` **0.937 s p50** on the **default warm
+`raydo launch counter.apk` → `first_frame` **0.937 s p50** on the **default warm
 path** (5/5) vs 3.620 s; M4 worker create→frame **0.719 s** vs 1.297 s; M6
 reset→frame **714.7 ms** vs 748.1 ms; M7 live `View` tree **49.97 ms p50** vs
 538 ms one-shot; M8 tap→state **249.2 ms**, `accepted=true`
@@ -307,7 +380,7 @@ assert passing (frame hash `b6759…`→`f79465…`, PNG diff 448 pixels); M11
 screenshot **99.35 ms** vs 66.5 ms (regressed from §9.1's 50 ms at HEAD;
 `noisy`), **M9** per-session peak **PSS 528.2 MiB** (Pss_Anon 525.9 +
 Pss_File 3.5; the ~114 MiB file-backed RSS is shared page cache) with input
-independence still unproven. ACOS-native: process→`Vm` 16.37 ms, boot→attach
+independence still unproven. Raydo-native: process→`Vm` 16.37 ms, boot→attach
 11.88 ms, `Vm::restore` 50.8 ms, SessionPool create 1.22 ms / reset 2.32 ms
 (N=5), renderer cold frame 2.15 ms, PNG 7.37 ms, `frame-diff` 145 ms, live tree
 50.0 ms. VM throughput is still behind `java -Xint` on 11/12 `Bench*` programs
@@ -318,12 +391,12 @@ independence still unproven. ACOS-native: process→`Vm` 16.37 ms, boot→attach
 
 **Test counts.** The full suite is **not** re-run every wave (the tree is shared
 with other agents); each wave records its own gates. W160-A's gates were green
-at `db7a169`+W160-A (`acos-vm` lib native_mem 6/6, vfs 18/18, snapshot 16/16,
-`acos-runtime` boot_image_cache 6/6, `acos-cli` session 11/11 incl. the warm-cache
-regression). W172-A adds: `acos-native-loader` lib 39/39 (sem membership + guest-stack
-validation), `acos-jni` lib 30/30 (`NewDirectByteBuffer` range validation),
-`acos-runtime` lib 35/35 (private-root + boot-cache rejection), boot-cache
-6/6, `counter_interaction` 3/3, `m2` 3/3, `acos-cli` session 11/11,
+at `db7a169`+W160-A (`raydo-vm` lib native_mem 6/6, vfs 18/18, snapshot 16/16,
+`raydo-runtime` boot_image_cache 6/6, `raydo-cli` session 11/11 incl. the warm-cache
+regression). W172-A adds: `raydo-native-loader` lib 39/39 (sem membership + guest-stack
+validation), `raydo-jni` lib 30/30 (`NewDirectByteBuffer` range validation),
+`raydo-runtime` lib 35/35 (private-root + boot-cache rejection), boot-cache
+6/6, `counter_interaction` 3/3, `m2` 3/3, `raydo-cli` session 11/11,
 `native_session` 1/1, `serve_daemon` 1/1, clippy `-D warnings --no-deps` clean
 on the touched crates, `cargo check --workspace --all-targets` pass and
 `tools/verify/diff-dexprogs.sh --corelib real` **27 pass / 0 fail**, all re-run at
@@ -336,21 +409,21 @@ boot-cache and RN-pixel skips on `have_fixture`, and made
 
 1. **[CLOSED] Boot-image restore for launch.** W154-A carried the native
    regions; W160-A records their file *source* and re-reads it, failing closed
-   on a changed file. Warm `acos launch` reaches `first_frame` **5/5** at
+   on a changed file. Warm `raydo launch` reaches `first_frame` **5/5** at
    0.806 s p50 with a **25.58 MB** cache entry. Evidence: `BENCHMARKS.md` §9.1
    M3, `results/perf/BOOTIMAGE_CACHE.md` §W160-A. Regression guard:
-   `crates/acos-cli/tests/session.rs::warm_boot_cache_reaches_first_frame_on_every_launch`
+   `crates/raydo-cli/tests/session.rs::warm_boot_cache_reaches_first_frame_on_every_launch`
    (1 cold process + 5 warm processes).
-2. **Launched frame not ART-scored.** `acos-render` produces a correct
+2. **Launched frame not ART-scored.** `raydo-render` produces a correct
    hello-views frame (cold 2.22 ms, SSIM 0.9938 vs the ART capture) and a
    launched Activity publishes through `frame_handoff` (M3), but no ART-diff
    has been recorded for the launched frame. Evidence:
    `results/render/README.md`, `results/render/M3_LOG.md`.
-3. **[CLOSED for `counter`] Tap / input.** `acos tap --text Increment` now runs
+3. **[CLOSED for `counter`] Tap / input.** `raydo tap --text Increment` now runs
    the app's `onClick` and the live tree shows `count=1` (W161-A; the W152-A
    blocker was a sync-barrier traversal, fixed by cancelling the pending
    traversal after input delivery and re-anchoring the vsync grid).
-   `results/m2/M2_LOG.md` §W161-A, `crates/acos-runtime/tests/counter_interaction.rs`.
+   `results/m2/M2_LOG.md` §W161-A, `crates/raydo-runtime/tests/counter_interaction.rs`.
    The pressed-state **ripple** is a **declared flat-colour fallback**: W167-A
    implemented the AGSL/RippleShader natives well enough to draw the declared
    flat colour rather than the shader, which is a named visual divergence (not a
@@ -368,7 +441,7 @@ boot-cache and RN-pixel skips on `have_fixture`, and made
 6. **Flutter first frame.** The Dart `main` executes in the confined engine
    (`results/flutter/FIRST_RUN.md`) but no Java `Surface`/`ANativeWindow` is
    delivered, so no first frame.
-7. **IR tier default-off.** `ACOS_EXEC=ir` wins 2–2.7× on dispatch loops but is
+7. **IR tier default-off.** `RAYDO_EXEC=ir` wins 2–2.7× on dispatch loops but is
    not default; `BenchGc`/`BenchAlloc` stay allocation-bound.
    Evidence: `BENCHMARKS.md` §8.9–§8.11.
 8. **Committed artifacts lag.** Several `results/` files predate `67b3985`;
@@ -379,11 +452,11 @@ boot-cache and RN-pixel skips on `have_fixture`, and made
 
 | Area | What landed | Evidence |
 |---|---|---|
-| **M2 Activity.onCreate** | real provider binder, `Path.approximate` triples, conditional parcelable codec and `@null` theme refs; launch reaches `MainActivity.onCreate` (`95b73eb`, `f5ee308`) | `results/m2/M2_LOG.md`, `crates/acos-runtime/tests/m2.rs` |
-| **SQLite** | safe `acos-sqlite` engine (rusqlite + vendored C) behind the real `android.database.sqlite` natives; fixture 28 matches ART (`b527d30`) | `crates/acos-sqlite/tests/engine.rs`, `results/vm/W49A_SQLITE.md` |
-| **Sandbox** | seccomp/Landlock/rlimits/namespaces confinement, fail-closed, loader requires confinement; hostile-process harness (`15dc9f4`) + W67-A hardening (extended seccomp posture, ABI-6 signal/abstract-socket scopes, hygiene-gated `confinement_active`) | `crates/acos-sandbox/tests/confine.rs`, `crates/acos-sandbox/src/linux/*` |
-| **NDK** | `libandroid` surface: assets, bitmap, `ANativeWindow`, `ALooper`, `AChoreographer`, `AConfiguration`; GL traps (`ea0cef9`) | `crates/acos-jni/src/ndk_host.rs` (working tree), `fixtures/jni` |
-| **JNI broker** | 227/233 `JNINativeInterface` slots with documented reasons; `CallNonvirtual*`, native OS-thread attach/detach (`88ad42c`) | `results/jni/JNI_COVERAGE.md`, `crates/acos-jni/tests/` |
+| **M2 Activity.onCreate** | real provider binder, `Path.approximate` triples, conditional parcelable codec and `@null` theme refs; launch reaches `MainActivity.onCreate` (`95b73eb`, `f5ee308`) | `results/m2/M2_LOG.md`, `crates/raydo-runtime/tests/m2.rs` |
+| **SQLite** | safe `raydo-sqlite` engine (rusqlite + vendored C) behind the real `android.database.sqlite` natives; fixture 28 matches ART (`b527d30`) | `crates/raydo-sqlite/tests/engine.rs`, `results/vm/W49A_SQLITE.md` |
+| **Sandbox** | seccomp/Landlock/rlimits/namespaces confinement, fail-closed, loader requires confinement; hostile-process harness (`15dc9f4`) + W67-A hardening (extended seccomp posture, ABI-6 signal/abstract-socket scopes, hygiene-gated `confinement_active`) | `crates/raydo-sandbox/tests/confine.rs`, `crates/raydo-sandbox/src/linux/*` |
+| **NDK** | `libandroid` surface: assets, bitmap, `ANativeWindow`, `ALooper`, `AChoreographer`, `AConfiguration`; GL traps (`ea0cef9`) | `crates/raydo-jni/src/ndk_host.rs` (working tree), `fixtures/jni` |
+| **JNI broker** | 227/233 `JNINativeInterface` slots with documented reasons; `CallNonvirtual*`, native OS-thread attach/detach (`88ad42c`) | `results/jni/JNI_COVERAGE.md`, `crates/raydo-jni/tests/` |
 | **Render corpus** | 12 hand-authored DisplayList/Canvas scene reconstructions vs ART API-34 captures (SSIM 0.948-0.995 on the widget corpus); geometry/colours were **measured off the reference** and per-scene thresholds are **calibrated post-hoc**, so this validates the rasteriser, not a VM-drawn frame (W94-A #12) | `results/render/W66A_CORPUS.md`, `results/render/W82A_CORPUS.md`, `results/render/corpus/` |
 | **dexprogs** | 27/27 vs real ART (`--corelib real`, normal) | `results/vm/dexprogs-w45a-real.json`, `results/vm/dexprogs-real-normal.json` |
 
@@ -400,17 +473,17 @@ Fidelity tiers are defined in `DECISIONS.md` ADR-0005 (updated by ADR-0015).
 **Verified (reproducible artifact exists):** DEX decode (`dexdump` differential),
 APK manifest/AXML (`aapt2` differential), M1 console corpus on real core libs
 (`results/m1/README.md`, `results/vm/OS_NATIVES_AUDIT.md`), ART-reference
-captures for 6 apps, `acos-render` text metrics vs the ART UI dump
-(`results/render/README.md`), `acos-wm`/`acos-services` acceptance suites
+captures for 6 apps, `raydo-render` text metrics vs the ART UI dump
+(`results/render/README.md`), `raydo-wm`/`raydo-services` acceptance suites
 (`results/wm/README.md`, `results/services/REPORT.md`), snapshot/restore PoC
 16/16 tests and 23/23 real dexprogs (`results/snapshot/REPORT.md`), the ELF/JNI
 native loader (`results/native-loader/README.md`), `hello-jni` output matching
-the ART reference (`crates/acos-jni/tests/hello_jni.rs`), and the measured
+the ART reference (`crates/raydo-jni/tests/hello_jni.rs`), and the measured
 benchmark rows (`results/bench/REPORT.md`).
 
 **Claimed / not yet verified:** Activity lifecycle order; any rendered frame from
 a real Activity; UI tree; input; reset; concurrency with independent state;
-`verified tasks / GiB-minute`; any end-to-end `acos verify` pass. The
+`verified tasks / GiB-minute`; any end-to-end `raydo verify` pass. The
 `physical-device` tier is captured but only as a reference, not yet run as a
 differential fixture.
 
@@ -443,17 +516,17 @@ differential fixture.
   `results/bench/REPORT.md` numbers (run `201637`, commit `9997a6d`) are
   superseded for V1 purposes and kept only as wave history.
 - **On-disk boot-image cache (T-43b, W96-A, `BENCHMARKS.md` §8.14):** a fresh
-  process restores the framework-init `ACOSSNAP` from a content-addressed cache
-  under `ACOS_CACHE_DIR`/`~/.cache/acos` in **65.676 ms p50** vs a full
+  process restores the framework-init `RAYDOSNAP` from a content-addressed cache
+  under `RAYDO_CACHE_DIR`/`~/.cache/raydo` in **65.676 ms p50** vs a full
   framework boot of **94.221 ms p50** (1.44x; `results/bench/w96a-cache.json`).
-  **`acos launch` is wired** (the old "not wired yet" claim is false at this
-  HEAD): `acos launch counter.apk --json` reaches `first_frame` in **0.903 s
-  p50** with `ACOS_NO_BOOT_CACHE=1`, 617 MiB peak RSS (`BENCHMARKS.md` §9.2).
+  **`raydo launch` is wired** (the old "not wired yet" claim is false at this
+  HEAD): `raydo launch counter.apk --json` reaches `first_frame` in **0.903 s
+  p50** with `RAYDO_NO_BOOT_CACHE=1`, 617 MiB peak RSS (`BENCHMARKS.md` §9.2).
   The cache **restore** path is **fixed** (W154-A carried the native regions,
   W160-A records their file source): a warm launch reaches `first_frame` 5/5 at
   0.806 s p50 (`BENCHMARKS.md` §9.1 M3; regression guard
-  `crates/acos-cli/tests/session.rs::warm_boot_cache_reaches_first_frame_on_every_launch`).
-  Forcing the cold path (`ACOS_NO_BOOT_CACHE=1`) is no longer required.
+  `crates/raydo-cli/tests/session.rs::warm_boot_cache_reaches_first_frame_on_every_launch`).
+  Forcing the cold path (`RAYDO_NO_BOOT_CACHE=1`) is no longer required.
 
 ## What is unsupported (`UNSUPPORTED_JAVA_API` sites, by area)
 
@@ -462,28 +535,28 @@ Unregistered natives and explicit `unsupported_api` sites raise a structured
 
 | Area | Unsupported surface | Source |
 |---|---|---|
-| Graphics `android.graphics` | unregistered Canvas/Paint/Path/Matrix/Bitmap/Region/Text/HWUI entry points | `crates/acos-vm/src/natives/gfx_{canvas,paint,path,matrix,bitmap,text,hwui}.rs` |
-| Fonts | `Font.nNewByteBuffer`, `Typeface.nativeReadTypefaces/nativeWriteTypefaces`; variable-font axes shape but the A8 mask renders the default instance | `crates/acos-vm/src/natives/fwk_fonts.rs`; ADR-0019 |
-| ICU regex | constructs that cannot be matched exactly raise instead of silently mis-matching | `crates/acos-vm/src/natives/icu_regex.rs` |
-| Parcel | ashmem blob (`nativeReadBlob`); unknown codec fields | `crates/acos-vm/src/natives/parcel.rs` |
-| Native memory | `MAP_RW`/`MAP_PV` are private copies (no write-back) | `crates/acos-vm/src/natives/native_mem.rs`, `fwk_m2_filechannel.rs` |
-| JNI / OAT | OAT introspection natives unregistered; JNI library loader raises | `crates/acos-vm/src/natives/fwk_dexfile.rs`, `jni_glue.rs` |
+| Graphics `android.graphics` | unregistered Canvas/Paint/Path/Matrix/Bitmap/Region/Text/HWUI entry points | `crates/raydo-vm/src/natives/gfx_{canvas,paint,path,matrix,bitmap,text,hwui}.rs` |
+| Fonts | `Font.nNewByteBuffer`, `Typeface.nativeReadTypefaces/nativeWriteTypefaces`; variable-font axes shape but the A8 mask renders the default instance | `crates/raydo-vm/src/natives/fwk_fonts.rs`; ADR-0019 |
+| ICU regex | constructs that cannot be matched exactly raise instead of silently mis-matching | `crates/raydo-vm/src/natives/icu_regex.rs` |
+| Parcel | ashmem blob (`nativeReadBlob`); unknown codec fields | `crates/raydo-vm/src/natives/parcel.rs` |
+| Native memory | `MAP_RW`/`MAP_PV` are private copies (no write-back) | `crates/raydo-vm/src/natives/native_mem.rs`, `fwk_m2_filechannel.rs` |
+| JNI / OAT | OAT introspection natives unregistered; JNI library loader raises | `crates/raydo-vm/src/natives/fwk_dexfile.rs`, `jni_glue.rs` |
 | `libcore.io.Linux` | 134 declared: 64 implemented, 9 pending, 61 unsupported-by-design (process control, networking, `mmap`, xattrs) | `results/vm/OS_NATIVES_AUDIT.md` §2 |
-| Reflection | non-empty `Constructor.newInstance(Object[])` | `crates/acos-vm/src/natives/fwk_reflect.rs` |
-| Vsync | `DisplayEventReceiver.nativeInit` on a dead `MessageQueue` | `crates/acos-vm/src/natives/fwk_vsync.rs` |
-| Conscrypt | `SSL_*`/TLS, `EVP_PKEY`/`RSA_*`/`EC_*`/`X509_*`, AES-GCM | `crates/acos-vm/src/natives/fwk_conscrypt.rs` |
+| Reflection | non-empty `Constructor.newInstance(Object[])` | `crates/raydo-vm/src/natives/fwk_reflect.rs` |
+| Vsync | `DisplayEventReceiver.nativeInit` on a dead `MessageQueue` | `crates/raydo-vm/src/natives/fwk_vsync.rs` |
+| Conscrypt | `SSL_*`/TLS, `EVP_PKEY`/`RSA_*`/`EC_*`/`X509_*`, AES-GCM | `crates/raydo-vm/src/natives/fwk_conscrypt.rs` |
 | Framework services | one process-global Binder transport → N sessions are a memory experiment, not N isolated workers | `results/bench/MEMORY_PROFILE.md` §5 |
 
 ## Known risks
 
 - **Interpreter slower than `java -Xint`.** Final `tools/bench/bench-vm.sh`
-  comparison (`crates/acos-vm/PERF.md` "Final comparison"): BenchFib 1.55×
+  comparison (`crates/raydo-vm/PERF.md` "Final comparison"): BenchFib 1.55×
   slower, BenchLoop 4.13× slower, BenchAlloc 1.73× slower; BenchString 3.30×
   faster. vs JIT it is 4–42× slower (no JIT, by design).
 - **Alloc/Loop speed targets missed.** Target was ≥4× Fib (met, 4.17×), ≥4×
-  Alloc (3.58×) and ≥5× Loop (3.48×) — not met (`crates/acos-vm/PERF.md`).
+  Alloc (3.58×) and ≥5× Loop (3.48×) — not met (`crates/raydo-vm/PERF.md`).
 - **ICU regex approximations.** Approximated constructs are a fidelity risk for
-  Android-semantics regex (`crates/acos-vm/src/natives/icu_regex.rs`).
+  Android-semantics regex (`crates/raydo-vm/src/natives/icu_regex.rs`).
 - **Variable fonts.** Axes are stored/applied to shaping, but the FreeType A8
   mask path renders the default instance (`results/m2/M2_LOG.md` W23-A;
   ADR-0019).
@@ -500,15 +573,15 @@ Unregistered natives and explicit `unsupported_api` sites raise a structured
 ## Fixture-dependent tests in CI
 
 `fixtures/build/` and `.cache/boot/` are git-ignored, so differential tests
-silently `SKIP` on a fresh clone. Setting `ACOS_REQUIRE_FIXTURES=1` turns every
-skip into a **failure** (`crates/acos-vm/tests/fixtures_required.rs`);
-`tools/verify/diff-dexprogs.sh` and `tools/bench/bench-acos.sh` set it by default. CI must run
+silently `SKIP` on a fresh clone. Setting `RAYDO_REQUIRE_FIXTURES=1` turns every
+skip into a **failure** (`crates/raydo-vm/tests/fixtures_required.rs`);
+`tools/verify/diff-dexprogs.sh` and `tools/bench/bench-raydo.sh` set it by default. CI must run
 `tools/build/build-fixtures.sh` / `tools/build/build-apps.sh` and the boot-cache extractor
 first (`HONESTY_AUDIT.md` #11).
 
 ## Per-metric vs legacy
 
-The authoritative ACOS-vs-legacy table is **`BENCHMARKS.md` §9.1** (measured at
+The authoritative Raydo-vs-legacy table is **`BENCHMARKS.md` §9.1** (measured at
 `67b3985`, 2026-11-11, release, 3 rounds;
 `results/bench/v1-2026-11-11-051824.json`). Result: **4 PASS / 7 FAIL** against
 owner directive D2 — M1/M2 memory, M3 framework-bound first frame and M7 live UI
@@ -530,7 +603,7 @@ Closed since the last refresh (do not re-open): **boot-image warm restore**
 2. Score the launched `counter` frame against the ART reference and route
    `observe --screenshot` evidence into a scenario (M5/M3 correctness).
 3. Close the M2 gate with an ART-order lifecycle diff now that `on_resume` and
-   `first_frame` are reached (`crates/acos-runtime/tests/m2.rs`), and decide the
+   `first_frame` are reached (`crates/raydo-runtime/tests/m2.rs`), and decide the
    post-`onResume` error tolerance explicitly.
 4. Finish the framework file/`/system` I/O substrate (FileChannel, `/system`
    fonts/resources) so `handleBindApplication` runs without a structured block.

@@ -1,0 +1,40 @@
+version: 1
+name: webview-fullscreen-unsupported
+description: >-
+  Wrong twin of webview-fullscreen: when WebChromeClient does not override onShowCustomView, requestFullscreen must be rejected and never enter fullscreen.
+app: fixtures/build/apps/webview-api-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets:
+  memory_mib: 768
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.webviewapi/.MainActivity
+      extras: {arm: fullscreen_off}
+      clear_state: true
+  - wait_for:
+      selector: {text: {contains: "fs ready"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Enter Fullscreen"}}
+  - assert_text:
+      selector: {text: {contains: "fs "}}
+      text: {contains: "fs state player"}
+      timeout_ms: 8000

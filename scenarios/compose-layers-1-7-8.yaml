@@ -1,0 +1,37 @@
+version: 1
+name: compose-layers-1-7-8
+description: >-
+  Seven GraphicsLayers of Compose 1.7.8: position, translation, alpha,
+  rotation, scale, blur and shadow, and GraphicsLayer.toImageBitmap. Compared
+  with the API 34 emulator. Build the app with tools/build/build-compose-
+  layer-probe.sh.
+app: fixtures/build/apps/compose-layer-probe-1.7.8.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+  - input
+  - screenshot
+expectation: pass
+budgets:
+  memory_mib: 1024
+  wall_ms: 90000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.composelayer/.MainActivity
+      clear_state: true
+  - wait_for: {selector: {text: {contains: "To bitmap"}}, timeout_ms: 10000}
+  - capture: {name: layers, format: png, fresh: true}
+  - assert_region: {x: 60, y: 300, w: 1000, h: 1600, hash: "e8e216c82eecd7ba95e81017d87d11bc25a4879efc90cd6bb26c1dbc2a693788"}
+  - tap: {selector: {text: {exact: "To bitmap"}}}
+  - wait_for: {selector: {text: {contains: "bitmap 260x180 ff1e5ac8 ff1e5ac8 ff1e5ac8"}}, timeout_ms: 10000}
+  - assert_no_crash: {}

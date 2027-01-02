@@ -1,0 +1,33 @@
+version: 1
+name: negative-device-id-serial-wrong
+description: >-
+  An unprivileged app must not receive a fabricated hardware serial; claiming
+  a made-up serial must fail the assertion.
+app: fixtures/build/apps/device-id-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets:
+  memory_mib: 1024
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.deviceidprobe/.MainActivity
+      clear_state: true
+
+  - wait_for:
+      selector: {id: serial_status, text: {exact: "serial=unknown"}}
+      timeout_ms: 20000
+
+  - assert_text:
+      selector: {id: serial_status}
+      text: {exact: "serial=ACOS0123456789"}
+      timeout_ms: 5000

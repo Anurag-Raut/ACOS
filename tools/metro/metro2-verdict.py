@@ -9,7 +9,7 @@ warning is a NAMED FAILURE, never a pass (METRO_PLAN.md, METRO2)."""
 import json, re, sys
 
 run, logcat = sys.argv[1], sys.argv[2]
-NEW, OLD = "Hello Metro (reloaded)", "Hello ACOS"
+NEW, OLD = "Hello Metro (reloaded)", "Hello Raydo"
 
 def obs(name):
     r = json.load(open(f"{run}/{name}.json"))["result"]

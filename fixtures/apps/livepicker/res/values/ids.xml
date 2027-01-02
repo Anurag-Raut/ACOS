@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <item type="id" name="title"/>
+    <item type="id" name="wallpaper_list"/>
+    <item type="id" name="empty"/>
+    <item type="id" name="back_button"/>
+    <item type="id" name="preview_title"/>
+    <item type="id" name="preview_status"/>
+    <item type="id" name="set_wallpaper"/>
+    <item type="id" name="preview_back"/>
+</resources>

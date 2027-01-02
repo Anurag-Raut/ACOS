@@ -1,20 +1,20 @@
 #!/usr/bin/env bash
 #
 # load-repro.sh -- W43: reproduce and classify the *harness* failures that
-# `bench-d2` M9 (concurrent `acos verify --engine art` cohorts) shows under host
+# `bench-d2` M9 (concurrent `raydo verify --engine art` cohorts) shows under host
 # load, with the FIRST error of every failed session captured.
 #
 #   tools/art-runtime/load-repro.sh [--n 20] [--reps 5] [--spinners 24]
-#                                   [--acos PATH] [--art PATH] [--apk PATH]
+#                                   [--raydo PATH] [--art PATH] [--apk PATH]
 #                                   [--scenario PATH] [--out DIR] [--timeout 600]
 #
 # Every rep spawns N sessions at once (like bench-d2's cohort child: ONE shared
-# `ACOS_ART_DATA` per rep, one `--artifacts` dir per session) and records for
+# `RAYDO_ART_DATA` per rep, one `--artifacts` dir per session) and records for
 # each session:
-#   * rc of `acos verify`, the parsed error code/message (the CLI's first error),
-#   * the exit status of the `acos-art launch --interactive` session itself
+#   * rc of `raydo verify`, the parsed error code/message (the CLI's first error),
+#   * the exit status of the `raydo-art launch --interactive` session itself
 #     (a wrapper records it: 137 = SIGKILL, 101 = Rust panic, ...),
-#   * the guest's own stdout/stderr (ACOSLAUNCH_GUEST_{STDOUT,STDERR}_FILE),
+#   * the guest's own stdout/stderr (RAYDOLAUNCH_GUEST_{STDOUT,STDERR}_FILE),
 #   * the guest cgroup: memory.current/peak, memory.events (oom, oom_kill, max),
 #     pids.current/pids.max, memory.max, and the last values before it vanished,
 #   * loadavg / MemAvailable at start and end.
@@ -35,8 +35,8 @@ cd "$ROOT" || exit 1
 N=20
 REPS=5
 SPINNERS=24
-ACOS="$ROOT/.cache/w39-target/release/acos"
-ART="$ROOT/.cache/w39-target/release/acos-art"
+Raydo="$ROOT/.cache/w39-target/release/raydo"
+ART="$ROOT/.cache/w39-target/release/raydo-art"
 APK="$ROOT/fixtures/build/apps/counter.apk"
 SCEN="$ROOT/scenarios/v2-art-counter.yaml"
 OUT=""
@@ -47,7 +47,7 @@ while [ $# -gt 0 ]; do
         --n)        N="$2"; shift 2 ;;
         --reps)     REPS="$2"; shift 2 ;;
         --spinners) SPINNERS="$2"; shift 2 ;;
-        --acos)     ACOS="$2"; shift 2 ;;
+        --raydo)     Raydo="$2"; shift 2 ;;
         --art)      ART="$2"; shift 2 ;;
         --apk)      APK="$2"; shift 2 ;;
         --scenario) SCEN="$2"; shift 2 ;;
@@ -59,7 +59,7 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$OUT" ] || OUT="$ROOT/.cache/w43-repro/$(date -u +%Y%m%dT%H%M%SZ)"
 
-for f in "$ACOS" "$ART" "$APK" "$SCEN"; do
+for f in "$Raydo" "$ART" "$APK" "$SCEN"; do
     [ -e "$f" ] || { echo "load-repro: missing $f" >&2; exit 3; }
 done
 mkdir -p "$OUT"
@@ -68,7 +68,7 @@ cat > "$OUT/driver.py" <<'PY'
 import json, os, re, shutil, signal, subprocess, sys, threading, time
 
 cfg = json.load(open(sys.argv[1]))
-ROOT, ACOS, ART, APK, SCEN = cfg["root"], cfg["acos"], cfg["art"], cfg["apk"], cfg["scenario"]
+ROOT, Raydo, ART, APK, SCEN = cfg["root"], cfg["raydo"], cfg["art"], cfg["apk"], cfg["scenario"]
 N, REPS, SPINNERS, OUT, TIMEOUT = cfg["n"], cfg["reps"], cfg["spinners"], cfg["out"], cfg["timeout"]
 MiB = 1024.0 * 1024.0
 
@@ -198,16 +198,16 @@ for rep in range(REPS):
         adir = os.path.join(rdir, "s%d" % i)
         os.makedirs(adir)
         env = dict(os.environ,
-                   ACOS_ART_DATA=data,
-                   ACOS_ART_BIN=WRAP,
+                   RAYDO_ART_DATA=data,
+                   RAYDO_ART_BIN=WRAP,
                    W43_REAL_ART=ART,
                    W43_SESSION_DIR=adir,
-                   ACOS_ART_STAGE_TIMING="1",
-                   ACOSLAUNCH_GUEST_STDOUT_FILE=os.path.join(adir, "guest-stdout.log"),
-                   ACOSLAUNCH_GUEST_STDERR_FILE=os.path.join(adir, "guest-stderr.log"))
+                   RAYDO_ART_STAGE_TIMING="1",
+                   RAYDOLAUNCH_GUEST_STDOUT_FILE=os.path.join(adir, "guest-stdout.log"),
+                   RAYDOLAUNCH_GUEST_STDERR_FILE=os.path.join(adir, "guest-stderr.log"))
         fh = open(os.path.join(adir, "stdout.json"), "w")
         eh = open(os.path.join(adir, "stderr.txt"), "w")
-        p = subprocess.Popen([ACOS, "verify", "--scenario", SCEN, "--apk", APK,
+        p = subprocess.Popen([Raydo, "verify", "--scenario", SCEN, "--apk", APK,
                               "--engine", "art", "--artifacts", adir, "--json"],
                              cwd=ROOT, stdin=subprocess.DEVNULL, stdout=fh, stderr=eh,
                              env=env, start_new_session=True)
@@ -254,7 +254,7 @@ for rep in range(REPS):
         session_rc = int(m.group(1)) if m else None
         gerr = read(os.path.join(s["adir"], "guest-stderr.log"))
         gout = read(os.path.join(s["adir"], "guest-stdout.log"))
-        crash = [l for l in gout.splitlines() if l.startswith("ACOSLAUNCH {")]
+        crash = [l for l in gout.splitlines() if l.startswith("RAYDOLAUNCH {")]
         sm = [x for x in s["samples"] if x.get("current")]
         last = sm[-1] if sm else {}
         per.append({
@@ -328,10 +328,10 @@ print("%d/%d sessions passed (%.2f%%), %d INTERNAL, output %s"
       % (total, sess, doc["pass_rate"], doc["internal_failures"], OUT), file=sys.stderr)
 PY
 
-python3 - "$OUT" "$ROOT" "$ACOS" "$ART" "$APK" "$SCEN" "$N" "$REPS" "$SPINNERS" "$TIMEOUT" <<'PY'
+python3 - "$OUT" "$ROOT" "$Raydo" "$ART" "$APK" "$SCEN" "$N" "$REPS" "$SPINNERS" "$TIMEOUT" <<'PY'
 import json, subprocess, sys, time, os
 out = sys.argv[1]
-cfg = {"out": out, "root": sys.argv[2], "acos": sys.argv[3], "art": sys.argv[4],
+cfg = {"out": out, "root": sys.argv[2], "raydo": sys.argv[3], "art": sys.argv[4],
        "apk": sys.argv[5], "scenario": sys.argv[6], "n": int(sys.argv[7]),
        "reps": int(sys.argv[8]), "spinners": int(sys.argv[9]),
        "timeout": int(sys.argv[10]),

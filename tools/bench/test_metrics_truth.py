@@ -10,7 +10,7 @@ REPO = HERE.parent.parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(REPO / "tools/art-runtime"))
 
-import acos_bench as B
+import raydo_bench as B
 import d2_warm
 import metrics_compare
 import render_metrics_md
@@ -75,9 +75,9 @@ class WarmSamplerReparentedProduct(unittest.TestCase):
             write_proc(proc, 101, 100, 9.0, 0.5, "/job.scope")
             write_proc(proc, 102, 101, 2.75, 0.0, "/job.scope")
             write_proc(proc, 106, 1, 6.0, 0.0, "/job.scope",
-                       exe="/opt/acos/bin/acos-netd", name="python3")
+                       exe="/opt/raydo/bin/raydo-netd", name="python3")
             write_proc(proc, 107, 1, 7.0, 0.0, "/job.scope",
-                       exe="/usr/bin/python3", name="acos-netd")
+                       exe="/usr/bin/python3", name="raydo-netd")
             write_proc(proc, 108, 1, 8.0, 0.0, "/job.scope",
                        exe="/opt/android/bin/dalvikvm64", name="proc108")
             sampler = d2_warm.WarmSampler(
@@ -121,7 +121,7 @@ class ColdMetricParsing(unittest.TestCase):
         self.assertEqual(row["verdict"], "PASS")
         self.assertTrue(row["missing_baseline"])
         report = {
-            "schema": "acos-metrics-report/1", "tier": "pr",
+            "schema": "raydo-metrics-report/1", "tier": "pr",
             "metrics": {"m3_cold_start_cached_boot_ms": dict(
                 cand, p50=305.0, label="M3 cached boot")},
             "comparison": {"m3_cold_start_cached_boot_ms": row},

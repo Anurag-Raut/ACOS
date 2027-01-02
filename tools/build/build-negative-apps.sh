@@ -29,9 +29,9 @@ NDK_BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
-if [ -z "${ACOS_GUARDED:-}" ]; then
+if [ -z "${RAYDO_GUARDED:-}" ]; then
     exec "$ROOT/tools/guard/guarded.sh" --mem 6G --time 1200 -- \
-        env ACOS_GUARDED=1 "$0" "$@"
+        env RAYDO_GUARDED=1 "$0" "$@"
 fi
 
 APPS_DIR="$ROOT/fixtures/apps"

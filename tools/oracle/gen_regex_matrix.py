@@ -2,10 +2,10 @@
 """Generate fixtures/dexprogs/26_regex_matrix/Main.java.
 
 The generated program is a data-driven differential corpus for the ICU-backed
-`java.util.regex` natives (`crates/acos-vm/src/natives/icu_regex.rs`).  Each row
+`java.util.regex` natives (`crates/raydo-vm/src/natives/icu_regex.rs`).  Each row
 is a `(pattern, flags, input, operation, argument)` tuple; the program prints
 `NNNN=<result>` lines that are captured from real ART (`run-dexprogs-art.sh`)
-and compared byte-for-byte against ACOS.
+and compared byte-for-byte against Raydo.
 
 Only constructs the engine models are emitted here; known divergences live in
 `results/vm/REGEX_DIVERGENCES.md` instead of silently failing the fixture.

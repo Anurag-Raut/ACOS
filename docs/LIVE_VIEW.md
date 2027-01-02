@@ -1,18 +1,18 @@
 # Live view — protocol v1 (producer side)
 
 Status: **implemented** (producer: track VIEW1a; browser hub: track VIEW1b; interactive input: track HUMANVIEW1; owner decisions ADR-0027 + ADR-0033). §1–§7 are the producer contract; §8 is the hub,
-`acos view`. Nothing here changes an agent-facing reply, the settle rules or a
+`raydo view`. Nothing here changes an agent-facing reply, the settle rules or a
 tracked benchmark metric.
 
 A live ART session can stream its screen and an action/event feed to local
 viewers. The stream exists only while a viewer is connected: with no subscriber
 the session's frame path does **one atomic load** and nothing else.
 
-* Producer: `acos-art` (the launcher owns the C1 compositor state).
+* Producer: `raydo-art` (the launcher owns the C1 compositor state).
 * Socket: one Unix `SOCK_STREAM` per session, bound in its **own host-only
-  directory** (`/run/user/<uid>/acos-view-<pid>-<seq>/view.sock`, `sun_path`
+  directory** (`/run/user/<uid>/raydo-view-<pid>-<seq>/view.sock`, `sun_path`
   ≤ 107 bytes, directory 0700 and owned by this uid, socket 0600). **It is not in
-  the session's socket directory** (`acos-art-<pid>-<seq>`, which is bind-mounted
+  the session's socket directory** (`raydo-art-<pid>-<seq>`, which is bind-mounted
   into the guest as `/dev/socket`): the app under test and a shared zygote cannot
   see, connect to or replace it (VIEW1c M1). The producer refuses a directory it
   does not own or cannot make 0700, never `chmod`s by path (the mode is set with
@@ -21,15 +21,15 @@ the session's frame path does **one atomic load** and nothing else.
 * Path published in the launcher's ready line as **`stream_socket`** (a string,
   or `null` when the socket could not be bound — a session without a stream is
   still a normal session).
-* Registry: `acos serve` publishes one small JSON file per ready session, see
-  §5. A CLI-started session (no `acos serve`) has a stream socket but no
-  registry entry; the ready line and the `acos serve` session list still name it.
+* Registry: `raydo serve` publishes one small JSON file per ready session, see
+  §5. A CLI-started session (no `raydo serve`) has a stream socket but no
+  registry entry; the ready line and the `raydo serve` session list still name it.
 
 ## 1. Client → server
 
 One JSON line, sent immediately after connecting, then nothing else on
 `view.sock`. The frame/event socket itself stays unidirectional (`H`/`F`/`E`
-out); interactive human input from `acos view` is routed by the hub through the
+out); interactive human input from `raydo view` is routed by the hub through the
 session's `serve.sock` `InputDispatch` path (`panel_*`, ADR-0033), never injected
 over `view.sock`.
 
@@ -50,10 +50,10 @@ over `view.sock`.
 `max_fps`; the hello says which values are active, and a later subscriber's
 request for different ones is ignored (it still gets `frames`/`events` as it
 asked). This keeps one encode per frame no matter how many viewers watch. The
-environment variables `ACOS_VIEW_FORMAT`, `ACOS_VIEW_SCALE`, and
-`ACOS_VIEW_MAX_FPS` set the session's default parameters when a subscriber omits
+environment variables `RAYDO_VIEW_FORMAT`, `RAYDO_VIEW_SCALE`, and
+`RAYDO_VIEW_MAX_FPS` set the session's default parameters when a subscriber omits
 those fields, while explicit fields in the first subscriber's `subscribe`
-request override them (`ACOS_VIEW_JPEG_QUALITY` configures JPEG quality when
+request override them (`RAYDO_VIEW_JPEG_QUALITY` configures JPEG quality when
 JPEG encoding is active).
 
 An unknown `v` is answered with one `E` message carrying `{"v":1,"error":…}` and
@@ -83,7 +83,7 @@ JSON object:
 | field | meaning |
 |---|---|
 | `v` | protocol version (1) |
-| `session` | the launcher (`acos-art`) pid |
+| `session` | the launcher (`raydo-art`) pid |
 | `display.w`,`display.h` | the **session display** size in pixels (frames are `scale` times this) |
 | `format` | the active image format |
 | `scale` | the active downscale factor |
@@ -136,7 +136,7 @@ JSON object, one per line of the feed:
 |---|---|
 | `ts_ms` | host wall clock (ms since the Unix epoch) |
 | `kind` | `"action"` \| `"activity"` \| `"lifecycle"` \| `"settle"` |
-| `source` | `"agent"` (agent tool / CLI / MCP) or `"panel"` (human input via `acos view` `/api/input`), when emitted by an input or action event |
+| `source` | `"agent"` (agent tool / CLI / MCP) or `"panel"` (human input via `raydo view` `/api/input`), when emitted by an input or action event |
 | `cmd` | for `action`/`lifecycle`: `tap` \| `touch` \| `scroll` \| `key` \| `text` \| `swipe` \| `rotate` \| `tree` \| `screenshot` \| `reset` \| `close` \| `launch` \| `session` |
 | `x`,`y`,`x2`,`y2` | input coordinates (display space) when the command had them |
 | `key` | key code for `key`: **masked** (`"[masked]"`) exactly when `text` is (a key code is a keystroke, and `KEYCODE_A`…`KEYCODE_Z` spell a secret) |
@@ -195,7 +195,7 @@ stats, never a block.
    reconnects is never locked out.
 5. Text and key codes in the feed are masked unless a fresh tree proves a
    non-password focus, and truncated; watch-only subscribers default to `0.5`
-   scale while interactive `acos view` sessions upgrade to `1.0` scale only
+   scale while interactive `raydo view` sessions upgrade to `1.0` scale only
    while `/api/input` is open.
 6. At most `MAX_SUBSCRIBE_THREADS` (8) connections are in the subscribe phase at
    once (a connection beyond the cap is closed at accept, with no thread), and
@@ -212,7 +212,7 @@ by the framework as bullets (and, like Android, the *last typed character* may
 be echoed in clear for about a second while typing). That glyph is in the
 pixels, and the stream is those pixels; only `FLAG_SECURE` removes it. Apps that
 handle credentials should set `FLAG_SECURE` on those screens (it also hides them
-from the stream), and `acos view` is for the owner's own sessions on a loopback
+from the stream), and `raydo view` is for the owner's own sessions on a loopback
 port with a token, not for sessions that carry real credentials.
 
 ## 4. Consumer rules
@@ -222,17 +222,17 @@ port with a token, not for sessions that carry real credentials.
   session may still be live; the hub re-reads the registry).
 * Treat the stream as a lossy preview: it is not evidence, it is not a capture,
   and `frame_seq` here is the C1 store counter, not the agent-facing logical
-  `frame_seq` of `acos_observe`.
+  `frame_seq` of `raydo_observe`.
 * Decode `F` payloads with the image decoder matching `format`; `w`/`h` are the
   encoded size.
 * Do not send anything after the subscribe line.
 
-## 5. Registry (`acos serve` side)
+## 5. Registry (`raydo serve` side)
 
 The daemon writes one file per ready session:
 
 ```
-$XDG_RUNTIME_DIR/acos/live/<session_id>-<daemon_pid>.json      (0700 dir, 0600 file)
+$XDG_RUNTIME_DIR/raydo/live/<session_id>-<daemon_pid>.json      (0700 dir, 0600 file)
 ```
 
 written atomically (tmp file + `rename`), updated when the focused activity
@@ -252,36 +252,36 @@ changes, and removed on destroy/close/daemon exit. Document:
   "app_label": "RefApp",
   "device_name": "RefApp Checkout",
   "watch_only": false,
-  "serve_socket": "/run/user/1000/acos/mcp-5678/session.sock",
+  "serve_socket": "/run/user/1000/raydo/mcp-5678/session.sock",
   "activity": "com.refapp/.MainActivity",
   "display": {"w": 1080, "h": 2400},
-  "stream_socket": "/run/user/1000/acos-view-5701-0/view.sock",
+  "stream_socket": "/run/user/1000/raydo-view-5701-0/view.sock",
   "has_home": true
 }
 ```
 
 * `client`/`project_dir` come from the environment the MCP server passes to its
-  private daemon: `ACOS_VIEW_CLIENT` (the MCP `initialize` `clientInfo`, as
-  `{"name":…,"version":…}`) and `ACOS_VIEW_PROJECT` (the MCP server's working
-  directory). A CLI-started daemon publishes `"client": {"name": "acos-cli",
+  private daemon: `RAYDO_VIEW_CLIENT` (the MCP `initialize` `clientInfo`, as
+  `{"name":…,"version":…}`) and `RAYDO_VIEW_PROJECT` (the MCP server's working
+  directory). A CLI-started daemon publishes `"client": {"name": "raydo-cli",
   "version": ""}` and its own working directory.
-* `device_name` comes from `acos_launch {device_name}` or
-  `acos launch --device-name`, sanitized (control chars/newlines/`=` stripped,
+* `device_name` comes from `raydo_launch {device_name}` or
+  `raydo launch --device-name`, sanitized (control chars/newlines/`=` stripped,
   max 64 chars). When absent, the page falls back to `<app_label or package> · <session_id>`.
-* `watch_only` is `true` for `acos verify` runs (`serve_socket: null`); normal
+* `watch_only` is `true` for `raydo verify` runs (`serve_socket: null`); normal
   sessions publish `watch_only: false` and `serve_socket` so the hub can route
   panel input.
-* `ACOS_VIEW_REGISTRY_DIR` overrides the directory (tests and tools only).
+* `RAYDO_VIEW_REGISTRY_DIR` overrides the directory (tests and tools only).
 * **Stale entries**: a reader must treat an entry whose `daemon_pid` is not
   alive (`kill(pid, 0)` → `ESRCH`) as stale and delete it — a SIGKILLed daemon
   cannot remove its own files. Pid reuse is possible, so the real liveness test
-  is connecting to `stream_socket`; a hub should do both. `acos-cli` exposes the
+  is connecting to `stream_socket`; a hub should do both. `raydo-cli` exposes the
   helper (`live_registry::is_stale` / `sweep`) and the hub sweeps on each poll.
 * `stream_socket` is `null` when the launcher could not bind one; such an entry
   is metadata only.
 * `has_home` is an optional boolean (`true`, `false`, or `null` when unknown)
   reporting whether the session has an installed `CATEGORY_HOME` activity.
-  `acos view` propagates it into `/api/sessions` and SSE `state` (`entry.has_home`
+  `raydo view` propagates it into `/api/sessions` and SSE `state` (`entry.has_home`
   alongside `hello.has_home`) so the page disables the `Home` toolbar button
   when `has_home === false`.
 
@@ -302,7 +302,7 @@ how a probe watches a live session without a kill.
 
 Measured 2026-11-14 on this host (60 GiB, release build) from the producer's own
 encoder clock during a real streamed session at scale 0.5 (1080×2400 → 540×1200,
-`ACOS_VIEW_STATS_FILE`, one encode per frame, JPEG quality 75):
+`RAYDO_VIEW_STATS_FILE`, one encode per frame, JPEG quality 75):
 
 | screen | format | mean bytes/frame | mean encode ms | frames | note |
 |---|---|---|---|---|---|
@@ -315,9 +315,9 @@ encoder clock during a real streamed session at scale 0.5 (1080×2400 → 540×1
 encoder thread shares the host with the real ART guest, so its cost must stay
 away from the tracked M4–M8 metrics — and it is lossless, so half-resolution UI
 text is readable by construction. JPEG stays selectable (per subscriber, or
-`ACOS_VIEW_FORMAT=jpeg`) and wins on bytes for image-heavy screens. Both are far
+`RAYDO_VIEW_FORMAT=jpeg`) and wins on bytes for image-heavy screens. Both are far
 below the 15 fps budget (66 ms): a frame costs ≤ 12 ms of a separate thread.
-At full `1.0` scale (1080×2400) for interactive `acos view` (HUMANVIEW1), fast
+At full `1.0` scale (1080×2400) for interactive `raydo view` (HUMANVIEW1), fast
 adaptive PNG stays ~10× faster to encode than scalar JPEG (**2.08 ms** mean
 encode, ~56 KB/frame on `counter.apk`) and delivers **p50 = 66.70 ms, p95 = 68.90 ms**
 input-to-changed-frame latency at 30 fps.
@@ -350,22 +350,22 @@ current activity is in the registry entry and the `H` hello names the display
 and the active format/scale. See `results/handoff/VIEW1a.md` for the viewer-on
 benchmark table and the viewer-off A/B.
 
-## 8. The browser hub (`acos view`, VIEW1b + HUMANVIEW1)
+## 8. The browser hub (`raydo view`, VIEW1b + HUMANVIEW1)
 
-`acos view` is the consumer the owner uses: one process that serves a single
+`raydo view` is the consumer the owner uses: one process that serves a single
 self-contained page, proxies the sessions' streams to it, and routes interactive
 human input back to non-verify sessions (ADR-0033 amending ADR-0027 §5). It is
 the **only** stream subscriber a session has while someone watches, and it holds
 no session open on its own.
 
 ```bash
-acos view                 # prints one line, then serves until it is stopped
-acos view --json          # same, as one JSON record {url, bind, port, token}
-acos view --once --json   # list the live sessions and exit (tests, agents)
+raydo view                 # prints one line, then serves until it is stopped
+raydo view --json          # same, as one JSON record {url, bind, port, token}
+raydo view --once --json   # list the live sessions and exit (tests, agents)
 ```
 
 ```
-acos view: http://127.0.0.1:54321/?t=<token>
+raydo view: http://127.0.0.1:54321/?t=<token>
 ```
 
 * **127.0.0.1 only.** `--bind` accepts exactly `127.0.0.1`; any other address is
@@ -398,7 +398,10 @@ acos view: http://127.0.0.1:54321/?t=<token>
   session from the registry, with a picture of the app in its real shape, the
   name (`device_name` when a person set one, else `app_label` or `package`),
   state, age, package, project dir, client and session id. Stale entries are
-  swept and hidden. Clicking a card opens it.
+  swept and hidden. Clicking a card opens it. The page also follows `#s=<session>`
+  in its address: a `hashchange` opens or switches to the named session (polling
+  for up to 5 s when the session is not listed yet), and an empty or removed
+  hash closes the open session.
 * **Card pictures (`GET /api/thumb/<session_id>`).** The answer is one PNG/JPEG
   frame, or `204` when the session has not produced one. A session somebody
   watches answers with its live frame. Otherwise the hub returns the last frame
@@ -422,10 +425,49 @@ acos view: http://127.0.0.1:54321/?t=<token>
   them, and the feed labels all of them `agent`. The page is ~180 KB of self-contained inline HTML/CSS/JS: no CDN, no
   external request, nothing served from disk, and no path parameter is used as a
   filesystem path (a session id is only matched against the registry).
+* **WebView page changes without a guest frame post.** The WebView page shim
+  watches DOM mutations, load and resize (16 ms throttle) and reports a `damage`
+  WebAPI event. The broker sends `render.invalidated`, so the provider pulls a
+  new frame and the live stream (and screenshots) show CSS or JS changes from a
+  dev-server WebSocket without a page reload.
 * **Look.** The page follows `prefers-color-scheme`; a button switches between
   system, light and dark, and the browser remembers the choice for that origin.
   `Back`, `Home` and `Recents` sit under the device, the other controls beside
-  it, and the `?` button lists the gestures.
+  it, and the `?` button lists the gestures. The Activity/Annotations side panel
+  starts hidden so the device fills the viewport (including narrow 500 px panes);
+  a toolbar button toggles it and saves the choice in `localStorage` (`raydo-view-panel`).
+* **Mirror DOM for host element pickers (T3 Code, Paseo, react-grab).** The page
+  overlays one transparent `div.<ShortClass>.raydo-mirror-node` per visible Android
+  view inside `#mirror-dom`, ordered in `z-index` so the smallest/deepest view at
+  any point is on top (matching `findDeepestNodeAt`). Each element carries
+  `data-testid` (React Native `testID` when present, else the full Android
+  resource id), `role` (derived from the Android class), `aria-label` (class,
+  text or content description, id, testID, bounds, and activity), and
+  `data-android-class` / `data-resource-id` / `data-bounds` / `data-activity`.
+  Annotate reports the same `testID`; a picked child without its own `testID`
+  inherits the nearest ancestor's `testID`. The guest reads `testID` from the
+  `react_test_id` view tag (resolved by name from the app's resources), or from
+  a view id resource name that is not an Android `pkg:id/name` id. Long `TextView`s with two or more paragraphs also get one
+  `role="paragraph"` box per paragraph and one `role="link"` box per line of
+  each `ClickableSpan`/`URLSpan`, with `data-kind`, `data-url`, and the URL in
+  `aria-label`. Boxes come from the real `android.text.Layout` (lines, scroll,
+  padding, gravity, RTL), clipped to the visible part, capped at 64 paragraphs
+  and 64 links per view. Link boxes sit above paragraph boxes above the
+  `TextView`; the `TextView` stays selectable where no child covers it. The
+  extra tree work (paragraph/link boxes and React Native `testID`) runs only
+  for `/api/tree` (`text_boxes: true`), never for normal observe/MCP tree reads.
+  Compose text semantics have no `android.text.Layout`, and Raydo has no
+  Compose-specific reading code (only generic `AccessibilityNodeProvider`
+  traversal), so Compose texts get no child boxes. Password field text (`password: true`) and its
+  `text_boxes` are never exposed in the DOM or `/api/tree` responses. Refreshes reconcile elements in place by stable
+  key (window + class + resource id, or tree path) so picked elements stay
+  connected across animations and foreign hover classes (such as Paseo's
+  `__paseo-hover`) survive updates; activity or orientation changes clear stale
+  boxes immediately. Leftover `pointerup` events and host-picker keystrokes
+  (`defaultPrevented`, T3 Code's overlay, Paseo select mode, or focus outside the
+  page's own elements) never reach the guest app. A live picture that only changes
+  its scale keeps the boxes. The page leaves out views that a person cannot see:
+  views behind a dialog or behind later content, and wrappers without content.
 * **Interactive input (`/api/input/<session_id>?t=<token>&g=<guest_gen>`, ADR-0033).**
   - Opened **lazily** on the first human pointer, wheel, keyboard, or toolbar
     (`Back`, `Home`, `Recents`, `Rotate`) interaction over an RFC 6455
@@ -455,19 +497,19 @@ acos view: http://127.0.0.1:54321/?t=<token>
     on confirmation, guest replacement/exit, or retry exhaustion, leaving
     recovery pending for the next gesture if the daemon stayed unreachable—so
     a disconnect does not by itself prove the guest released the pointer).
-    `ArtSession` stamps monotonic `req_id`s echoed by `acos-art` so late
+    `ArtSession` stamps monotonic `req_id`s echoed by `raydo-art` so late
     replies from timed-out commands are discarded rather than mistaken for
     cancel confirmations, rejects out-of-order `panel_touch` frames whose
-    `event_time` precedes an already-processed `panel_touch`, and `acos-art`
+    `event_time` precedes an already-processed `panel_touch`, and `raydo-art`
     preserves the pinned target window across transient `touch_frame` errors
     so compensating releases still hit the original window.
   - **Dynamic stream upgrade.** Watch-only stays `0.5` PNG @ `15` fps. While an
     input WebSocket is open, the hub upgrades the upstream subscription to `1.0`
     PNG @ `30` fps and reverts back to `0.5` PNG @ `15` fps when the last input
     socket closes.
-* **Guest identity.** A replacement launch and `acos_reset` give the session id
+* **Guest identity.** A replacement launch and `raydo_reset` give the session id
   a new registry `launch_token`, so the hub bumps `guest_gen`: a page watching
-  the old guest shows `session ended` (reopen the session to watch the new one),
+  the old guest shows `session ended` and the page opens the new one by itself at the next session poll, within about 2 s,
   and a control or picker request bound to the old guest is refused with
   `SESSION_REPLACED`.
 * **Picker uploads.** `/api/picker` stages the uploaded file under the session's
@@ -476,7 +518,7 @@ acos view: http://127.0.0.1:54321/?t=<token>
   `artifacts_dir` is absent. It removes the staged file when `pick_file` was
   certainly refused (including when the initial daemon socket write fails before
   any request bytes are sent). After a lost or timed-out reply the file stays,
-  because the app may already hold its `content://com.acos.picker/...` URI.
+  because the app may already hold its `content://com.raydo.picker/...` URI.
 * **Picker routing.** `intents.pick_file` and `intents.result` answer the guest
   process and activity that made the captured request. The captured start's reply
   carries the capture sequence number to the guest, which records the requester
@@ -514,7 +556,7 @@ acos view: http://127.0.0.1:54321/?t=<token>
   the staged file; a post-send `TIMEOUT` returns 500 `TIMEOUT` and a malformed
   daemon reply returns 500 `BAD_REPLY`, likewise retaining the staged file. None
   of those ambiguous error outcomes proves the request did not run.
-* **Verify runs stay watch-only.** For sessions owned by `acos verify`
+* **Verify runs stay watch-only.** For sessions owned by `raydo verify`
   (`watch_only: true`), the page shows a `watch-only: verify run` banner with
   disabled toolbar buttons, and `/api/input` refuses every valid message that
   reaches the watch-only check with `{"ok":false,"code":"VERIFY_WATCH_ONLY"}`
@@ -522,7 +564,11 @@ acos view: http://127.0.0.1:54321/?t=<token>
   own error codes and emit no watch-only marker). Refusals for `touch down`,
   `scroll`, `key down`/`press`, `text`, and `rotate` (not `touch move`/`up` or
   `key up`) are recorded in the event feed; the verify verdict and settle rules
-  are unaffected.
+  are unaffected. To support read-only element picking during verify runs, the
+  verifier writes its latest parsed UI tree (with password text redacted) to an
+  atomic `0600` `.tree` snapshot alongside its registry entry and publishes
+  `has_tree: true` (`can_annotate: false`); `/api/tree/<session_id>` serves that
+  read-only snapshot without opening a control socket or injecting guest input.
 * **One upstream per session, only while watched.** The first browser
   connection to a session makes the hub connect to its `stream_socket` and send
   the one subscribe line; later connections join the same subscription (one
@@ -533,17 +579,17 @@ acos view: http://127.0.0.1:54321/?t=<token>
   dropped; it never blocks the producer or another browser. A closed tab is
   noticed by an EOF poll on the idle stream, not by waiting for the next frame.
 * **Registry only.** `--registry-dir` overrides the directory
-  (`$XDG_RUNTIME_DIR/acos/live` by default); `ACOS_VIEW_REGISTRY_DIR` has the
+  (`$XDG_RUNTIME_DIR/raydo/live` by default); `RAYDO_VIEW_REGISTRY_DIR` has the
   same effect. The hub reads exactly that directory, sweeps entries whose
   `daemon_pid` is dead, lists a `stream_socket: null` entry as metadata only
   (not clickable), and reconnects by itself when a producer restarts.
 * **T3 Code.** Paste the printed URL into T3 Code's preview pane. No patch and
   no plugin (ADR-0027 §3).
-* **Cost.** `acos view` is a separate process that only runs when it is started;
+* **Cost.** `raydo view` is a separate process that only runs when it is started;
   it changes nothing on the producer's command path, so the tracked M4–M8
-  metrics, memory, and idle CPU match `v0.4.1` within noise both with `acos view`
+  metrics, memory, and idle CPU match `v0.4.1` within noise both with `raydo view`
   closed and open-but-idle (see `results/handoff/HUMANVIEW1/REPORT.md`).
 
-The dev-only `ACOS_VIEW_STATS_FILE` seam (§3, measurement only) now also writes
+The dev-only `RAYDO_VIEW_STATS_FILE` seam (§3, measurement only) now also writes
 once when the last subscriber leaves, so a consumer test can show the producer's
 subscriber count back at zero.

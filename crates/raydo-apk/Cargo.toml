@@ -1,0 +1,17 @@
+[package]
+name = "raydo-apk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "APK ingest for Raydo: zip container, binary AndroidManifest.xml (AXML), resources.arsc and signing-scheme detection."
+
+[dependencies]
+serde = { workspace = true }
+thiserror = { workspace = true }
+raydo-dex = { path = "../raydo-dex" }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+raydo-test-support = { path = "../raydo-test-support" }

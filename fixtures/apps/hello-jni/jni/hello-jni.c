@@ -1,10 +1,31 @@
 #include <jni.h>
 #include <stddef.h>
+#include <stdio.h>
+#include <sys/utsname.h>
 
 JNIEXPORT jstring JNICALL
 Java_dev_acos_fixtures_hellojni_MainActivity_stringFromJNI(JNIEnv *env, jobject thiz) {
     (void) thiz;
     return (*env)->NewStringUTF(env, "Hello from native C");
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_acos_fixtures_hellojni_MainActivity_archFromJNI(JNIEnv *env, jobject thiz) {
+    (void) thiz;
+    struct utsname u;
+    const char *isa =
+#ifdef __aarch64__
+            "aarch64";
+#else
+            "not-aarch64";
+#endif
+    char buf[256];
+    if (uname(&u) != 0) {
+        snprintf(buf, sizeof(buf), "isa=%s uname_m=error", isa);
+    } else {
+        snprintf(buf, sizeof(buf), "isa=%s uname_m=%s", isa, u.machine);
+    }
+    return (*env)->NewStringUTF(env, buf);
 }
 
 JNIEXPORT jint JNICALL

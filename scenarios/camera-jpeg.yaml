@@ -56,7 +56,10 @@ steps:
       text: {contains: "JPEG completed frame=0 ts="}
   - assert_text:
       selector: {id: status}
-      text: {contains: "JPEG image w=640 h=480 fmt=256 ts=1000000000 bytes=13896 soi=true bmp=640x480 white=(255,255,255) green=(0,255,1) red=(254,0,0) black=(0,0,0) max_err=1 tol4=true"}
+      text: {contains: "JPEG image w=640 h=480 fmt=256"}
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "bytes=13896 soi=true bmp=640x480 white=(255,255,255) green=(0,255,1) red=(254,0,0) black=(0,0,0) max_err=1 tol4=true"}
 
   - service_ctl:
       module: hw.camera

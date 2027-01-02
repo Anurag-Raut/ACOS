@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Drive one real-world APK through ACOS's real-ART engine and record the ladder.
+"""Drive one real-world APK through Raydo's real-ART engine and record the ladder.
 
-One app per invocation, one `acos serve --engine art` daemon per app, **one
+One app per invocation, one `raydo serve --engine art` daemon per app, **one
 connection held open for the whole run** (the guest is currently killed when the
 launch connection closes — GL1 owns that bug; this harness must not depend on
 the fix landing). The caller wraps this script in
@@ -10,16 +10,16 @@ host-wide ART lock is taken and released per app.
 
 Steps (each one recorded with its own wall time and structured error):
 
-    inspect       `acos inspect` — static, no guest
-    launch        acos_launch  -> first frame (20 s budget; the launch reply's
+    inspect       `raydo inspect` — static, no guest
+    launch        raydo_launch  -> first frame (20 s budget; the launch reply's
                                   stage_reached is the honest ladder rung)
-    tree          acos_observe_tree
-    screenshot    acos_observe {screenshot: <path>}
-    tap           acos_tap at the centre of the first clickable node
-    tree_after    acos_observe_tree again
-    logs          acos_logs — the guest's own logd snapshot (see below)
+    tree          raydo_observe_tree
+    screenshot    raydo_observe {screenshot: <path>}
+    tap           raydo_tap at the centre of the first clickable node
+    tree_after    raydo_observe_tree again
+    logs          raydo_logs — the guest's own logd snapshot (see below)
 
-Nothing from the APK is executed outside the ACOS guest. The output directory
+Nothing from the APK is executed outside the Raydo guest. The output directory
 gets the envelopes, the serve log, the ART stage markers, and one PNG.
 
 The guest logd snapshot is persisted as `06-logs.json` (last `--logs-limit`
@@ -50,19 +50,19 @@ MAIN_ROOT = Path(subprocess.check_output(
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
-CACHE = os.environ.get("ACOS_K1_RUN_CACHE", str(MAIN_ROOT / ".cache/k1"))
+CACHE = os.environ.get("RAYDO_K1_RUN_CACHE", str(MAIN_ROOT / ".cache/k1"))
 
 
 def log(msg):
     print(f"[k1] {msg}", file=sys.stderr, flush=True)
 
 
-def acos_bin():
-    return os.environ.get("ACOS_BIN", os.path.join(CACHE, "bin", "acos"))
+def raydo_bin():
+    return os.environ.get("RAYDO_BIN", os.path.join(CACHE, "bin", "raydo"))
 
 
 def art_bin():
-    return os.environ.get("ACOS_ART_BIN", os.path.join(CACHE, "bin", "acos-art"))
+    return os.environ.get("RAYDO_ART_BIN", os.path.join(CACHE, "bin", "raydo-art"))
 
 
 class Client:
@@ -260,8 +260,8 @@ def main():
 
     out = args.out
     os.makedirs(out, exist_ok=True)
-    acos, art = acos_bin(), art_bin()
-    for binary in (acos, art):
+    raydo, art = raydo_bin(), art_bin()
+    for binary in (raydo, art):
         if not os.access(binary, os.X_OK):
             raise SystemExit(f"missing engine binary: {binary}")
 
@@ -288,7 +288,7 @@ def main():
     # ---- inspect (static; no guest, no ART lock needed) -------------------
     t0 = time.perf_counter()
     insp = subprocess.run(
-        [acos, "inspect", args.apk, "--json"],
+        [raydo, "inspect", args.apk, "--json"],
         capture_output=True,
         text=True,
         timeout=120,
@@ -302,8 +302,8 @@ def main():
         json.dump(insp_json, f, indent=1)
     result = insp_json.get("result") or {}
     # An alias launcher (`<activity-alias>` with MAIN/LAUNCHER) is resolved by
-    # the ART launch path (acos_services::manifest_resolve) but not by
-    # `acos inspect` (acos-apk::manifest), so a missing launcher_activity here
+    # the ART launch path (raydo_services::manifest_resolve) but not by
+    # `raydo inspect` (raydo-apk::manifest), so a missing launcher_activity here
     # is recorded, not treated as an inspect failure.
     inspect_ok = bool(insp_json.get("ok"))
     report["inspect"] = {
@@ -338,19 +338,19 @@ def main():
     artifacts = os.path.join(out, "art-sessions")
     os.makedirs(artifacts, exist_ok=True)
     env = dict(os.environ)
-    env["ACOS_ART_BIN"] = art
-    env["ACOS_SERVE_ARTIFACTS"] = artifacts
+    env["RAYDO_ART_BIN"] = art
+    env["RAYDO_SERVE_ARTIFACTS"] = artifacts
     env.setdefault(
-        "ACOS_FONT_DIR", str(MAIN_ROOT / ".cache/boot/android-34/fonts")
+        "RAYDO_FONT_DIR", str(MAIN_ROOT / ".cache/boot/android-34/fonts")
     )
-    env.pop("ACOS_BOOT_DIR", None)
+    env.pop("RAYDO_BOOT_DIR", None)
     # Keep the ART stage ladder in the serve log: it is the evidence for which
     # rung a failure happened on when the guest writes no session-exit.json.
-    env["ACOS_ART_STAGE_TIMING"] = "1"
+    env["RAYDO_ART_STAGE_TIMING"] = "1"
     serve_log = open(os.path.join(out, "serve.log"), "w")
     serve = subprocess.Popen(
         [
-            acos,
+            raydo,
             "serve",
             "--socket",
             sock_path,
@@ -377,7 +377,7 @@ def main():
         # ---- launch / first frame ---------------------------------------
         try:
             env_launch, wall, rid = client.call(
-                "acos_launch",
+                "raydo_launch",
                 {"apk": os.path.abspath(args.apk), "name": args.name},
                 args.first_frame_timeout,
             )
@@ -424,7 +424,7 @@ def main():
             # ---- tree ----------------------------------------------------
             try:
                 env_tree, wall_t, rid = client.call(
-                    "acos_observe_tree", {}, args.step_timeout
+                    "raydo_observe_tree", {}, args.step_timeout
                 )
                 ok_tree = bool(env_tree.get("ok"))
                 report["steps"].append(
@@ -453,7 +453,7 @@ def main():
             if ok_tree:
                 try:
                     env_shot, wall_s, rid = client.call(
-                        "acos_observe", {"screenshot": png}, args.step_timeout
+                        "raydo_observe", {"screenshot": png}, args.step_timeout
                     )
                     ok_shot = bool(env_shot.get("ok"))
                     report["steps"].append(
@@ -485,7 +485,7 @@ def main():
                 y = (bounds[1] + bounds[3]) // 2
                 try:
                     env_tap, wall_p, rid = client.call(
-                        "acos_tap", {"x": x, "y": y}, args.step_timeout
+                        "raydo_tap", {"x": x, "y": y}, args.step_timeout
                     )
                     ok_tap = bool(env_tap.get("ok"))
                     tap_result = (env_tap.get("result") or {})
@@ -516,7 +516,7 @@ def main():
                 if ok_tap:
                     try:
                         env_tree2, wall_t2, rid = client.call(
-                            "acos_observe_tree", {}, args.step_timeout
+                            "raydo_observe_tree", {}, args.step_timeout
                         )
                         ok_tree2 = bool(env_tree2.get("ok"))
                         report["steps"].append(
@@ -560,7 +560,7 @@ def main():
                 report["errors"].append({"step": "launch", **err})
             classify_failure(report, err, out)
             try:
-                env_status, wall_st, rid = client.call("acos_status", {}, 10)
+                env_status, wall_st, rid = client.call("raydo_status", {}, 10)
                 write_json(os.path.join(out, "01b-status.json"), env_status)
                 report["steps"].append(
                     {"step": "status", "request_id": rid, "wall_ms": wall_st,
@@ -576,7 +576,7 @@ def main():
         # guest is destroyed below. Persist them whether or not we got a frame.
         if not args.no_logs:
             try:
-                env_logs, wall_l, rid = client.call("acos_logs", {}, args.step_timeout)
+                env_logs, wall_l, rid = client.call("raydo_logs", {}, args.step_timeout)
                 write_json(os.path.join(out, "06-logs.json"), env_logs)
                 lres = env_logs.get("result") or {}
                 records = lres.get("logs") or []
@@ -608,7 +608,7 @@ def main():
 
         # ---- destroy (best effort) ---------------------------------------
         try:
-            env_d, wall_d, rid = client.call("acos_destroy", {}, 15)
+            env_d, wall_d, rid = client.call("raydo_destroy", {}, 15)
             report["steps"].append(
                 {"step": "destroy", "request_id": rid, "wall_ms": wall_d,
                  "ok": bool(env_d.get("ok")), "status": env_d.get("status"),
@@ -661,7 +661,7 @@ def stage_lines(path):
     try:
         with open(path, errors="replace") as f:
             for line in f:
-                if "acos-art: stage " in line or "acos-art: launch:" in line:
+                if "raydo-art: stage " in line or "raydo-art: launch:" in line:
                     out.append(line.strip()[:400])
     except OSError:
         pass

@@ -1,0 +1,42 @@
+[package]
+name = "raydo-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "MCP (Model Context Protocol) stdio server exposing the Raydo agent API to AI coding agents."
+
+[[bin]]
+name = "raydo-mcp"
+path = "src/main.rs"
+
+[lib]
+name = "raydo_mcp"
+path = "src/lib.rs"
+
+[dependencies]
+raydo-jni = { path = "../raydo-jni" }
+# NET4: the `raydo_net` tool's argument schema is defined once, in the network
+# module, and advertised verbatim here (no second copy to drift from).
+raydo-netd = { path = "../raydo-netd" }
+raydo-protocol = { path = "../raydo-protocol" }
+# GLSHIP: `raydo_capabilities` reports the guest's software GL provider
+# (`gles: angle-swiftshader | none`) from the small contract crate the launcher
+# also uses (`raydo-gles-provider`: selection rule, manifest, verify cache), so
+# this server does not depend on the ART launcher (`raydo-art`) for one line.
+raydo-gles-provider = { path = "../raydo-gles-provider" }
+raydo-runtime = { path = "../raydo-runtime" }
+raydo-sandbox = { path = "../raydo-sandbox" }
+# ADR-0029 item 6: `raydo_capabilities` and the help limits section are generated
+# from the service-module registry, so a module cannot exist without appearing in
+# the docs.
+raydo-services = { path = "../raydo-services" }
+libc = "0.2"
+# SHOTZ: decode + downscale an image for a bounded MCP image reply.
+png = "0.17"
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+raydo-test-support = { path = "../raydo-test-support" }

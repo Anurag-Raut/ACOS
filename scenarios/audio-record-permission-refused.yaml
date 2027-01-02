@@ -1,0 +1,67 @@
+version: 1
+name: audio-record-permission-refused
+description: >-
+  Without RECORD_AUDIO, AudioRecord.Builder throws
+  UnsupportedOperationException "Cannot create AudioRecord", the direct
+  constructor stays uninitialized and startRecording throws
+  IllegalStateException, and MediaRecorder.setAudioSource throws
+  RuntimeException "setAudioSource failed.", matching the API 34 emulator;
+  the module status stays idle and getMinBufferSize still answers.
+app: fixtures/build/apps/audio-record-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+services:
+  - id: system.permissions
+    profile: real
+  - id: media.playback
+    profile: real
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.audiorecordprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: status, text: {exact: "READY audiorecordprobe"}}
+      timeout_ms: 20000
+  - tap: {selector: {text: {exact: "MinBuf"}}}
+  - wait_for:
+      selector: {id: status, text: {contains: "MINBUF size=1024"}}
+      timeout_ms: 15000
+  - tap: {selector: {text: {exact: "Permit"}}}
+  - wait_for:
+      selector: {id: status, text: {contains: "PERM builder="}}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: status}
+      text: {exact: "PERM builder=threw java.lang.UnsupportedOperationException: Cannot create AudioRecord direct=state=0 start=java.lang.IllegalStateException: startRecording() called on an uninitialized AudioRecord."}
+  - tap: {selector: {text: {exact: "Record16"}}}
+  - wait_for:
+      selector: {id: status, text: {contains: "RECORD16 threw"}}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: status}
+      text: {exact: "RECORD16 threw java.lang.UnsupportedOperationException: Cannot create AudioRecord"}
+  - tap: {selector: {text: {exact: "MediaRecorder"}}}
+  - wait_for:
+      selector: {id: status, text: {contains: "MEDIARECORDER"}}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: status}
+      text: {exact: "MEDIARECORDER err=java.lang.RuntimeException: setAudioSource failed."}
+  - service_ctl:
+      module: media.playback
+      op: status
+      args: {}
+      expect:
+        ok: true
+        value:
+          microphone:
+            source: silence
+            recording: false
+            active_records: 0
+            frames_read: 0
+  - assert_no_crash: {}

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""diff_trees.py -- per-step UI-tree diff for one ACOS scenario.
+"""diff_trees.py -- per-step UI-tree diff for one Raydo scenario.
 
 Reads the two sides a parity run produced and writes `report.json` + `report.md`:
 
-  ACOS ART   the artifacts of `acos verify <scenario> --engine art` (verdict.json
+  Raydo ART   the artifacts of `raydo verify <scenario> --engine art` (verdict.json
              + tree/<frame_seq>.json, the tree the step bound its frame to)
   phone      one of
                * a live replay directory (`tree-<NN>-<step>.json` +
@@ -21,7 +21,7 @@ reported as documented platform differences; the rest are findings.
 
 Usage:
   tools/parity/diff_trees.py --scenario scenarios/counter.yaml \
-      --acos-artifacts .cache/parity1/runs/counter \
+      --raydo-artifacts .cache/parity1/runs/counter \
       --phone-source recorded-snapshot --phone-dir fixtures/reference-device/counter \
       --out results/parity/counter [--allowlist tools/parity/allowlist.yaml]
 
@@ -102,10 +102,10 @@ def selector_of(step):
 
 
 # ---------------------------------------------------------------------------
-# ACOS side
+# Raydo side
 # ---------------------------------------------------------------------------
 
-class AcosSide:
+class RaydoSide:
     def __init__(self, artifacts):
         self.dir = artifacts
         verdict = os.path.join(artifacts, "verdict.json")
@@ -130,7 +130,7 @@ class AcosSide:
         return self.steps[index].get("status")
 
     def tree(self, seq):
-        """Normalised ACOS node list for a frame sequence (cached)."""
+        """Normalised Raydo node list for a frame sequence (cached)."""
         if seq is None:
             return None
         if seq not in self._trees:
@@ -139,7 +139,7 @@ class AcosSide:
                 self._trees[seq] = (None, None)
             else:
                 tree_doc = load_json(path)
-                self._trees[seq] = (pn.acos_nodes(tree_doc),
+                self._trees[seq] = (pn.raydo_nodes(tree_doc),
                                     pn.tree_display(tree_doc))
         return self._trees[seq][0]
 
@@ -335,7 +335,7 @@ class PhoneSide:
             + ". Whether a name is the text or the content-desc of its node is "
             "therefore not comparable here: it is reported as "
             "`attribute_placement_unverified` (needs a live phone replay), "
-            "never as an ACOS finding and never as a pass.")
+            "never as an Raydo finding and never as a pass.")
 
     # -- per step ---------------------------------------------------------
     def step(self, index):
@@ -346,7 +346,7 @@ class PhoneSide:
 
         Past the first failure the phone is not showing the screen the
         scenario asked for, so a tree difference there is a phone-side replay
-        failure, not an ACOS defect.
+        failure, not an Raydo defect.
         """
         if not self.observations:
             return []
@@ -396,10 +396,10 @@ class PhoneSide:
 # comparisons
 # ---------------------------------------------------------------------------
 
-def compare_full_tree(acos_nodes, phone_nodes, dpi_a, dpi_p, tol_dp,
+def compare_full_tree(raydo_nodes, phone_nodes, dpi_a, dpi_p, tol_dp,
                       strict_class, scenario, allowlist, phone_source=None,
                       tree_display_px=None):
-    a = [pn.with_dp(dict(n), dpi_a) for n in acos_nodes]
+    a = [pn.with_dp(dict(n), dpi_a) for n in raydo_nodes]
     p = [pn.with_dp(dict(n), dpi_p) for n in phone_nodes]
     matched, missing, extra, stats = pn.match_nodes(a, p)
     shift = pn.decor_shift(matched)
@@ -420,9 +420,9 @@ def compare_full_tree(acos_nodes, phone_nodes, dpi_a, dpi_p, tol_dp,
             diffs.extend(node_diffs)
         else:
             exact += 1
-    # `missing` = ACOS-only nodes, `extra` = phone-only nodes.
+    # `missing` = Raydo-only nodes, `extra` = phone-only nodes.
     for node in missing:
-        diffs.append(pn.missing_record(node, "acos"))
+        diffs.append(pn.missing_record(node, "raydo"))
     for node in extra:
         diffs.append(pn.missing_record(node, "phone"))
     if tree_display_px:
@@ -431,7 +431,7 @@ def compare_full_tree(acos_nodes, phone_nodes, dpi_a, dpi_p, tol_dp,
     return {
         "matched_nodes": stats["pairs"],
         "exact_matches": exact,
-        "acos_nodes": stats["acos_nodes"],
+        "raydo_nodes": stats["raydo_nodes"],
         "phone_nodes": stats["phone_nodes"],
         "decor_shift_dp": shift,
         "differences": diffs,
@@ -439,7 +439,7 @@ def compare_full_tree(acos_nodes, phone_nodes, dpi_a, dpi_p, tol_dp,
 
 
 def resolve_selector(nodes, selector, package):
-    """First visible ACOS tree node matching a scenario selector."""
+    """First visible Raydo tree node matching a scenario selector."""
     if not selector:
         return None
     kind = next(iter(selector))
@@ -475,7 +475,7 @@ def resolve_selector(nodes, selector, package):
 ATTRIBUTE_KINDS = frozenset(("text_vs_desc", "text_changed", "desc_changed"))
 
 
-def compare_observations(acos_nodes, observation, dpi_a, dpi_p, tol_dp,
+def compare_observations(raydo_nodes, observation, dpi_a, dpi_p, tol_dp,
                          scenario, allowlist, target_a=None,
                          phone_source=None, attributes_verified=True):
     """Label-set + resolved-target comparison against a recorded observation.
@@ -488,41 +488,41 @@ def compare_observations(acos_nodes, observation, dpi_a, dpi_p, tol_dp,
     `accessibility_name_attribute` difference instead of twice as a set
     difference.
     """
-    a = [pn.with_dp(dict(n), dpi_a) for n in acos_nodes]
+    a = [pn.with_dp(dict(n), dpi_a) for n in raydo_nodes]
     diffs = []
     visible = [n for n in a if n.get("visible", True)]
-    acos_texts = {n["text"] for n in visible if n["text"]}
-    acos_descs = {n["desc"] for n in visible if n["desc"]}
+    raydo_texts = {n["text"] for n in visible if n["text"]}
+    raydo_descs = {n["desc"] for n in visible if n["desc"]}
     phone_texts = set(observation.get("visible_texts") or [])
     phone_descs = set(observation.get("visible_descs") or [])
-    acos_labels = acos_texts | acos_descs
+    raydo_labels = raydo_texts | raydo_descs
     phone_labels = phone_texts | phone_descs
 
-    for label in sorted(acos_labels - phone_labels):
-        if not attributes_verified and label in acos_descs and label not in acos_texts:
+    for label in sorted(raydo_labels - phone_labels):
+        if not attributes_verified and label in raydo_descs and label not in raydo_texts:
             # A content-desc the capture simply does not carry (the agent-device
             # label stood in for it): absence from the capture is not evidence
             # that the phone's node has no such content-desc.
             diffs.append({"kind": "attribute_placement_unverified",
                           "key": "label:" + label, "text": label,
                           "field": "content_desc",
-                          "reason": ("ACOS exposes this as a node's content-desc; "
+                          "reason": ("Raydo exposes this as a node's content-desc; "
                                      "the capture does not record content-desc "
                                      "(not read from uiautomator dump), so its "
                                      "absence there is not comparable")})
             continue
-        diffs.append({"kind": "label_only_in_acos", "key": "label:" + label,
+        diffs.append({"kind": "label_only_in_raydo", "key": "label:" + label,
                       "text": label,
-                      "reason": "ACOS shows this text/content-desc; the recorded phone screen did not"})
-    for label in sorted(phone_labels - acos_labels):
+                      "reason": "Raydo shows this text/content-desc; the recorded phone screen did not"})
+    for label in sorted(phone_labels - raydo_labels):
         diffs.append({"kind": "label_only_on_phone", "key": "label:" + label,
                       "text": label,
-                      "reason": "the recorded phone screen shows this text/content-desc; ACOS did not"})
+                      "reason": "the recorded phone screen shows this text/content-desc; Raydo did not"})
 
     # Same string, different attribute: on the phone an RN `View` carries its
-    # accessible name in content-desc, ACOS's tree reports the visible
+    # accessible name in content-desc, Raydo's tree reports the visible
     # `TextView` text. One record per step, with examples.
-    placement = sorted((acos_texts & phone_descs) | (acos_descs & phone_texts))
+    placement = sorted((raydo_texts & phone_descs) | (raydo_descs & phone_texts))
     if placement and not attributes_verified:
         diffs.append({
             "kind": "attribute_placement_unverified",
@@ -550,7 +550,7 @@ def compare_observations(acos_nodes, observation, dpi_a, dpi_p, tol_dp,
     resolved = target_a
     if target is not None:
         if resolved is None:
-            diffs.append({"kind": "target_missing_in_acos",
+            diffs.append({"kind": "target_missing_in_raydo",
                           "key": (target.get("identifier") or target.get("text") or "target"),
                           "node": target})
         else:
@@ -587,14 +587,14 @@ def compare_observations(acos_nodes, observation, dpi_a, dpi_p, tol_dp,
 
     pn.apply_allowlist(diffs, allowlist, scenario, phone_source)
     return {
-        "matched_nodes": len(acos_labels & phone_labels),
+        "matched_nodes": len(raydo_labels & phone_labels),
         "exact_matches": 0 if diffs else 1,
-        "acos_nodes": len(a),
+        "raydo_nodes": len(a),
         "phone_nodes": observation.get("node_count"),
         "decor_shift_dp": None,
         "differences": diffs,
-        "labels": {"acos": len(acos_labels), "phone": len(phone_labels),
-                   "shared": len(acos_labels & phone_labels)},
+        "labels": {"raydo": len(raydo_labels), "phone": len(phone_labels),
+                   "shared": len(raydo_labels & phone_labels)},
     }
 
 
@@ -610,14 +610,14 @@ CLASSIFICATION = {
     "visibility_changed": "compatibility-bug/visibility",
     "class_changed": "compatibility-bug/widget",
     "bounds_changed": "layout/bounds",
-    "missing_in_acos": "structure/missing-in-acos",
-    "extra_in_acos": "structure/extra-in-acos",
-    "label_only_in_acos": "labels/only-in-acos",
+    "missing_in_raydo": "structure/missing-in-raydo",
+    "extra_in_raydo": "structure/extra-in-raydo",
+    "label_only_in_raydo": "labels/only-in-raydo",
     "label_only_on_phone": "labels/only-on-phone",
     "accessibility_name_attribute": "compatibility-bug/accessibility-name-attribute",
-    "target_missing_in_acos": "structure/target-missing-in-acos",
+    "target_missing_in_raydo": "structure/target-missing-in-raydo",
     "class_name_differs": "informational/class-name",
-    "acos_tree_inconsistent": "acos-evidence/tree-consistency",
+    "raydo_tree_inconsistent": "raydo-evidence/tree-consistency",
     "attribute_placement_unverified": "evidence-validity/attribute-placement-unverified",
 }
 
@@ -700,10 +700,10 @@ def write_markdown(path, report):
     lines.append(f"* generated: {report['generated']}")
     lines.append(f"* scenario: `{report['scenario']['path']}` "
                  f"(sha256 `{report['scenario']['sha256'][:12]}`)")
-    lines.append(f"* ACOS: `{report['acos']['artifacts']}` "
-                 f"({report['acos']['engine']} / {report['acos']['verdict']}, "
-                 f"{report['acos']['device']['width']}x{report['acos']['device']['height']} "
-                 f"@{report['acos']['device']['dpi']} dpi)")
+    lines.append(f"* Raydo: `{report['raydo']['artifacts']}` "
+                 f"({report['raydo']['engine']} / {report['raydo']['verdict']}, "
+                 f"{report['raydo']['device']['width']}x{report['raydo']['device']['height']} "
+                 f"@{report['raydo']['device']['dpi']} dpi)")
     p = report["phone"]
     lines.append(f"* phone: **{p['source']}** ({p['tier']}), "
                  f"coverage **{p['coverage']}**, "
@@ -718,7 +718,7 @@ def write_markdown(path, report):
     lines.append("## Summary")
     lines.append("")
     lines.append(f"* steps compared: **{s['compared_steps']}/{s['steps']}** "
-                 f"({s['skipped_steps']} without an ACOS tree)")
+                 f"({s['skipped_steps']} without an Raydo tree)")
     lines.append(f"* matched nodes: **{s['matched_nodes']}**, exact matches: **{s['exact_matches']}**")
     lines.append(f"* differences: **{s['differences']}** "
                  f"({s['allowed']} documented platform differences, "
@@ -733,11 +733,11 @@ def write_markdown(path, report):
         lines.append(f"> **Phone replay failed at steps {p['failed_steps']}.** "
                      "Past the first failure the phone is not on the screen the "
                      "scenario asked for; those differences are classified "
-                     "`phone-scenario-failed` and say nothing about ACOS.")
+                     "`phone-scenario-failed` and say nothing about Raydo.")
     if p.get("unverified_failures"):
         lines.append("")
         lines.append("> **Phone observations that failed on a capture that cannot name "
-                     "attributes** (not evidence about ACOS; re-run with the phone "
+                     "attributes** (not evidence about Raydo; re-run with the phone "
                      "attached): "
                      + "; ".join(f"step {u['step']} {u['kind']} "
                                  f"`{json.dumps(u['selector'], ensure_ascii=False)}` "
@@ -749,7 +749,7 @@ def write_markdown(path, report):
     lines.append("")
     lines.append("## Per step")
     lines.append("")
-    lines.append("| # | step | ACOS frame | nodes A/P | matched | exact | allowed | unexpected |")
+    lines.append("| # | step | Raydo frame | nodes A/P | matched | exact | allowed | unexpected |")
     lines.append("|---|---|---|---|---|---|---|---|")
     for step in report["steps"]:
         if step.get("status") != "compared":
@@ -758,14 +758,14 @@ def write_markdown(path, report):
             continue
         if step.get("invalid"):
             lines.append(
-                f"| {step['index']} | `{step['step']}` | {step.get('acos_frame')} "
-                f"({step.get('tree_source')}) | {step['acos_nodes']}/{step['phone_nodes']} "
+                f"| {step['index']} | `{step['step']}` | {step.get('raydo_frame')} "
+                f"({step.get('tree_source')}) | {step['raydo_nodes']}/{step['phone_nodes']} "
                 f"| {step['matched_nodes']} | {step['exact_matches']} "
                 f"| invalid | invalid |")
             continue
         lines.append(
-            f"| {step['index']} | `{step['step']}` | {step.get('acos_frame')} "
-            f"({step.get('tree_source')}) | {step['acos_nodes']}/{step['phone_nodes']} "
+            f"| {step['index']} | `{step['step']}` | {step.get('raydo_frame')} "
+            f"({step.get('tree_source')}) | {step['raydo_nodes']}/{step['phone_nodes']} "
             f"| {step['matched_nodes']} | {step['exact_matches']} "
             f"| {step['allowed']} | {step['unexpected']} |")
     lines.append("")
@@ -782,7 +782,7 @@ def write_markdown(path, report):
         for finding in report["findings"][:8]:
             first = finding["first"]
             detail = {k: first.get(k) for k in
-                      ("field", "acos", "phone", "delta_dp", "reason") if first.get(k) is not None}
+                      ("field", "raydo", "phone", "delta_dp", "reason") if first.get(k) is not None}
             lines.append(f"* **{finding['kind']}** `{finding['key']}` "
                          f"({finding['classification']}): `{json.dumps(detail, ensure_ascii=False)}`")
         lines.append("")
@@ -820,7 +820,7 @@ def write_markdown(path, report):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--scenario", required=True)
-    ap.add_argument("--acos-artifacts", required=True)
+    ap.add_argument("--raydo-artifacts", required=True)
     ap.add_argument("--phone-source", required=True,
                     choices=["live", "recorded-snapshot", "recorded-observations"])
     ap.add_argument("--phone-dir", required=True)
@@ -839,8 +839,8 @@ def main(argv=None):
     package = scenario_package(doc)
 
     allowlist = load_yaml(args.allowlist) if os.path.exists(args.allowlist) else {"entries": []}
-    acos = AcosSide(args.acos_artifacts)
-    phone = PhoneSide(args.phone_source, args.phone_dir, package or acos.package)
+    raydo = RaydoSide(args.raydo_artifacts)
+    phone = PhoneSide(args.phone_source, args.phone_dir, package or raydo.package)
 
     if not phone.dpi:
         print(f"diff_trees: {args.phone_source} has no density_dpi; "
@@ -889,20 +889,20 @@ def main(argv=None):
             "kind": kind,
             "step": step_label(steps_doc, index),
             "status": "skipped",
-            "acos_status": acos.status(index),
+            "raydo_status": raydo.status(index),
             "phone_status": (phone.step(index) or {}).get("observation", {}).get("status"),
-            "acos_frame": None,
+            "raydo_frame": None,
             "tree_source": None,
             "coverage": phone.coverage,
             "settle": "fast" if index in fast_settle else "strict",
             "differences": [],
         }
-        seq, acos_tree, source = acos.tree_for_step(index)
-        if acos_tree is None:
-            rec["status"] = "no_acos_tree"
+        seq, raydo_tree, source = raydo.tree_for_step(index)
+        if raydo_tree is None:
+            rec["status"] = "no_raydo_tree"
             out_steps.append(rec)
             continue
-        rec["acos_frame"] = seq
+        rec["raydo_frame"] = seq
         rec["tree_source"] = source
         entry = phone.step(index)
         if entry is None:
@@ -916,37 +916,37 @@ def main(argv=None):
                 rec["status"] = "no_phone_capture"
                 out_steps.append(rec)
                 continue
-            acos_window, acos_others = pn.select_window(
-                acos_tree, acos.windows(seq))
+            raydo_window, raydo_others = pn.select_window(
+                raydo_tree, raydo.windows(seq))
             phone_window, phone_others = pn.select_window(phone_nodes)
-            rec["acos_other_windows"] = [
+            rec["raydo_other_windows"] = [
                 {"nodes": len(g),
                  "root": {"class": g[0].get("class"), "id": g[0].get("id"),
                           "bounds_px": g[0].get("bounds_px")}}
-                for g in acos_others]
+                for g in raydo_others]
             rec["phone_other_windows"] = [
                 {"nodes": len(g),
                  "root": {"class": g[0].get("class"), "id": g[0].get("id"),
                           "bounds_px": g[0].get("bounds_px")}}
                 for g in phone_others]
             result = compare_full_tree(
-                acos_window, phone_window, acos.dpi, phone.dpi,
+                raydo_window, phone_window, raydo.dpi, phone.dpi,
                 args.tolerance_dp, args.strict_class, name, allowlist,
                 phone_source=args.phone_source,
-                tree_display_px=acos.display(seq))
+                tree_display_px=raydo.display(seq))
             rec["phone_other_windows_dropped"] = dropped
         else:
             observation = entry["observation"]
-            observation = dict(observation, package=package or acos.package)
+            observation = dict(observation, package=package or raydo.package)
             target_a = None
             if kind == "tap":
-                target_a = acos.action_target(index, kind)
+                target_a = raydo.action_target(index, kind)
             if target_a is None:
                 target_a = resolve_selector(
-                    [pn.with_dp(dict(n), acos.dpi) for n in acos_tree],
-                    selector_of(step), package or acos.package)
+                    [pn.with_dp(dict(n), raydo.dpi) for n in raydo_tree],
+                    selector_of(step), package or raydo.package)
             result = compare_observations(
-                acos_tree, observation, acos.dpi, phone.dpi, args.tolerance_dp,
+                raydo_tree, observation, raydo.dpi, phone.dpi, args.tolerance_dp,
                 name, allowlist, target_a=target_a,
                 phone_source=args.phone_source,
                 attributes_verified=(phone.attribute_fidelity != "unverified"))
@@ -961,7 +961,7 @@ def main(argv=None):
     phone_failures = phone.failed_steps()
     phone_failed_from = min(phone_failures) if phone_failures else None
     # A difference on a step at or after the phone's first replay failure is
-    # not evidence about ACOS: the phone is not on the screen the scenario
+    # not evidence about Raydo: the phone is not on the screen the scenario
     # asked for. Report it, but keep it out of the findings.
     valid, invalid = [], []
     for step in compared:
@@ -998,16 +998,16 @@ def main(argv=None):
         "generated": now(),
         "scenario": {"name": name, "path": args.scenario,
                      "sha256": sha256_file(args.scenario),
-                     "package": package or acos.package},
-        "acos": {
-            "artifacts": args.acos_artifacts,
-            "engine": acos.verdict.get("engine"),
-            "backend": acos.verdict.get("backend"),
-            "verdict": acos.verdict.get("verdict"),
-            "steps": len(acos.steps),
-            "device": {"width": acos.size[0], "height": acos.size[1],
-                       "dpi": acos.dpi},
-            "apk_sha256": ((acos.verdict.get("app") or {}).get("sha256")),
+                     "package": package or raydo.package},
+        "raydo": {
+            "artifacts": args.raydo_artifacts,
+            "engine": raydo.verdict.get("engine"),
+            "backend": raydo.verdict.get("backend"),
+            "verdict": raydo.verdict.get("verdict"),
+            "steps": len(raydo.steps),
+            "device": {"width": raydo.size[0], "height": raydo.size[1],
+                       "dpi": raydo.dpi},
+            "apk_sha256": ((raydo.verdict.get("app") or {}).get("sha256")),
         },
         "phone": {
             "source": args.phone_source,

@@ -67,7 +67,8 @@ def test_evaluate_valid():
           set(metrics) == {
               "mcp_counter_launch_bytes", "mcp_counter_launch_tokens",
               "mcp_counter_observe_bytes", "mcp_counter_tree_bytes",
-              "mcp_counter_tap_bytes", "mcp_help_skeleton_bytes",
+              "mcp_counter_tap_bytes", "mcp_sequence_total_bytes",
+              "mcp_sequence_total_tokens", "mcp_help_skeleton_bytes",
               "mcp_help_max_topic_bytes", "covered_occlusion_ratio",
               "tree_cap_compliance", "mcp_overhead_ms",
           }, str(sorted(metrics)))
@@ -233,18 +234,18 @@ def test_tree_helpers():
 
 
 def test_mcp_env():
-    env = ae.mcp_env("/bin/acos", "/tmp/artifacts", extra_roots=["/extra"])
-    check("mcp env sets bin", env["ACOS_BIN"] == "/bin/acos")
-    check("mcp env roots", "/tmp/artifacts" in env["ACOS_ALLOWED_ROOTS"]
-          and "/extra" in env["ACOS_ALLOWED_ROOTS"], env["ACOS_ALLOWED_ROOTS"])
-    check("mcp env artifacts", env["ACOS_ARTIFACTS_DIR"] == "/tmp/artifacts")
-    for key in ("ACOS_RUNTIME_DIR", "ACOS_SESSION_SOCKET", "ACOS_SESSION_DAEMON"):
+    env = ae.mcp_env("/bin/raydo", "/tmp/artifacts", extra_roots=["/extra"])
+    check("mcp env sets bin", env["RAYDO_BIN"] == "/bin/raydo")
+    check("mcp env roots", "/tmp/artifacts" in env["RAYDO_ALLOWED_ROOTS"]
+          and "/extra" in env["RAYDO_ALLOWED_ROOTS"], env["RAYDO_ALLOWED_ROOTS"])
+    check("mcp env artifacts", env["RAYDO_ARTIFACTS_DIR"] == "/tmp/artifacts")
+    for key in ("RAYDO_RUNTIME_DIR", "RAYDO_SESSION_SOCKET", "RAYDO_SESSION_DAEMON"):
         check("mcp env drops %s" % key, key not in env)
 
 
 def test_main_missing_prereqs():
-    rc = ae.main(["--mcp-bin", "/nonexistent/acos-mcp",
-                  "--acos", "/nonexistent/acos",
+    rc = ae.main(["--mcp-bin", "/nonexistent/raydo-mcp",
+                  "--raydo", "/nonexistent/raydo",
                   "--counter-apk", "/nonexistent/counter.apk",
                   "--covered-apk", "/nonexistent/covered.apk",
                   "--tree-cap-apk", "/nonexistent/tree.apk"])
@@ -280,7 +281,7 @@ def test_readme_history_and_link_preservation():
         "| Release gate | RELGATE6 PASS | METRICS-REFRESH A/B PASS |\n"
         "| Emulator gate | 12/12 better | 12/11 better |\n"
     )
-    report = {"schema": "acos-metrics-report/1", "tier": "pr",
+    report = {"schema": "raydo-metrics-report/1", "tier": "pr",
               "overall_verdict": "PASS", "metrics": {}}
     updated = render_metrics_md.update_readme_text(readme, "0.9.9", report)
     check("readme snapshot link not duplicated",

@@ -1,0 +1,25 @@
+version: 1
+name: hot-reload-refused
+description: >-
+  A build with another signer and a build of another package are refused. The
+  running app does not change.
+app: fixtures/build/apps/hot-reload-base.apk
+engine: art
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 120000}
+steps:
+  - launch: {activity: dev.acos.fixtures.hotreload/.MainActivity, clear_state: true}
+  - tap: {selector: {id: tap}}
+  - tap: {selector: {id: tap}}
+  - type: {selector: {id: note}, text: "keep me"}
+  - assert_text: {selector: {id: taps}, text: {exact: "Static taps: 2"}}
+  - assert_text: {selector: {id: saved}, text: {exact: "Saved taps: 2, stored taps: 2"}}
+  - service_ctl: {module: app, op: reload, args: {apk: fixtures/build/apps/hot-reload-other-signer.apk}, expect: {ok: false, code: SIGNATURE_MISMATCH}}
+  - service_ctl: {module: app, op: reload, args: {apk: fixtures/build/apps/hello-views.apk}, expect: {ok: false, code: PACKAGE_MISMATCH}}
+  - assert_text: {selector: {id: greeting}, text: {exact: "Hello one, reader"}}
+  # The static field proves the same process, the other values the kept screen state.
+  - assert_text: {selector: {id: taps}, text: {exact: "Static taps: 2"}}
+  - assert_text: {selector: {id: saved}, text: {exact: "Saved taps: 2, stored taps: 2"}}
+  - assert_text: {selector: {id: note}, text: {exact: "keep me"}}

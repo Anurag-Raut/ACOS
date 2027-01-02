@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""W60: reset-cycle repro. launch, then N acos_reset cycles, recording each."""
+"""W60: reset-cycle repro. launch, then N raydo_reset cycles, recording each."""
 import json, os, socket, subprocess, sys, threading, time
 from pathlib import Path
 
@@ -8,7 +8,7 @@ MAIN_ROOT = Path(subprocess.check_output(
 
 REPO = MAIN_ROOT
 APK = REPO / "fixtures/build/apps/counter.apk"
-ACOS = Path(os.environ.get("W60_ACOS", str(REPO / "target/release/acos")))
+Raydo = Path(os.environ.get("W60_RAYDO", str(REPO / "target/release/raydo")))
 OUT = Path(__file__).resolve().parent / "resets"
 OUT.mkdir(parents=True, exist_ok=True)
 
@@ -53,15 +53,15 @@ def run(rep, cycles):
     serve=None; client=None; mon=None
     doc={"rep":rep,"utc":utc(),"cycles":[],"ok":False}
     try:
-        env=dict(os.environ, ACOS_RUNTIME_DIR=str(scratch/"runtime"),
-                 ACOS_CACHE_DIR=str(scratch/"cache"),
-                 ACOS_SERVE_ARTIFACTS=str(scratch/"sessions"),
-                 ACOS_KILLWATCH_LOG=str(OUT/("%s.kill.log"%tag)),
+        env=dict(os.environ, RAYDO_RUNTIME_DIR=str(scratch/"runtime"),
+                 RAYDO_CACHE_DIR=str(scratch/"cache"),
+                 RAYDO_SERVE_ARTIFACTS=str(scratch/"sessions"),
+                 RAYDO_KILLWATCH_LOG=str(OUT/("%s.kill.log"%tag)),
                  LD_PRELOAD=str(REPO/".cache/w60/killwatch.so"))
-        if os.environ.get("W60_ART_BIN"): env["ACOS_ART_BIN"]=os.environ["W60_ART_BIN"]
+        if os.environ.get("W60_ART_BIN"): env["RAYDO_ART_BIN"]=os.environ["W60_ART_BIN"]
         sock=str(scratch/"serve.sock")
         so=open(scratch/"serve.stdout","w"); se=open(scratch/"serve.log","w")
-        serve=subprocess.Popen([str(ACOS),"serve","--socket",sock,"--engine","art",
+        serve=subprocess.Popen([str(Raydo),"serve","--socket",sock,"--engine","art",
                                 "--idle-timeout","900","--max-sessions","8"],
                                cwd=str(REPO),env=env,stdin=subprocess.DEVNULL,
                                stdout=so,stderr=se,start_new_session=True)
@@ -73,7 +73,7 @@ def run(rep, cycles):
             time.sleep(0.02)
         client=Client(sock); client.call("ping",{})
         base={"request_id":"w60-reset","session_id":"w60_%s"%tag}
-        r=client.call("acos_launch",{"base":base,"apk":str(APK)})
+        r=client.call("raydo_launch",{"base":base,"apk":str(APK)})
         env0=r["raw"].get("envelope") or {}
         if not env0.get("ok"): raise RuntimeError("launch failed: %s"%(env0.get("error"),))
         watch={"stop":False,"events":[]}
@@ -94,7 +94,7 @@ def run(rep, cycles):
         mon=threading.Thread(target=monitor,daemon=True); mon.start()
         for i in range(cycles):
             before=descendants(serve.pid)
-            r=client.call("acos_reset",{"base":base})
+            r=client.call("raydo_reset",{"base":base})
             after=descendants(serve.pid)
             env=r["raw"].get("envelope") or {}
             val=env.get("result") or {}
@@ -112,7 +112,7 @@ def run(rep, cycles):
         doc["error"]="%s: %s"%(type(exc).__name__,exc)
     finally:
         if client is not None:
-            try: client.call("acos_destroy",{"base":{"request_id":"d","session_id":"w60_%s"%tag}})
+            try: client.call("raydo_destroy",{"base":{"request_id":"d","session_id":"w60_%s"%tag}})
             except Exception: pass
             try: client.close()
             except Exception: pass

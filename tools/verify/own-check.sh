@@ -17,10 +17,10 @@
 #
 # Exit: 0 = all changed files owned; 1 = offenders (printed); 2 = usage error.
 #
-# Env: ACOS_REPO_ROOT  repo root override (used by tools/tests only).
+# Env: RAYDO_REPO_ROOT  repo root override (used by tools/tests only).
 set -uo pipefail
 
-ROOT="${ACOS_REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
+ROOT="${RAYDO_REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
 
 usage() {
     sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'

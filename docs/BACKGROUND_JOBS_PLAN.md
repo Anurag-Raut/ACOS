@@ -13,12 +13,12 @@ Status: owner decisions D1-D6 recorded in section 9 (2026-12-01); slices J1a-J10
 >
 > **v0.10.0 update.** `system.jobs` still never shifts the guest clock. The separate opt-in `system.time`
 > module can. RTC alarm due times then follow the shifted guest clock; job times stay on the Host clock.
-Measured 2026-12-01 on `origin/main` 2974cbce7, real ART (`acos verify --engine art`, API 34 x86_64).
+Measured 2026-12-01 on `origin/main` 2974cbce7, real ART (`raydo verify --engine art`, API 34 x86_64).
 Probe sources (`jobs-probe`, `wm-probe`) stay untracked in the spec worktree; slice J2 commits the framework-only one.
 
 ## 1. Summary
 
-- Android apps get background work from three system services plus in-process timers. In ACOS
+- Android apps get background work from three system services plus in-process timers. In Raydo
   today **none of the three system paths ever runs anything**:
   - `JobScheduler.schedule()` returns `RESULT_SUCCESS`, but the job is not listed
     (`getAllPendingJobs()` is empty, `getPendingJob(id)` is `null`) and its `JobService` never starts.
@@ -28,7 +28,7 @@ Probe sources (`jobs-probe`, `wm-probe`) stay untracked in the spec worktree; sl
 - **WorkManager 2.9.1 initialises and mostly works**, because its own `GreedyScheduler` runs
   unconstrained work in-process. What breaks is exactly the part agents want to test: work with a
   network/charging constraint and retry-with-backoff stay `ENQUEUED`, because WorkManager hands them to
-  JobScheduler, which is a no-op here. The honest cause for the network case is real: ACOS's default
+  JobScheduler, which is a no-op here. The honest cause for the network case is real: Raydo's default
   network is not `VALIDATED` unless the `network` module is attached (`connectivity.rs`), and
   WorkManager requires `isConnected && isValidated`.
 - The fix is a small module that owns the system side of JobScheduler and AlarmManager state,
@@ -52,7 +52,7 @@ Sources: AOSP android-14.0.0_r75 (`apex/jobscheduler/**`, read with `git show` f
 | **Backoff** | `setBackoffCriteria(initial, LINEAR\|EXPONENTIAL)`; `JobService.jobFinished(params, wantsReschedule=true)` or `onStopJob` returning `true` | `getRescheduleJobForFailureLocked` (`JobSchedulerService.java:3021-3092`): linear `initial * attempts`, exponential `scalb(initial, attempts-1)`, floor 10 s (`MIN_BACKOFF_MILLIS`), cap 5 h (`MAX_BACKOFF_DELAY_MILLIS`), default 30 s / exponential | `earliestRuntime = now + delay`; the job is pending again with that latency | Periodic jobs: minimum period 15 min, flex 5 min (`JobInfo.java:210-221`) |
 | **AlarmManager** | `set`, `setExact`, `setAndAllowWhileIdle`, `setExactAndAllowWhileIdle`, `setInexactRepeating`, `setAlarmClock`, `set(type, t, tag, OnAlarmListener, Handler)` | `IAlarmManager.set(pkg, type, trigger, window, interval, flags, PendingIntent, IAlarmListener, tag, WorkSource, AlarmClockInfo)` (code 1); `AlarmManagerService` batches inexact alarms, enforces `SCHEDULE_EXACT_ALARM`, throttles `ALLOW_WHILE_IDLE` (72 per hour, `:778-780`) | PendingIntent: `alarm.operation.send(ctx, 0, intent.putExtra(EXTRA_ALARM_COUNT, count), ...)` (`:5623`); listener: oneway `IAlarmListener.doAlarm(IAlarmCompleteListener)` (`:5659`) | Types: `RTC*` use the wall clock, `ELAPSED_REALTIME*` the boot clock. `setTime` is a system operation |
 | **WorkManager 2.9.1** | `WorkManager.enqueue(OneTime\|PeriodicWorkRequest)` with `Constraints` and `BackoffPolicy` | Own Room DB; `androidx.startup.InitializationProvider` runs `WorkManagerInitializer` at process start; schedulers = `GreedyScheduler` (in-process, runs work whose constraints are met by in-process `ConstraintTracker`s) **and** `SystemJobScheduler` (a `JobInfo` per work spec, class `SystemJobService`, extras carry the work spec id); `ForceStopRunnable` and `RescheduleReceiver` re-register work after a force stop or boot | `SystemJobService.onStartJob` -> `WorkManagerImpl.startWork`. In-process trackers: network via `ConnectivityManager` callback (`NetworkConnectedController` needs `isConnected && isValidated`), charging/battery-not-low/storage-not-low via **sticky broadcasts** (`ACTION_BATTERY_CHANGED`, `DEVICE_STORAGE_LOW`) | `WorkerWrapper` refuses to run periodic or backed-off work before its scheduled wall time ("Delaying execution for %s because it is being executed before schedule", string in `WorkerWrapper.class`). So "run the job now" alone does not fast-forward WorkManager backoff; the wall clock must also have passed |
-| **Handler / threads** | `postDelayed`, `Timer`, `ScheduledExecutorService` | none (in-process) | n/a | Already real in ACOS; deterministic only by waiting |
+| **Handler / threads** | `postDelayed`, `Timer`, `ScheduledExecutorService` | none (in-process) | n/a | Already real in Raydo; deterministic only by waiting |
 | **Foreground service** | `startForegroundService` + notification | `ActiveServices` | n/a | Not scheduling; shipped as started services (STARTSVC, `service_start.rs`, see `AGENT_GUIDE.md` limits). WorkManager's `SystemForegroundService` rides on it |
 
 Constraint semantics worth stating plainly:
@@ -66,9 +66,9 @@ Constraint semantics worth stating plainly:
 - **Time**: `minimum latency` delays the first run, `deadline` forces it even if functional constraints
   are unmet, periodic jobs re-arm after each run.
 
-## 3. What ACOS does today
+## 3. What Raydo does today
 
-Code: `crates/acos-services/src/extras.rs` (`JobSchedulerService` line 420, `AlarmService` line 233),
+Code: `crates/raydo-services/src/extras.rs` (`JobSchedulerService` line 420, `AlarmService` line 233),
 registered by `core` in `registry.rs:133,137,820,833`; JobInfo payload skipped opaquely in `codec.rs:158-163`;
 PendingIntent sender machinery in `pending_intent.rs` and `ams.rs:2362` (`send_pending_intent`), already
 used by the `system.notifications` module for `tap`.
@@ -102,7 +102,7 @@ WORK-RAN periodic   (first run of a PeriodicWorkRequest, same path)             
 WORK-RAN retry attempt=0 -> Result.retry()                                      -> ENQUEUED, attempts=1, never ran again in 8 s
 net (NetworkType.CONNECTED)                                                     -> ENQUEUED, never ran
 charging (requiresCharging)                                                     -> ENQUEUED, never ran
-JobScheduler pending as ACOS reports it                                         -> 0
+JobScheduler pending as Raydo reports it                                         -> 0
 ```
 
 ### Findings per API
@@ -135,7 +135,7 @@ JobScheduler pending as ACOS reports it                                         
 2. **Run a job like `JobServiceContext`**: system -> app bind of the job's service
    (`bindService` equivalent), `IJobService.startJob(JobParameters)` with a host-minted `IJobCallback`
    node, handle `acknowledgeStartMessage` / `jobFinished` / `dequeueWork` / `completeWork`, unbind.
-   ACOS already has the template: `a11y_bind.rs` (system binds an app service, receives the binder via
+   Raydo already has the template: `a11y_bind.rs` (system binds an app service, receives the binder via
    `publishService`, calls it, serves a host-owned callback node) and `service_bind.rs`
    (`ActiveServices`). `JobParameters` needs a codec from the image.
 3. **Fire an alarm like `AlarmManagerService.deliverAlarmsLocked`**: for a `PendingIntent`, call the
@@ -191,7 +191,7 @@ process (reuse-ladder rung 1). The classes are present in the image (`dex/servic
 `Lcom/android/server/job/JobSchedulerService;`, `JobServiceContext`, `AlarmManagerService`). Rejected for
 now: they are `SystemService`s that need `system_server` plumbing (`LocalServices` for
 ActivityManager/PackageManager/UsageStats/DeviceIdle/AppStateTracker/Battery internals, `SystemServiceManager`,
-settings and `DeviceConfig` observers), ACOS does not run `system_server`, and each attached session
+settings and `DeviceConfig` observers), Raydo does not run `system_server`, and each attached session
 would pay a JVM process (not measured, tens of MiB at best). It also does not give deterministic control
 by itself (the AOSP `cmd jobscheduler run` precedent needs the shell-command plumbing). Owner may ask for
 a feasibility spike (D5).
@@ -201,7 +201,7 @@ a feasibility spike (D5).
 - WorkManager constraints are decided **in the app process** by its own trackers from platform state;
   JobScheduler is only the fallback that survives process death and drives retries/backoff scheduling.
   The deterministic lever for a live process is therefore the platform state, not `jobs run`:
-  network constraint -> existing `network` module (`acos_net online|offline`, `onAvailable`/`onLost` already
+  network constraint -> existing `network` module (`raydo_net online|offline`, `onAvailable`/`onLost` already
   delivered to `NetworkCallback`s, NET6); with `network:real` the default network gains `VALIDATED` and
   WorkManager's `NetworkConnectedController` is satisfied; charging/battery/storage -> needs sticky
   `ACTION_BATTERY_CHANGED` (D4).
@@ -209,7 +209,7 @@ a feasibility spike (D5).
   `SystemJobScheduler`, `SystemJobService.onStartJob` starts the work. `list` must show these jobs with
   the work spec id (it is in the `JobInfo` extras) so an agent can tell which WorkManager job is which.
 - "Offline sync" scenario: enqueue sync while `network` is offline -> `list` says `blocked_by: [connectivity]`
-  -> `acos_net online` -> app's own trackers run it (real path); with the module off the agent must either
+  -> `raydo_net online` -> app's own trackers run it (real path); with the module off the agent must either
   attach `network` or `run` with `force: [connectivity]` and accept the label.
 - A forced network job does not magically get a network: `JobParameters.getNetwork()` is `null` and the app's
   own HTTP calls fail honestly. `force` only bypasses the scheduler's gate.
@@ -267,11 +267,11 @@ Rules:
 Why scripted only: determinism and honesty come cheapest; nothing is attached unless asked
 (`off` 0 ms / 0 MiB, no auto-attach). Why not a real-time scheduler: it cannot test retries or periodic
 jobs in test time, and charging/idle/storage have no real source. Why not the image's real services
-(option (e)): they need `system_server` plumbing ACOS deliberately does not run.
+(option (e)): they need `system_server` plumbing Raydo deliberately does not run.
 
 ## 6. Control surface
 
-No new MCP tool or scenario step: it is `acos_service_ctl {module, op, args}` and the existing `service_ctl:`
+No new MCP tool or scenario step: it is `raydo_service_ctl {module, op, args}` and the existing `service_ctl:`
 scenario step (with `expect.ok/op/value`), documented by the generated `docs/MODULES.md`.
 Module id `system.jobs` (provides `jobscheduler`, `alarm`; replaces core's handlers on attach and takes over
 their recorded state, the same ownership hand-over `system.notifications`/`system.permissions` use).
@@ -315,7 +315,7 @@ Positive (under `scenarios/`):
 | `jobs-alarm-fire` | `system.jobs: scripted` | alarm D (RTC +1 h PendingIntent): `list` shows it, `fire {package}` delivers it with `via: pending_intent`, `early_by_ms` > 0, `alarms_fired=1`, and `events` records it |
 | `jobs-constraints-labelled` | `system.jobs: scripted` | job B: `run` -> error `CONSTRAINT_UNSATISFIED` with `[connectivity]`; `run {force: [connectivity]}` -> `ran: true`, `forced: [connectivity]`, `getNetwork()` shown as `null` on screen; `system.battery set {charging: true}` then charging job: `run` -> satisfied without `forced`, `battery` source named in the result |
 | `jobs-retry-backoff` | `system.jobs: scripted` | job C fails: `run` -> `outcome: rescheduled`, `reschedule_in_ms: 10000`, attempt 1 shown in `list`; a second `run` -> attempt 2 listed with `reschedule_in_ms: 20000` (linear: initial x attempts, formula of `getRescheduleJobForFailureLocked`); nothing is simulated or waited |
-| `jobs-offline-sync` (`needs_env: [pasta]`) | `network: real`, `system.jobs: scripted` | `acos_net offline`; schedule sync job B; `list` -> `blocked_by: [connectivity]`; `network online`; `list` -> eligible; `run` runs it, `forced: []`, text `synced=1` |
+| `jobs-offline-sync` (`needs_env: [pasta]`) | `network: real`, `system.jobs: scripted` | `raydo_net offline`; schedule sync job B; `list` -> `blocked_by: [connectivity]`; `network online`; `list` -> eligible; `run` runs it, `forced: []`, text `synced=1` |
 | `jobs-alarm-listener` | `system.jobs: scripted` | listener alarm E: `fire` -> real `OnAlarmListener.onAlarm` runs (text), completion node answered |
 | `battery-transitions` | `system.battery: scripted` | jobs-probe dynamically registers a receiver before changing state; `set {charging: true}` -> `power_connected=1`; `set {charging: false, level: 20, storage_low: true}` -> `power_disconnected=1`, `battery_low=1`, `storage_low=1`; unchanged repeat and `set {level: 21}` broadcast no transition and add no counter (no battery-okay at warning+1); `set {level: 25, storage_low: false}` -> `battery_okay=1`, `storage_ok=1` |
 
@@ -327,7 +327,7 @@ Negative (under `scenarios/negative/`, declared `expectation: fail` or `non_pass
 
 | Scenario | What it asserts wrongly |
 |---|---|
-| `jobs-run-unsatisfied-wrong` | after plain `run` of the network job with `network` off, asserts `ran: true` and `jobs_ran=1` (proves ACOS does not pretend a constraint was met) |
+| `jobs-run-unsatisfied-wrong` | after plain `run` of the network job with `network` off, asserts `ran: true` and `jobs_ran=1` (proves Raydo does not pretend a constraint was met) |
 | `jobs-forced-not-labelled-wrong` | after a forced run, asserts `forced: []` (proves the label cannot be dropped) |
 | `jobs-alarm-early-wrong` | asserts the alarm fired with no `fire` (proves nothing runs by itself in `scripted`) |
 | `jobs-off-wrong` | `non_pass` pinned to `INVALID_ARGUMENT` (underlying `SERVICE_MODULE_REJECTED`): with `system.jobs` off, asserts `service_ctl system.jobs list` returns `ok: true` and `alarms: []` (the `module is off` rejection, never fake success) |
@@ -341,9 +341,9 @@ evaluator truth table, and the "unknown arg rejected" test.
 
 Common: `source tools/dev/agent-env.sh; export CARGO_TARGET_DIR=$PWD/.cache/target`; heavy runs through
 `tools/guard/guarded.sh`; after doc or API edits run
-`cargo test -p acos-mcp --test docs --test guide --test documentation_args` and
-`cargo test -p acos-services --test modules_doc`; regenerate `docs/MODULES.md` with
-`cargo run -p acos-services --example gen-modules-docs > docs/MODULES.md`; update
+`cargo test -p raydo-mcp --test docs --test guide --test documentation_args` and
+`cargo test -p raydo-services --test modules_doc`; regenerate `docs/MODULES.md` with
+`cargo run -p raydo-services --example gen-modules-docs > docs/MODULES.md`; update
 `docs/explorer/explorer.html` and `docs/internals/decisions.md` when the module lands.
 
 | Slice | Content | Files | Done when |
@@ -387,9 +387,9 @@ opt-in `artshim` wall-clock offset (D3-B), scripted battery values inside the jo
 cd .cache/wt-jobs-spec            # worktree on branch spec/background-jobs
 .cache/build-probe.sh jobs-probe                                   # framework-only probe
 .cache/build-probe.sh wm-probe .cache/wmlibs                       # work-runtime 2.9.1 + Room + deps from ~/.gradle (never committed)
-acos verify --apk .cache/apks/jobs-probe.apk --engine art --artifacts .cache/out/jobs-probe .cache/jobs-probe.yaml
-grep -E 'AcosJobsProbe|AcosWmProbe|WM-' .cache/out/*/logs/logcat.txt
+raydo verify --apk .cache/apks/jobs-probe.apk --engine art --artifacts .cache/out/jobs-probe .cache/jobs-probe.yaml
+grep -E 'RaydoJobsProbe|RaydoWmProbe|WM-' .cache/out/*/logs/logcat.txt
 ```
 
-The `acos` binary was the one built from `origin/main` 2974cbce7 in the sibling worktree. The probes and
+The `raydo` binary was the one built from `origin/main` 2974cbce7 in the sibling worktree. The probes and
 the Gradle-cache jars are local scratch under `.cache/`; only this document is committed.

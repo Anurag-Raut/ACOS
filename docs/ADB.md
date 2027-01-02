@@ -1,9 +1,9 @@
 # adb endpoint
 
-Status: **implemented** (`crates/acos-cli/src/adb/`). It is opt-in: without
-`--adb`, `acos serve` starts no listener and no adb thread.
+Status: **implemented** (`crates/raydo-cli/src/adb/`). It is opt-in: without
+`--adb`, `raydo serve` starts no listener and no adb thread.
 
-`acos serve --adb` exposes each ACOS session as a local adb emulator device, so
+`raydo serve --adb` exposes each Raydo session as a local adb emulator device, so
 the stock `adb` client can install apps, read logs, send input, take
 screenshots, push and pull files, and run `am`, `pm`, `input`, `wm`, `settings`
 and `dumpsys` commands. The Session Controller translates every adb service to
@@ -15,7 +15,7 @@ shell process, and no root; unsupported commands fail with clear text.
 Start the daemon with `--adb`:
 
 ```bash
-acos serve --adb --json
+raydo serve --adb --json
 ```
 
 The JSON banner carries the permanent device:
@@ -32,7 +32,7 @@ The JSON banner carries the permanent device:
 }
 ```
 
-Use a private adb server port, so the ACOS device stays apart from physical
+Use a private adb server port, so the Raydo device stays apart from physical
 phones and any existing adb server on port 5037:
 
 ```bash
@@ -45,7 +45,7 @@ The daemon never starts an adb server. If one is already listening on
 `ANDROID_ADB_SERVER_PORT` (or on 5037 when the variable is unset), the daemon
 sends it `host:emulator:<adb_port>` when a device opens. A device uses the
 first free port pair in `5554..5585` and serial `emulator-<console_port>`.
-Console connections receive `KO: an ACOS session has no emulator console`.
+Console connections receive `KO: an Raydo session has no emulator console`.
 
 Loopback connections are accepted only from the same uid. The daemon keeps
 one permanent device from startup to shutdown. A launched session takes over
@@ -57,10 +57,10 @@ its device is removed and its ports are freed.
 
 There are two machine-readable sources:
 
-- **Permanent device before any session**: the `acos serve --adb --json`
+- **Permanent device before any session**: the `raydo serve --adb --json`
   banner field `adb_device` (shown above).
-- **One session**: the `acos launch` reply and each row of
-  `acos session list --json` carries an `adb` field:
+- **One session**: the `raydo launch` reply and each row of
+  `raydo session list --json` carries an `adb` field:
 
 ```json
 {"exposed": true, "serial": "emulator-5556", "adb_port": 5557, "session_id": "..."}
@@ -70,7 +70,7 @@ When no port pair is free, the field is `{"exposed": false, "reason": "..."}`.
 In a shell, the serial is the `adb.serial` value in the session list JSON:
 
 ```bash
-acos session list --json | jq -r '.result.sessions[0].adb.serial'
+raydo session list --json | jq -r '.result.sessions[0].adb.serial'
 ```
 
 A launch response returns the same object under `result.adb`.
@@ -81,23 +81,31 @@ The permanent device exists before any app runs, so this works:
 
 ```bash
 adb install app.apk
+adb install-multiple base.apk split_config.x86_64.apk split_feature.apk
 adb shell am start -n com.example.app/.MainActivity
 ```
 
 `adb install` sends `pm install -S <size>` and streams the APK to a temporary
-file. The daemon validates the package name, signature block, SDK level,
-target SDK, native ABIs and `testOnly` flag, then keeps the APK in its private
-device directory. Supported flags are `-r`, `-t`, `-g`, `-d`, `-R` and
-`--bypass-low-target-sdk-block`. Split APKs and `install-multiple` are refused
-with clear `INSTALL_FAILED_MISSING_SPLIT` / `INSTALL_FAILED_INVALID_APK` text.
-The first `am start` launches a guest with the selected package and every
-other installed package attached. Later starts reuse a live guest that already
-has the package; changing packages stops the old guest and keeps app data and
-saved launch options.
+file. `adb install-multiple` (and raw `pm install-create`, `pm install-write`,
+`pm install-commit`, `pm install-abandon`) stages the base and split APKs in a
+device-private session directory, then commits them as one package set. The
+daemon validates package name, version code, signing certificates, SDK level,
+target SDK, native ABIs, duplicate split names, required splits
+(`isSplitRequired` / `requiredSplitTypes`), and `testOnly` flag, then stores
+the base and splits in its private device directory (`pm path <pkg>` prints one
+`package:/data/app/...` line per APK). Supported flags are `-r`, `-t`, `-g`,
+`-d`, `-R` and `--bypass-low-target-sdk-block`. Missing required splits fail
+with `INSTALL_FAILED_MISSING_SPLIT`; mismatched package, version, or signer
+fail with `INSTALL_FAILED_INVALID_APK` / `INSTALL_FAILED_UPDATE_INCOMPATIBLE`;
+ARM-only native splits fail with `INSTALL_FAILED_NO_MATCHING_ABIS`.
+The first `am start` launches a guest with the selected package (base + splits)
+and every other installed package attached. Later starts reuse a live guest
+that already has the package; changing packages stops the old guest and keeps
+app data and saved launch options.
 
 ## Services
 
-`crates/acos-cli/src/adb/wire.rs` knows these adb services:
+`crates/raydo-cli/src/adb/wire.rs` knows these adb services:
 
 | Service | Behavior |
 |---|---|
@@ -106,8 +114,8 @@ saved launch options.
 | `exec:` | raw output for `adb exec-out` |
 | `sync:` | file sync v1: `STAT`, `LIST`, `SEND`, `RECV`, `QUIT` |
 | `reverse:` | `reverse:forward:<remote>;<local>`, `list-forward`, `killforward:<spec>`, `killforward-all` |
-| `root:` | text refusal: `adbd cannot run as root in an ACOS session` |
-| `remount:` | text refusal: ACOS system files are read-only |
+| `root:` | text refusal: `adbd cannot run as root in an Raydo session` |
+| `remount:` | text refusal: Raydo system files are read-only |
 | `jdwp` | newline-separated Host PIDs of debuggable guest processes |
 | `jdwp:<pid>` | bidirectional JDWP stream to the debuggable guest with Host PID `<pid>` |
 | `tcp:<port>` | connection to `127.0.0.1:<port>` inside the guest's Session network |
@@ -131,14 +139,14 @@ message. Unknown service names close the stream.
 
 ## JDWP debugging
 
-JDWP is opt-in with `--adb`. `acos-art` adds `-XjdwpProvider:adbconnection`
+JDWP is opt-in with `--adb`. `raydo-art` adds `-XjdwpProvider:adbconnection`
 and `-Xcompiler-option --debuggable` only when the installed package has
 `FLAG_DEBUGGABLE`. Without `--adb`, no control socket, no JDWP flag, and no
 `ADB-JDWP Connection Control Thread` exists. A non-debuggable package starts
 normally, but `adb jdwp` omits it, `libadbconnection.so` and `libjdwp.so` are
 not loaded, and `jdb` attach fails.
 
-`acos serve --adb` plays adbd: the guest's stock `libadbconnection.so`
+`raydo serve --adb` plays adbd: the guest's stock `libadbconnection.so`
 connects to the abstract `@jdwp-control` socket, redirected by `artshim.so` to
 the device control socket, sends `ProcessInfo`, and accepts a socketpair fd
 over `SCM_RIGHTS`. The Session Controller reports the Host PID everywhere
@@ -147,7 +155,7 @@ over `SCM_RIGHTS`. The Session Controller reports the Host PID everywhere
 
 ```bash
 export ANDROID_ADB_SERVER_PORT=5153
-acos serve --adb --json &
+raydo serve --adb --json &
 adb install -r fixtures/build/apps/hello-views.apk
 adb shell am start -n dev.acos.fixtures.helloviews/.MainActivity
 adb jdwp
@@ -163,7 +171,7 @@ waits for a debugger before the activity's `onCreate` (as ActivityManager does
 through `setDebugApp`). Without `-W` the command returns after the start
 request like stock `am start`; `-W` waits and prints the stock launch lines.
 `Debug.waitForDebugger()` in app code also waits until a debugger attaches.
-While a debugger is attached and a request times out, `acos serve` reports
+While a debugger is attached and a request times out, `raydo serve` reports
 `STOPPED_BY_DEBUGGER` (status `blocked`, class `harness`,
 `details.stopped_by_debugger: true`) with the message `a debugger is attached;
 the app did not answer; it may be stopped at a breakpoint`, instead of
@@ -177,13 +185,13 @@ Native debugging and method tracing are not implemented.
 
 The sync service advertises no feature flags, so the client uses v1 `STAT`.
 `STAT` returns the v1 16-byte record; `LSTAT_V2` and `STAT_V2` fail with
-`stat_v2 is not supported by ACOS sessions`. `SEND` writes to a temporary file
+`stat_v2 is not supported by Raydo sessions`. `SEND` writes to a temporary file
 and renames it into place after `DONE`; `RECV` streams `DATA` chunks of at
 most 64 KiB.
 
 ## Shell commands
 
-The command table is `COMMANDS` in `crates/acos-cli/src/adb/shell.rs`. The
+The command table is `COMMANDS` in `crates/raydo-cli/src/adb/shell.rs`. The
 line parser supports quotes, `;`, `&&`, `||`, pipelines, `grep [-iFEvcq]`,
 `2>&1`, and redirects to `/dev/null`. Expansions (`$`, backticks, `&`, `<`,
 other redirects) are refused with exit 127 rather than treated as literals.
@@ -201,13 +209,19 @@ Commands:
   the launch continues in the background. If that background launch fails, the
   failed guest's log stays readable in `logcat` and the next guest command
   returns `Error: Activity not started: ...`. `am instrument` resolves the test package from the device package store
-  and routes to the one `acos test` seam (`crates/acos-cli/src/instrument.rs`);
+  and routes to the one `raydo test` seam (`crates/raydo-cli/src/instrument.rs`);
   it prints the `am instrument -w -r` text with `-r`, the pretty stream without
-  it, and exits 1 for a refused start. `-w` is required: an ACOS session cannot
-  run a detached instrumentation.
+  it, and exits 1 for a refused start. `-w` is required: an Raydo session cannot
+  run a detached instrumentation. `am force-stop` of the main app ends its
+  guest. For another package in the Session it removes the tasks, services,
+  receivers, jobs, alarms and notifications, ends the process and marks the
+  package as stopped.
 - `pm install`, `pm uninstall`, `pm list packages` (`-f`,
   `--show-versioncode`, name filter), `pm path`, `pm clear`, `pm grant`,
   `pm revoke`, `pm resolve-activity`, `pm dump`.
+- `cmd appops set|get|query-op|reset` (`--uid`, `--user`), with the operation
+  names, modes and texts of Android 14. The modes are the ones that
+  `AppOpsManager` in the app reads.
 - `logcat` with `-d`, `-c`, `-t`, `-T`, `-m`, `-v` (`brief`, `tag`,
   `process`, `time`, `threadtime`, `long`, `raw`), `-s`, `--pid`, `-b` and
   tag filters. Without `-d`, logcat follows until the stream closes or the
@@ -224,16 +238,16 @@ Commands:
 - File commands: `cat`, `ls`, `cp`, `mkdir`, `rm`, and `run-as`.
 
 A command the transport does not know exits 127 with
-`acos: \`<line>\` is not supported by an ACOS session` on stderr. A known
+`raydo: \`<line>\` is not supported by an Raydo session` on stderr. A known
 command with unsupported arguments exits non-zero with its own error line.
 A command that needs a live guest when none runs fails with
-`no app is running in this ACOS session; start one with \`am start -n ...\``.
+`no app is running in this Raydo session; start one with \`am start -n ...\``.
 Nothing unsupported returns an empty success.
 
 ## File paths
 
 `adb push`, `adb pull`, `adb shell cat/ls/cp/mkdir/rm` and `run-as` share one
-resolver in `crates/acos-cli/src/adb/files.rs`. Paths are validated; `..`,
+resolver in `crates/raydo-cli/src/adb/files.rs`. Paths are validated; `..`,
 NUL, `/`, and storage roots other than `/storage/emulated/0` are refused.
 Symlinks are opened with `O_NOFOLLOW` and never followed. Writes use a
 temporary file in the target directory and rename it into place.
@@ -253,12 +267,12 @@ a clear refusal. `cat` refuses files larger than 64 MiB.
 ## Instrumented tests (connectedAndroidTest)
 
 `adb shell am instrument -w -r ...` runs an installed androidTest APK through
-the same seam as `acos test`. The fixture APKs come from
+the same seam as `raydo test`. The fixture APKs come from
 `tools/build/build-instrumented-tests.sh`:
 
 ```bash
 export ANDROID_ADB_SERVER_PORT=5152
-acos serve --adb --json &
+raydo serve --adb --json &
 adb install -r -t fixtures/build/apps/testlab.apk
 adb install -r -t fixtures/build/apps/testlab-android-test.apk
 adb shell am instrument -w -r \
@@ -286,14 +300,31 @@ adb shell am instrument -w -r \
   dev.acos.fixtures.testlab.test/androidx.test.runner.AndroidJUnitRunner
 ```
 
-Status: **NOT RUN**. Host live runs were blocked by the live-run gate.
 `am instrument` needs `-w`, does not implement protobuf output (`-m`, `-f`) or
-runtime profiling (`-p`), and refuses those options by name. UiAutomation and
-UiAutomator are
-refused by the Session Controller with `UNSUPPORTED_ANDROID_API`; ActivityScenario,
-Espresso, and Instrumentation input work without them. The Compose test rule
-was not built because the local dependency cache has no `ui-test-junit4` or
-`ui-test-manifest`.
+runtime profiling (`-p`), and refuses those options by name.
+
+UiAutomation is served by the Session Controller for the test process: the
+`IUiAutomationConnection` lifecycle (`connect`, `disconnect`, `shutdown`),
+accessibility tree/windows/events, input injection, screenshots, shell
+commands (`executeShellCommand`, `executeShellCommandRw`, `executeShellCommandRwe`),
+rotation, animation scales, runtime permission grant/revoke for installed
+packages, and `adoptShellPermissionIdentity`. The test process gets no
+permissions beyond the shell emulator identity; non-instrumented apps cannot
+connect. `getWindowContentFrameStats` and `clearWindowContentFrameStats` answer
+`UNSUPPORTED_ANDROID_API`; the animation frame stats methods return an empty
+stats object.
+
+`UiAutomator`, `GrantPermissionRule`, ActivityScenario, Espresso and Compose
+`ui-test` work on this seam. The Compose fixture comes from
+`tools/build/build-compose-instrumented.sh`:
+
+```bash
+tools/build/build-compose-instrumented.sh
+raydo test --json --app fixtures/build/apps/compose-instrumented.apk \
+  --test fixtures/build/apps/compose-instrumented-android-test.apk \
+  --artifacts out/compose --timeout 240 \
+  -e class dev.acos.fixtures.composeinstrumented.ComposeUiTest
+```
 
 ## Extension points
 
@@ -301,15 +332,15 @@ There is one place to add an adb service and one place to add a shell
 command:
 
 - **New adb service**: add the name to `parse_service` in
-  `crates/acos-cli/src/adb/wire.rs`, add a `Service` variant, and handle it in
+  `crates/raydo-cli/src/adb/wire.rs`, add a `Service` variant, and handle it in
   `run_service`. JDWP services (`jdwp`, `jdwp:<pid>`, `track-jdwp`,
-  `track-app`) live in `crates/acos-cli/src/adb/jdwp.rs` and `wire.rs`. A
+  `track-app`) live in `crates/raydo-cli/src/adb/jdwp.rs` and `wire.rs`. A
   service that `parse_service` does not return currently ends with `A_CLSE`;
   the transport has no other service table.
 - **New shell command** (for example `am instrument` in `am`): add the
-  top-level name and handler to `COMMANDS` in `crates/acos-cli/src/adb/shell.rs`.
+  top-level name and handler to `COMMANDS` in `crates/raydo-cli/src/adb/shell.rs`.
   Add subcommands in the matching `match` of the existing handler (for
-  `am instrument`, in `crates/acos-cli/src/adb/am.rs`).
+  `am instrument`, in `crates/raydo-cli/src/adb/am.rs`).
 
 No agent tool or protocol field changes are needed for either extension.
 
@@ -318,8 +349,11 @@ No agent tool or protocol field changes are needed for either extension.
 - A Session without an app has no guest shell, no Android runtime process,
   and no `/sdcard` view. The permanent device still accepts package operations
   and `getprop`.
-- `adb install` is synchronous and one APK at a time; it refuses split APKs
-  instead of pretending they installed.
+- `adb install` installs one APK synchronously; `adb install-multiple` and
+  staged `pm install-create`/`install-write`/`install-commit`/`install-abandon`
+  install multi-APK split sets (base + config/feature splits). Missing required
+  splits or incompatible split sets fail with standard `INSTALL_FAILED_*`
+  errors rather than pretending to install.
 - `adb shell` is not a full shell: pipes, `grep`, quoting, and
   `/dev/null` redirects are supported by the line parser, while expansions,
   globbing, background jobs, and arbitrary redirects are refused.
@@ -329,4 +363,4 @@ No agent tool or protocol field changes are needed for either extension.
   `jdwp:<pid>` and `tcp:<port>` targets; `tcp:<port>` needs a running guest
   with the network module. Other forward targets are not supported.
 - adb streams count as daemon activity; the idle timeout does not exit
-  `acos serve --adb` while an adb stream is open.
+  `raydo serve --adb` while an adb stream is open.

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-P6 — stock Android emulator baseline (AOSP API 34 x86_64, AVD `acos-oracle-34`).
+P6 — stock Android emulator baseline (AOSP API 34 x86_64, AVD `raydo-oracle-34`).
 
 Measures M1-M8 plus host CPU of the emulator process tree, using nothing but
 `adb` against the emulator's own serial.  ADR-0015 rules: <= 2 GiB guest RAM,
@@ -44,7 +44,7 @@ EMULATOR = Path.home() / "Android/Sdk/emulator/emulator"
 ROOT = MAIN_ROOT
 AVD_HOME = ROOT / ".cache/avd"
 EMU_HOME = ROOT / ".cache/emulator-home"
-AVD_NAME = "acos-oracle-34"
+AVD_NAME = "raydo-oracle-34"
 SDK = Path.home() / "Android/Sdk"
 APK = ROOT / "fixtures/build/apps/counter.apk"
 PKG = "dev.acos.fixtures.counter"
@@ -373,7 +373,7 @@ class Emulator:
 
     def start(self, tag):
         if emulator_tree():
-            raise RuntimeError("refusing to start: an acos-oracle emulator is already running: %s"
+            raise RuntimeError("refusing to start: an raydo-oracle emulator is already running: %s"
                                % emulator_tree())
         self.logfile = self.logdir / ("emulator-%s.log" % tag)
         cmd = [str(EMULATOR), "-avd", AVD_NAME, "-port", str(self.port),

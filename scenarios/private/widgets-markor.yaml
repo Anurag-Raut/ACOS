@@ -11,6 +11,8 @@ isolation: process
 display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
 capabilities: [ui.offscreen, ui.text]
 services:
+  - id: network
+    profile: "off"
   - id: system.widgets
     profile: real
 expectation: pass

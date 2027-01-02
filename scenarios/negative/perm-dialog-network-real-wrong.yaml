@@ -2,7 +2,7 @@ version: 1
 name: negative-perm-dialog-network-real-wrong
 description: >-
   Negative control for the real permission dialog under network:real: denying
-  the request and then asserting the allow result must fail with
+  both API 34 group pages and then asserting the allow result must fail with
   ASSERTION_FAILED.
 app: fixtures/build/apps/perm-probe.apk
 engine: art
@@ -45,6 +45,13 @@ steps:
   - wait_for:
       selector: {id: deny_button}
       timeout_ms: 30000
+
+  - tap:
+      selector: {id: deny_button}
+
+  - wait_for:
+      selector: {id: title, text: {exact: "Allow Permission probe to access this device’s location?"}}
+      timeout_ms: 10000
 
   - tap:
       selector: {id: deny_button}

@@ -2,7 +2,7 @@
 # B2: build an **uncompressed** boot image with the sysroot's own stock
 # `dex2oat64`, without touching product code.
 #
-# `acos-art build-image` hardcodes `--image-format=lz4`; this script reproduces
+# `raydo-art build-image` hardcodes `--image-format=lz4`; this script reproduces
 # the same dex2oat invocation (same sysroot, same device BOOTCLASSPATH, same
 # `--base=0x70000000`) in a bwrap mini-Android root of the same shape the
 # product's sandbox uses, and only swaps the image format. Nothing is

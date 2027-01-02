@@ -1,0 +1,61 @@
+version: 1
+name: package-installer-action-view
+app: fixtures/build/apps/pkg-installer-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+animations: off
+services:
+  - id: system.permissions
+    profile: real
+  - id: system.settings
+    profile: real
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets: {memory_mib: 1536, wall_ms: 240000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.pkginstallerprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {text: {exact: "Install ActionView"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Install ActionView"}}
+  - wait_for:
+      selector: {text: {contains: "allowed to install unknown apps"}}
+      timeout_ms: 20000
+  - tap:
+      selector: {text: {exact: "Settings"}}
+  - wait_for:
+      selector: {id: settings_unknown_sources_switch}
+      timeout_ms: 20000
+  - tap:
+      selector: {id: settings_unknown_sources_switch}
+  - wait_for:
+      selector: {text: {exact: "Install"}}
+      timeout_ms: 15000
+  - tap:
+      selector: {text: {exact: "Install"}}
+  - assert_log:
+      tag: PkgProbe
+      patterns:
+        - "BROADCAST android.intent.action.PACKAGE_ADDED data=package:dev.acos.fixtures.pkgtarget replacing=false"
+      timeout_ms: 30000
+  - key: {key: back}
+  - wait_for:
+      selector: {text: {exact: "Check State"}}
+      timeout_ms: 10000
+  - tap:
+      selector: {text: {exact: "Check State"}}
+  - wait_for:
+      selector: {text: {contains: "STATE canInstall=true target=INSTALLED code=1"}}
+      timeout_ms: 10000
+  - assert_text:
+      selector: {text: {contains: "STATE canInstall=true target=INSTALLED code=1"}}
+      text: {contains: "STATE canInstall=true target=INSTALLED code=1 ver=1.0 installer=com.google.android.packageinstaller"}

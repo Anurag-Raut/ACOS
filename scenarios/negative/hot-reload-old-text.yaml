@@ -1,0 +1,15 @@
+version: 1
+name: hot-reload-old-text
+description: >-
+  Negative twin of hot-reload-body. It expects the old text after the swap and
+  must fail with ASSERTION_FAILED.
+app: fixtures/build/apps/hot-reload-base.apk
+engine: art
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: fail
+budgets: {memory_mib: 1024, wall_ms: 120000}
+steps:
+  - launch: {activity: dev.acos.fixtures.hotreload/.MainActivity, clear_state: true}
+  - service_ctl: {module: app, op: reload, args: {apk: fixtures/build/apps/hot-reload-body.apk}, expect: {mode: swapped}}
+  - assert_text: {selector: {id: greeting}, text: {exact: "Hello one, reader"}}

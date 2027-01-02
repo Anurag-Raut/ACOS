@@ -9,8 +9,8 @@
 # (`results/flutter/`, `results/rn/`, `results/render/`, `results/vm/`,
 # `results/aidl/`), so a `cargo test --workspace` run rewrote committed evidence
 # and left `git status` dirty; the SCENHYG suite check is what caught it. The
-# writers now go through `acos_test_support::test_artifacts_dir`
-# (`$ACOS_TEST_ARTIFACTS` or `<checkout>/.cache/test-artifacts/<suite>`).
+# writers now go through `raydo_test_support::test_artifacts_dir`
+# (`$RAYDO_TEST_ARTIFACTS` or `<checkout>/.cache/test-artifacts/<suite>`).
 #
 # What this checks: no *tracked* file under `results/`, `scenarios/`, `docs/`,
 # `crates/`, `fixtures/` or `tools/` is modified, deleted or added by the suite.
@@ -51,7 +51,7 @@ if [ -n "$changed" ]; then
     echo "check-tree-clean: the suite changed tracked files:" >&2
     printf '%s\n' "$changed" >&2
     echo "" >&2
-    echo "Point the writer at acos_test_support::test_artifacts_dir (never results/)." >&2
+    echo "Point the writer at raydo_test_support::test_artifacts_dir (never results/)." >&2
     exit 1
 fi
 echo "check-tree-clean: clean ($(git rev-parse --short HEAD), $(git status --porcelain --untracked-files=no | wc -l) tracked change(s) present before/after)"

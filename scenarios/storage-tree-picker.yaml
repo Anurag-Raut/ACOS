@@ -1,0 +1,74 @@
+version: 1
+name: storage-tree-picker
+description: >-
+  ACTION_OPEN_DOCUMENT_TREE returns a selected Download tree URI; the app
+  persists the grant, creates, writes, reads and queries a file inside the
+  tree, is refused outside the tree, and still reads the file after a task
+  restart.
+app: fixtures/build/apps/picker-probe.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+expectation: pass
+budgets:
+  memory_mib: 1024
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.pickerprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: btn_tree}
+      timeout_ms: 20000
+  - tap:
+      selector: {id: btn_tree}
+  - wait_for:
+      selector: {id: status, text: {exact: "tree-started"}}
+      timeout_ms: 20000
+  - service_ctl:
+      module: intents
+      op: pick_tree
+      args: {path: Download}
+      expect:
+        ok: true
+        document_id: "primary:Download"
+        package: dev.acos.fixtures.pickerprobe
+  - wait_for:
+      selector: {id: status, text: {exact: "tree-ok"}}
+      timeout_ms: 30000
+  - assert_log:
+      tag: AcosPickerProbe
+      since_previous_step: false
+      ordered: true
+      patterns:
+        - '^ACOSPROBE tree-result uri=content://com\.android\.externalstorage\.documents/tree/primary%3ADownload flags='
+        - '^ACOSPROBE tree-persist ok$'
+        - '^ACOSPROBE tree-created uri=content://com\.android\.externalstorage\.documents/tree/primary%3ADownload/document/primary%3ADownload%2Fnote'
+        - '^ACOSPROBE tree-roundtrip read=hello-tree\\n mime=text/plain name=note'
+        - '^ACOSPROBE tree-outside-denied=java\.lang\.SecurityException$'
+        - '^ACOSPROBE tree-ok$'
+  - reset: {scope: task}
+  - wait_for:
+      selector: {id: btn_restore}
+      timeout_ms: 30000
+  - tap:
+      selector: {id: btn_restore}
+  - wait_for:
+      selector: {id: status, text: {exact: "restore-ok"}}
+      timeout_ms: 30000
+  - assert_log:
+      tag: AcosPickerProbe
+      since_previous_step: false
+      ordered: true
+      patterns:
+        - '^ACOSPROBE restore persisted=true rw=true read=hello-tree\\n$'
+  - assert_no_crash: {}

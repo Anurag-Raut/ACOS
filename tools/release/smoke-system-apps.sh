@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# End-to-end installed-prefix smoke test for ACOS system-app modules (v0.6.0 PR 5).
+# End-to-end installed-prefix smoke test for Raydo system-app modules (v0.6.0 PR 5).
 #
-# 1. Installs ACOS into a private temporary prefix via tools/release/install.sh.
+# 1. Installs Raydo into a private temporary prefix via tools/release/install.sh.
 # 2. Verifies all four system-app APKs (plus com.android.webview.apk) exist
-#    under <prefix>/share/acos/<ver>/.cache/boot/android-34/system-apps/ and are
+#    under <prefix>/share/raydo/<ver>/.cache/boot/android-34/system-apps/ and are
 #    recorded in MANIFEST.txt (with zero escaping symlinks).
-# 3. From /tmp with `env -u ACOS_HOME`, launches a fixture APK via both the
-#    installed `acos` CLI wrapper and the installed `acos-mcp` wrapper with
+# 3. From /tmp with `env -u RAYDO_HOME`, launches a fixture APK via both the
+#    installed `raydo` CLI wrapper and the installed `raydo-mcp` wrapper with
 #    `system.settings` and `system.launcher` attached (and `system.permissions` /
 #    `system.notifications` verified too), asserting clean first_frame launch
 #    without GUEST_EXITED or fixtures/build/apps/ errors.
@@ -46,11 +46,11 @@ esac
 
 if [ -z "$FROM_TARGET" ]; then
     CAND_TARGET="${CARGO_TARGET_DIR:-$REPO/.cache/target}"
-    if [ -x "$CAND_TARGET/$PROFILE/acos" ] \
-        && [ -x "$CAND_TARGET/$PROFILE/acos-art" ] \
-        && [ -x "$CAND_TARGET/$PROFILE/acos-mcp" ] \
-        && [ -x "$CAND_TARGET/$PROFILE/acos-netd" ] \
-        && [ -x "$CAND_TARGET/$PROFILE/acos-webview" ]; then
+    if [ -x "$CAND_TARGET/$PROFILE/raydo" ] \
+        && [ -x "$CAND_TARGET/$PROFILE/raydo-art" ] \
+        && [ -x "$CAND_TARGET/$PROFILE/raydo-mcp" ] \
+        && [ -x "$CAND_TARGET/$PROFILE/raydo-netd" ] \
+        && [ -x "$CAND_TARGET/$PROFILE/raydo-webview" ]; then
         FROM_TARGET="$CAND_TARGET"
     fi
 fi
@@ -58,11 +58,11 @@ fi
 VERSION=$(awk -F'"' '/^\[workspace\.package\]/{w=1} w && /^version *=/{print $2; exit}' "$REPO/Cargo.toml")
 [ -n "$VERSION" ] || { printf 'smoke-system-apps: failed to read VERSION\n' >&2; exit 1; }
 
-TMP_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/acos-sysapps-smoke.XXXXXX")
+TMP_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/raydo-sysapps-smoke.XXXXXX")
 TMP_PREFIX="$TMP_ROOT/prefix"
 TMP_ARTIFACTS="$TMP_ROOT/artifacts"
 RUNTIME_BASE="${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}"
-TMP_RUNTIME=$(mktemp -d "$RUNTIME_BASE/acos-sa.XXXXXX")
+TMP_RUNTIME=$(mktemp -d "$RUNTIME_BASE/raydo-sa.XXXXXX")
 mkdir -p "$TMP_PREFIX" "$TMP_ARTIFACTS"
 chmod 700 "$TMP_RUNTIME"
 
@@ -88,7 +88,7 @@ fi
     exit 1
 }
 
-DEST="$TMP_PREFIX/share/acos/$VERSION"
+DEST="$TMP_PREFIX/share/raydo/$VERSION"
 SYSAPPS_DIR="$DEST/.cache/boot/android-34/system-apps"
 MANIFEST="$DEST/MANIFEST.txt"
 
@@ -96,7 +96,7 @@ MANIFEST="$DEST/MANIFEST.txt"
 
 REQUIRED_APKS=(
     "com.android.webview.apk"
-    "com.acos.launcher.apk"
+    "com.raydo.launcher.apk"
     "com.android.settings.apk"
     "com.android.permissioncontroller.apk"
     "com.android.systemui.apk"
@@ -119,24 +119,24 @@ done
 # Copy a fixture APK outside the checkout so no path resolves into the repo.
 FIXTURE_APK=$(readlink -f -- "$REPO/fixtures/build/apps/settings-probe.apk" 2>/dev/null || true)
 if [ -z "$FIXTURE_APK" ] || [ ! -f "$FIXTURE_APK" ]; then
-    ACOS_APP_ONLY="settings-probe" "$REPO/tools/build/build-apps.sh"
+    RAYDO_APP_ONLY="settings-probe" "$REPO/tools/build/build-apps.sh"
     FIXTURE_APK=$(readlink -f -- "$REPO/fixtures/build/apps/settings-probe.apk")
 fi
 APP_APK="$TMP_ROOT/app.apk"
 cp -f -- "$FIXTURE_APK" "$APP_APK"
 
-# 1) Verify via installed `acos` CLI wrapper from /tmp with ACOS_HOME unset.
+# 1) Verify via installed `raydo` CLI wrapper from /tmp with RAYDO_HOME unset.
 CLI_SOCK="$TMP_RUNTIME/cli.sock"
 (
     cd /
-    exec env -u ACOS_HOME -u ACOS_BIN -u ACOS_SESSION_DAEMON \
-        -u ACOS_ART_SYSROOT -u ACOS_ART_BIN -u ACOS_BOOT_DIR -u ACOS_FONT_DIR \
-        -u ACOS_WEBVIEW_PROVIDER_APK -u ACOS_WEBVIEW_BIN \
-        -u ACOS_LAUNCHER_APK -u ACOS_SETTINGS_APK \
-        -u ACOS_PERMISSION_CONTROLLER_APK -u ACOS_SYSTEMUI_APK \
-        ACOS_RUNTIME_DIR="$TMP_RUNTIME" \
-        ACOS_SESSION_SOCKET="$CLI_SOCK" \
-        "$TMP_PREFIX/bin/acos" serve --socket "$CLI_SOCK" --owner-pid "$$" \
+    exec env -u RAYDO_HOME -u RAYDO_BIN -u RAYDO_SESSION_DAEMON \
+        -u RAYDO_ART_SYSROOT -u RAYDO_ART_BIN -u RAYDO_BOOT_DIR -u RAYDO_FONT_DIR \
+        -u RAYDO_WEBVIEW_PROVIDER_APK -u RAYDO_WEBVIEW_BIN \
+        -u RAYDO_LAUNCHER_APK -u RAYDO_SETTINGS_APK \
+        -u RAYDO_PERMISSION_CONTROLLER_APK -u RAYDO_SYSTEMUI_APK \
+        RAYDO_RUNTIME_DIR="$TMP_RUNTIME" \
+        RAYDO_SESSION_SOCKET="$CLI_SOCK" \
+        "$TMP_PREFIX/bin/raydo" serve --socket "$CLI_SOCK" --owner-pid "$$" \
         >"$TMP_ROOT/cli-serve.log" 2>"$TMP_ROOT/cli-serve.err"
 ) &
 DAEMON_PID=$!
@@ -153,23 +153,23 @@ done
     exit 1
 }
 
-printf '[smoke-system-apps] running installed acos launch from / (env -u ACOS_HOME)\n'
+printf '[smoke-system-apps] running installed raydo launch from / (env -u RAYDO_HOME)\n'
 if ! (
-    cd / && env -u ACOS_HOME -u ACOS_BIN -u ACOS_SESSION_DAEMON \
-        -u ACOS_ART_SYSROOT -u ACOS_ART_BIN -u ACOS_BOOT_DIR -u ACOS_FONT_DIR \
-        -u ACOS_WEBVIEW_PROVIDER_APK -u ACOS_WEBVIEW_BIN \
-        -u ACOS_LAUNCHER_APK -u ACOS_SETTINGS_APK \
-        -u ACOS_PERMISSION_CONTROLLER_APK -u ACOS_SYSTEMUI_APK \
-        ACOS_RUNTIME_DIR="$TMP_RUNTIME" \
-        ACOS_SESSION_SOCKET="$CLI_SOCK" \
-        "$TMP_PREFIX/bin/acos" launch --engine art "$APP_APK" \
+    cd / && env -u RAYDO_HOME -u RAYDO_BIN -u RAYDO_SESSION_DAEMON \
+        -u RAYDO_ART_SYSROOT -u RAYDO_ART_BIN -u RAYDO_BOOT_DIR -u RAYDO_FONT_DIR \
+        -u RAYDO_WEBVIEW_PROVIDER_APK -u RAYDO_WEBVIEW_BIN \
+        -u RAYDO_LAUNCHER_APK -u RAYDO_SETTINGS_APK \
+        -u RAYDO_PERMISSION_CONTROLLER_APK -u RAYDO_SYSTEMUI_APK \
+        RAYDO_RUNTIME_DIR="$TMP_RUNTIME" \
+        RAYDO_SESSION_SOCKET="$CLI_SOCK" \
+        "$TMP_PREFIX/bin/raydo" launch --engine art "$APP_APK" \
         --service system.settings:real \
         --service system.launcher:real \
         --service system.permissions:real \
         --service system.notifications:real \
         --json >"$TMP_ROOT/cli-launch.json" 2>"$TMP_ROOT/cli-launch.err"
 ); then
-    printf 'smoke-system-apps: acos launch exited non-zero\n' >&2
+    printf 'smoke-system-apps: raydo launch exited non-zero\n' >&2
     tail -n 10 "$TMP_ROOT/cli-serve.err" >&2 || true
     cat "$TMP_ROOT/cli-launch.err" >&2 || true
     python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(json.dumps(d.get("error") or d, indent=2))' "$TMP_ROOT/cli-launch.json" >&2 || cat "$TMP_ROOT/cli-launch.json" >&2 || true
@@ -195,21 +195,21 @@ PYEOF
 [ -n "$CLI_SID" ] || { printf 'smoke-system-apps: missing session_id from CLI launch\n' >&2; exit 1; }
 
 (
-    cd / && env -u ACOS_HOME -u ACOS_BIN -u ACOS_SESSION_DAEMON \
-        -u ACOS_ART_SYSROOT -u ACOS_ART_BIN -u ACOS_BOOT_DIR -u ACOS_FONT_DIR \
-        -u ACOS_WEBVIEW_PROVIDER_APK -u ACOS_WEBVIEW_BIN \
-        -u ACOS_LAUNCHER_APK -u ACOS_SETTINGS_APK \
-        -u ACOS_PERMISSION_CONTROLLER_APK -u ACOS_SYSTEMUI_APK \
-        ACOS_RUNTIME_DIR="$TMP_RUNTIME" \
-        ACOS_SESSION_SOCKET="$CLI_SOCK" \
-        "$TMP_PREFIX/bin/acos" session destroy --session "$CLI_SID" --json >/dev/null
+    cd / && env -u RAYDO_HOME -u RAYDO_BIN -u RAYDO_SESSION_DAEMON \
+        -u RAYDO_ART_SYSROOT -u RAYDO_ART_BIN -u RAYDO_BOOT_DIR -u RAYDO_FONT_DIR \
+        -u RAYDO_WEBVIEW_PROVIDER_APK -u RAYDO_WEBVIEW_BIN \
+        -u RAYDO_LAUNCHER_APK -u RAYDO_SETTINGS_APK \
+        -u RAYDO_PERMISSION_CONTROLLER_APK -u RAYDO_SYSTEMUI_APK \
+        RAYDO_RUNTIME_DIR="$TMP_RUNTIME" \
+        RAYDO_SESSION_SOCKET="$CLI_SOCK" \
+        "$TMP_PREFIX/bin/raydo" session destroy --session "$CLI_SID" --json >/dev/null
 )
 kill -TERM "$DAEMON_PID" 2>/dev/null || true
 wait "$DAEMON_PID" 2>/dev/null || true
 DAEMON_PID=
 
-printf '[smoke-system-apps] running installed acos-mcp launch from / (env -u ACOS_HOME)\n'
-python3 - "$TMP_PREFIX/bin/acos-mcp" "$APP_APK" "$TMP_RUNTIME" "$TMP_ROOT" "$TMP_ARTIFACTS" <<'PYEOF'
+printf '[smoke-system-apps] running installed raydo-mcp launch from / (env -u RAYDO_HOME)\n'
+python3 - "$TMP_PREFIX/bin/raydo-mcp" "$APP_APK" "$TMP_RUNTIME" "$TMP_ROOT" "$TMP_ARTIFACTS" <<'PYEOF'
 import json
 import os
 import select
@@ -219,24 +219,24 @@ import time
 
 mcp_bin, app_apk, runtime_dir, tmp_root, artifacts_dir = sys.argv[1:6]
 env = {k: v for k, v in os.environ.items() if k not in {
-    "ACOS_HOME",
-    "ACOS_BIN",
-    "ACOS_ART_SYSROOT",
-    "ACOS_ART_BIN",
-    "ACOS_BOOT_DIR",
-    "ACOS_FONT_DIR",
-    "ACOS_WEBVIEW_PROVIDER_APK",
-    "ACOS_WEBVIEW_BIN",
-    "ACOS_SESSION_SOCKET",
-    "ACOS_SESSION_DAEMON",
-    "ACOS_LAUNCHER_APK",
-    "ACOS_SETTINGS_APK",
-    "ACOS_PERMISSION_CONTROLLER_APK",
-    "ACOS_SYSTEMUI_APK",
+    "RAYDO_HOME",
+    "RAYDO_BIN",
+    "RAYDO_ART_SYSROOT",
+    "RAYDO_ART_BIN",
+    "RAYDO_BOOT_DIR",
+    "RAYDO_FONT_DIR",
+    "RAYDO_WEBVIEW_PROVIDER_APK",
+    "RAYDO_WEBVIEW_BIN",
+    "RAYDO_SESSION_SOCKET",
+    "RAYDO_SESSION_DAEMON",
+    "RAYDO_LAUNCHER_APK",
+    "RAYDO_SETTINGS_APK",
+    "RAYDO_PERMISSION_CONTROLLER_APK",
+    "RAYDO_SYSTEMUI_APK",
 }}
-env["ACOS_RUNTIME_DIR"] = runtime_dir
-env["ACOS_ALLOWED_ROOTS"] = tmp_root
-env["ACOS_ARTIFACTS_DIR"] = artifacts_dir
+env["RAYDO_RUNTIME_DIR"] = runtime_dir
+env["RAYDO_ALLOWED_ROOTS"] = tmp_root
+env["RAYDO_ARTIFACTS_DIR"] = artifacts_dir
 
 proc = subprocess.Popen(
     [mcp_bin],
@@ -270,7 +270,7 @@ def rpc(method, params=None, timeout=180.0):
                 raise RuntimeError(f"timeout waiting for {method}")
             chunk = os.read(proc.stdout.fileno(), 1 << 20)
             if not chunk:
-                raise RuntimeError(f"acos-mcp closed stdout (rc={proc.poll()})")
+                raise RuntimeError(f"raydo-mcp closed stdout (rc={proc.poll()})")
             buf += chunk
         line, buf = buf.split(b"\n", 1)
         line = line.strip()
@@ -295,11 +295,11 @@ try:
         "capabilities": {},
         "clientInfo": {"name": "smoke-system-apps", "version": "1"},
     })
-    assert init["serverInfo"]["name"] == "acos-mcp", init
+    assert init["serverInfo"]["name"] == "raydo-mcp", init
     notify("notifications/initialized")
 
     res = rpc("tools/call", {
-        "name": "acos_launch",
+        "name": "raydo_launch",
         "arguments": {
             "apk": app_apk,
             "services": [
@@ -314,15 +314,15 @@ try:
     assert "GUEST_EXITED" not in raw_text, raw_text
     assert "fixtures/build/apps/" not in raw_text, raw_text
     env_reply = json.loads(raw_text)
-    assert env_reply.get("status") == "pass", f"acos_launch failed: {env_reply}"
-    assert env_reply.get("ok") is True, f"acos_launch not ok: {env_reply}"
+    assert env_reply.get("status") == "pass", f"raydo_launch failed: {env_reply}"
+    assert env_reply.get("ok") is True, f"raydo_launch not ok: {env_reply}"
     result = env_reply.get("result") or {}
     assert result.get("stage_reached") == "first_frame", result
     sid = env_reply.get("session_id") or result.get("session_id")
     assert sid, f"missing session_id: {env_reply}"
 
     destroy_res = rpc("tools/call", {
-        "name": "acos_destroy",
+        "name": "raydo_destroy",
         "arguments": {"session_id": sid},
     })
     destroy_env = json.loads(destroy_res["content"][0]["text"])
@@ -331,7 +331,7 @@ try:
 finally:
     if sid:
         try:
-            rpc("tools/call", {"name": "acos_destroy", "arguments": {"session_id": sid}}, timeout=30.0)
+            rpc("tools/call", {"name": "raydo_destroy", "arguments": {"session_id": sid}}, timeout=30.0)
         except Exception:
             pass
     try:
@@ -348,4 +348,4 @@ finally:
     assert "fixtures/build/apps/" not in stderr_out, stderr_out
 PYEOF
 
-printf '[smoke-system-apps] PASS: installed prefix verified for all 4 system apps + acos & acos-mcp\n'
+printf '[smoke-system-apps] PASS: installed prefix verified for all 4 system apps + raydo & raydo-mcp\n'

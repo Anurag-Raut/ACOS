@@ -26,7 +26,7 @@ clone bionic $B/bionic linker libc/bionic libc/include
 clone libbase $B/system/libbase .
 clone core $B/system/core libutils libcutils liblog property_service
 # Service-client classes behind the tombstone table (ADR-0029 item 3). The
-# per-name decision in `acos-services/src/module.rs::TOMBSTONES` is made from
+# per-name decision in `raydo-services/src/module.rs::TOMBSTONES` is made from
 # these files, so re-run this after a re-decision.
 add base core/java/android/app core/java/android/content core/java/android/net \
   core/java/android/os core/java/android/view core/java/android/webkit \

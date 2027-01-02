@@ -1,0 +1,51 @@
+version: 1
+name: render-node-tiles
+description: >-
+  Twelve RenderNodes with one property each, drawn with Canvas.drawRenderNode
+  on the window: alpha, rotation, outline clip, shadow, blur, multiply, nested
+  node, colour filter, 3D rotation, clip. A change of only the nested node
+  shows. The pictures were compared with the API 34 emulator.
+app: fixtures/build/apps/render-node-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+  - input
+  - screenshot
+expectation: pass
+budgets:
+  memory_mib: 1024
+  wall_ms: 90000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.rendernode/.MenuActivity
+      clear_state: true
+  - tap: {selector: {text: {exact: "Tiles"}}}
+  - wait_for: {selector: {text: {contains: "Change"}}, timeout_ms: 10000}
+  - capture: {name: tiles, format: png, fresh: true}
+  - assert_region: {x: 5, y: 270, w: 340, h: 340, hash: "1ebe4b5d94cb028f069df1410a07015dbdf8a8fb1e5b88cf6b34219b3dc16666"}
+  - assert_region: {x: 350, y: 270, w: 340, h: 340, hash: "f759158d9d78c2d9f0f3da6d98ddea15817585d948b8fe994c0389bfcb6c5c66"}
+  - assert_region: {x: 695, y: 270, w: 340, h: 340, hash: "cc6f1075976253a1a932434b1911333a63d632bfed246450fdbeeaff2dc8fedd"}
+  - assert_region: {x: 5, y: 615, w: 340, h: 340, hash: "86e8dd17e0b03aff3624914af9538a961b05315dacaf473cb24f2921cb5c2435"}
+  - assert_region: {x: 350, y: 615, w: 340, h: 340, hash: "a1b2c5395bfa5b33452a63a8135edda7dd1a6a557047871d3849d62044ccab94"}
+  - assert_region: {x: 695, y: 615, w: 340, h: 340, hash: "153298aea1e4262d75ed5f71d2d2ab778748252575780e3726e245607ad6393a"}
+  - assert_region: {x: 5, y: 960, w: 340, h: 340, hash: "ca96ab49a2de9e2098de69a3b32a7f0830389acf0a16ea1bcd594baf6ec957c7"}
+  - assert_region: {x: 350, y: 960, w: 340, h: 340, hash: "7b183899ee27ddfc1c2888176a54eb5539b1561db266f92baf9d33b6bed871f3"}
+  - assert_region: {x: 695, y: 960, w: 340, h: 340, hash: "924a951f9dd399aa3c0e758ec3a1bf90d9b83c673ba7b5d73afab573a2969957"}
+  - assert_region: {x: 5, y: 1305, w: 340, h: 340, hash: "fe3dd16a8ecd0db59d571ea40cf31643966b46035143ef831568a540a2e64a06"}
+  - assert_region: {x: 350, y: 1305, w: 340, h: 340, hash: "fef62ba96b7d1e30b77182e33062764f326fd7ea6c0703805c48fbb3224c09fc"}
+  - assert_region: {x: 695, y: 1305, w: 340, h: 340, hash: "7e979302567d3046c57c5e6f685147f359f13988989fd89993fdc129ee68bb87"}
+  - tap: {selector: {text: {exact: "Change"}}}
+  - wait_for: {selector: {text: {contains: "Changed 1"}}, timeout_ms: 10000}
+  - capture: {name: changed, format: png, fresh: true}
+  - assert_region: {x: 350, y: 960, w: 340, h: 340, hash: "7f1c711717ad321230a067fd2d770b899943810996f799c311dba920ea239668"}
+  - assert_no_crash: {}

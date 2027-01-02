@@ -1,0 +1,24 @@
+version: 1
+name: hot-reload-resources
+description: >-
+  A changed string and a changed layout are swapped. No class changes.
+app: fixtures/build/apps/hot-reload-base.apk
+engine: art
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 120000}
+steps:
+  - launch: {activity: dev.acos.fixtures.hotreload/.MainActivity, clear_state: true}
+  - tap: {selector: {id: tap}}
+  - tap: {selector: {id: tap}}
+  - type: {selector: {id: note}, text: "keep me"}
+  - assert_text: {selector: {id: taps}, text: {exact: "Static taps: 2"}}
+  - assert_text: {selector: {id: saved}, text: {exact: "Saved taps: 2, stored taps: 2"}}
+  - service_ctl: {module: app, op: reload, args: {apk: fixtures/build/apps/hot-reload-resources.apk}, expect: {mode: swapped, classes_changed: 0, resources_changed: 2, activity_recreated: true}}
+  - assert_text: {selector: {id: title}, text: {exact: "Title two"}}
+  - assert_visible: {selector: {text: {exact: "New layout row"}}}
+  # The static field proves the same process, the other values the kept screen state.
+  - assert_text: {selector: {id: taps}, text: {exact: "Static taps: 2"}}
+  - assert_text: {selector: {id: saved}, text: {exact: "Saved taps: 2, stored taps: 2"}}
+  - assert_text: {selector: {id: note}, text: {exact: "keep me"}}

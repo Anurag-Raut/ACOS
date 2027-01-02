@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
 """MPROC1 step 2 driver: the intent capture target + a scripted activity result.
 
-Drives one real `acos-art launch` interactive session (line-JSON on stdin/stdout):
+Drives one real `raydo-art launch` interactive session (line-JSON on stdin/stdout):
 reads the ready line, asks the session control op for the newest capture
 (`ctl intents last`), scripts the answer a photo picker would give
 (`ctl intents result`), then reads the guest's own logd entries for the
-`ACOSPROBE` lines. Every printed fact is a reply from the session; nothing is
+`RAYDOPROBE` lines. Every printed fact is a reply from the session; nothing is
 inferred.
 
-    python3 tools/probes/mproc1-intent-drive.py <acos-art> <apk> <out-dir>
+    python3 tools/probes/mproc1-intent-drive.py <raydo-art> <apk> <out-dir>
 
 Run it inside the shared ART lock like any other ART run:
 
     tools/art-runtime/run-exclusive.sh --task MPROC1 -- \
         tools/guard/guarded.sh --mem 8G --time 420 -- \
-        python3 tools/probes/mproc1-intent-drive.py .cache/<track>-target/debug/acos-art \
+        python3 tools/probes/mproc1-intent-drive.py .cache/<track>-target/debug/raydo-art \
         fixtures/build/apps/intent-probe.apk .cache/<track>/out/step2
 """
 
@@ -26,8 +26,8 @@ import time
 
 art, apk, out = sys.argv[1], sys.argv[2], sys.argv[3]
 env = dict(os.environ)
-env["ACOSLAUNCH_INTERACTIVE"] = "1"
-env.pop("ACOS_HOME", None)
+env["RAYDOLAUNCH_INTERACTIVE"] = "1"
+env.pop("RAYDO_HOME", None)
 os.makedirs(out, exist_ok=True)
 proc = subprocess.Popen(
     [art, "launch", "--apk", apk, "--until", "activity-resumed", "--out", out],
@@ -69,9 +69,9 @@ result = send(
         "module": "intents",
         "op": "result",
         "args": {
-            "data": "content://com.acos.capture.images/pick.png",
+            "data": "content://com.raydo.capture.images/pick.png",
             "mime_type": "image/png",
-            "extras": {"dev.acos.capture.NOTE": "scripted picker"},
+            "extras": {"dev.raydo.capture.NOTE": "scripted picker"},
         },
     }
 ) or {}
@@ -83,7 +83,7 @@ time.sleep(1.0)
 logs = send({"cmd": "logs"}) or {}
 for entry in logs.get("entries", []):
     message = str(entry.get("message", ""))
-    if "ACOSPROBE" in message or "activity-result" in message:
+    if "RAYDOPROBE" in message or "activity-result" in message:
         print("LOG", entry.get("tag"), message[:220])
 
 send({"cmd": "close"})

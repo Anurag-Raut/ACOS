@@ -1,0 +1,35 @@
+version: 1
+name: render-node-edges
+description: >-
+  Blurred RenderNodes with the edge modes CLAMP, REPEAT, MIRROR and DECAL,
+  alone and inside colour filter, offset and blend effects, with and without a
+  clip. The CPU blur of Skia knows only DECAL; RenderEffectOverlay gives the
+  other modes. Compared with the API 34 emulator.
+app: fixtures/build/apps/render-node-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+  - input
+  - screenshot
+expectation: pass
+budgets:
+  memory_mib: 1024
+  wall_ms: 90000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.rendernode/.MenuActivity
+      clear_state: true
+  - tap: {selector: {text: {exact: "Edges"}}}
+  - capture: {name: edges, format: png, fresh: true}
+  - assert_region: {x: 0, y: 380, w: 1080, h: 1000, hash: "26c26469882f0f1e221190ab8f7e02d881f19ede71114ec31050519dab6a9412"}
+  - assert_no_crash: {}

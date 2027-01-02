@@ -20,6 +20,8 @@ capabilities:
   - ui.text
   - input
 services:
+  - id: network
+    profile: "off"
   - id: system.jobs
     profile: scripted
 expectation: fail

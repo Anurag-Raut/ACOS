@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """MPROC5c step 2 driver: the idle kill, for real.
 
-Drives one interactive `acos-art launch` session of `proc-a` with `proc-b`
+Drives one interactive `raydo-art launch` session of `proc-a` with `proc-b`
 installed beside it (`--extra-apk`) and a **short** idle-kill timeout, and
 proves from the session's own replies:
 
@@ -19,7 +19,7 @@ proves from the session's own replies:
 Every fact printed is a reply line from the session (or a log entry the guest /
 launcher produced); nothing is inferred.
 
-    python3 tools/probes/mproc5c-idle-kill-drive.py <acos-art> <proc-a.apk> <proc-b.apk> <out-dir> [idle_secs]
+    python3 tools/probes/mproc5c-idle-kill-drive.py <raydo-art> <proc-a.apk> <proc-b.apk> <out-dir> [idle_secs]
 """
 
 import json
@@ -32,9 +32,9 @@ import time
 art, apk_a, apk_b, out = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 idle_secs = int(sys.argv[5]) if len(sys.argv) > 5 else 3
 env = dict(os.environ)
-env["ACOSLAUNCH_INTERACTIVE"] = "1"
-env["ACOSLAUNCH_IDLE_KILL_SECS"] = str(idle_secs)
-env.pop("ACOS_HOME", None)
+env["RAYDOLAUNCH_INTERACTIVE"] = "1"
+env["RAYDOLAUNCH_IDLE_KILL_SECS"] = str(idle_secs)
+env.pop("RAYDO_HOME", None)
 os.makedirs(out, exist_ok=True)
 
 stderr_path = os.path.join(out, "launcher.stderr.log")
@@ -134,7 +134,7 @@ def probe_lines(kind):
     return [
         e.get("message", "")
         for e in entries
-        if isinstance(e, dict) and str(e.get("message", "")).startswith("ACOSPROBE " + kind)
+        if isinstance(e, dict) and str(e.get("message", "")).startswith("RAYDOPROBE " + kind)
     ]
 
 

@@ -1,0 +1,46 @@
+version: 1
+name: split-lab-archive
+description: >-
+  Run a multi-config .apks archive containing x86_64/arm64-v8a, xxhdpi/xhdpi,
+  and en/fr config splits plus a feature split; verify ACOS selects x86_64,
+  xxhdpi, and en for the 420 dpi English Session.
+app: fixtures/build/apps/split-lab/split-lab.apks
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+animations: off
+expectation: pass
+budgets:
+  memory_mib: 1536
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.splitlab/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: status_res}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: status_res}
+      text: {exact: "res=RES_FROM_SPLIT_OK density=DENSITY_XXHDPI_OK locale=LOCALE_EN_OK"}
+  - assert_text:
+      selector: {id: status_asset}
+      text: {exact: "asset=ASSET_FROM_SPLIT_OK"}
+  - assert_text:
+      selector: {id: status_jni}
+      text: {exact: "jni=JNI_OK_X86_64"}
+  - tap:
+      selector: {id: open_feature}
+  - wait_for:
+      selector: {text: {contains: "FEATURE_ACTIVITY_OK"}}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {text: {contains: "FEATURE_ACTIVITY_OK"}}
+      text: {contains: "res=FEATURE_RES_OK split=feature"}
+  - assert_no_crash: {}

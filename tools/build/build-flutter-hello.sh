@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Build the ACOS Flutter "hello" fixture (dev.acos.fixtures.flutterhello)
+# Build the Raydo Flutter "hello" fixture (dev.acos.fixtures.flutterhello)
 # without Gradle and without the 1.5 GB Flutter SDK.
 #
 # It uses the official Flutter engine artifacts for the pinned engine hash
@@ -30,9 +30,9 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
-if [ -z "${ACOS_GUARDED:-}" ]; then
+if [ -z "${RAYDO_GUARDED:-}" ]; then
     exec "$ROOT/tools/guard/guarded.sh" --mem 6G --time 1800 -- \
-        env ACOS_GUARDED=1 "$0" "$@"
+        env RAYDO_GUARDED=1 "$0" "$@"
 fi
 
 SDK="${ANDROID_HOME:-$HOME/Android/Sdk}"
@@ -207,7 +207,7 @@ rm -f "$OUT" "$WORK/aligned.apk"
 "$APKSIGNER" verify --print-certs "$OUT" | sed 's/^/    /'
 
 log "[$VARIANT] badging:"
-"$AAPT2" dump badging "$OUT" | sed 's/^/    /' | head -n 20
+"$AAPT2" dump badging "$OUT" | sed -n '1,20s/^/    /p'
 log "[$VARIANT] native libs + assets in APK:"
 unzip -l "$OUT" | grep -E "lib/.*\.so|assets/flutter_assets|classes.*\.dex" | awk '{print "    "$1" "$4}'
 log "[$VARIANT] -> $OUT ($(stat -c '%s' "$OUT") bytes)"

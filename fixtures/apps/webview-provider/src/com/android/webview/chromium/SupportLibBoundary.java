@@ -137,7 +137,7 @@ public final class SupportLibBoundary {
 
         protected UnsupportedOperationException unsupported(String name) {
             return new UnsupportedOperationException(
-                    "ACOS WebView support library boundary: unsupported method " + name);
+                    "Raydo WebView support library boundary: unsupported method " + name);
         }
     }
 
@@ -157,6 +157,8 @@ public final class SupportLibBoundary {
                 }
                 case "getWebkitToCompatConverter":
                     return new ConverterHandler();
+                case "getStatics":
+                    return new StaticsHandler();
                 default:
                     throw unsupported(name);
             }
@@ -204,6 +206,31 @@ public final class SupportLibBoundary {
                     return (WebViewClient) mCore.client();
                 case "getWebChromeClient":
                     return (WebChromeClient) mCore.chromeClient();
+                default:
+                    throw unsupported(name);
+            }
+        }
+    }
+
+    private static final class StaticsHandler extends BaseHandler {
+        @Override
+        protected Object handle(String name, Object[] args, Method method) {
+            switch (name) {
+                case "getSafeBrowsingPrivacyPolicyUrl":
+                    return Uri.parse("https://www.google.com/chrome/privacy/");
+                case "initSafeBrowsing":
+                case "setSafeBrowsingWhitelist":
+                case "setSafeBrowsingAllowlist": {
+                    Object cb = args.length > 1 ? args[1] : null;
+                    if (cb instanceof android.webkit.ValueCallback) {
+                        ((android.webkit.ValueCallback<Boolean>) cb).onReceiveValue(Boolean.FALSE);
+                    }
+                    return null;
+                }
+                case "isMultiProcessEnabled":
+                    return Boolean.TRUE;
+                case "getVariationsHeader":
+                    return "";
                 default:
                     throw unsupported(name);
             }

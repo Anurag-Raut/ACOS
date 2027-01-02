@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """S3PERF: per-launch readiness-path probe.
 
-Runs N sequential counter launches against one `acos serve` and records, per
+Runs N sequential counter launches against one `raydo serve` and records, per
 launch, the guest readiness marks (does the draw-skip path fire? with which
 reason?) plus the launch wall time. Sequential single-session launches keep
-ACOSLAUNCH_GUEST_STDOUT_FILE meaningful (the launcher recreates it per launch).
+RAYDOLAUNCH_GUEST_STDOUT_FILE meaningful (the launcher recreates it per launch).
 
-usage: probe.py --acos <binary> --out <json> --scratch <dir> [--n 10] [--mode strict]
+usage: probe.py --raydo <binary> --out <json> --scratch <dir> [--n 10] [--mode strict]
 """
 import argparse
 import json
@@ -20,8 +20,8 @@ MAIN_ROOT = Path(subprocess.check_output(
     ["bash", str(Path(__file__).resolve().parents[2] / "tools/dev/main-root.sh")], text=True).strip())
 
 HERE = Path(__file__).resolve().parent
-# Default: tools/bench/ -> the repo root. ACOS_PROBE_REPO overrides (a worktree run).
-REPO = Path(os.environ.get("ACOS_PROBE_REPO", str(HERE.parents[1]))).resolve()
+# Default: tools/bench/ -> the repo root. RAYDO_PROBE_REPO overrides (a worktree run).
+REPO = Path(os.environ.get("RAYDO_PROBE_REPO", str(HERE.parents[1]))).resolve()
 sys.path.insert(0, str(REPO / "tools/bench"))
 sys.path.insert(0, str(REPO / "tools/art-runtime"))
 
@@ -37,10 +37,10 @@ def marks(path):
     out = []
     try:
         for line in Path(path).read_text(errors="replace").splitlines():
-            if "ACOSLAUNCH MARK" in line:
+            if "RAYDOLAUNCH MARK" in line:
                 for k in MARK_KEYS:
                     if k in line:
-                        out.append(line.split("ACOSLAUNCH MARK", 1)[1].strip())
+                        out.append(line.split("RAYDOLAUNCH MARK", 1)[1].strip())
     except OSError:
         pass
     return out
@@ -83,7 +83,7 @@ def forced_redraw(row):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--acos", required=True)
+    ap.add_argument("--raydo", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--scratch", required=True)
     ap.add_argument("--n", type=int, default=10)
@@ -97,16 +97,16 @@ def main():
         shutil.rmtree(scratch)
     scratch.mkdir(parents=True)
     guest_out = scratch / "guest-stdout.log"
-    os.environ["ACOSLAUNCH_GUEST_STDOUT_FILE"] = str(guest_out)
+    os.environ["RAYDOLAUNCH_GUEST_STDOUT_FILE"] = str(guest_out)
 
     rows = []
-    serve = d2_warm.Serve(args.acos, scratch, max_sessions=2)
+    serve = d2_warm.Serve(args.raydo, scratch, max_sessions=2)
     try:
         d = serve.client()
         d.call("ping", {})
         for i in range(args.n + 1):  # rep 0 is the warm-up, discarded
             base = {"request_id": "s3perf-%d" % i, "session_id": "s_s3perf_%d" % i}
-            r = d.call("acos_launch", {"base": base, "apk": args.apk,
+            r = d.call("raydo_launch", {"base": base, "apk": args.apk,
                                        "settle": args.mode,
                                        "animations": "on"})
             env = r.get("envelope") or {}
@@ -127,14 +127,14 @@ def main():
             row["forced_redraw"] = forced_redraw(row)
             rows.append(row)
             print(json.dumps(row), flush=True)
-            d.call("acos_destroy", {"base": base})
+            d.call("raydo_destroy", {"base": base})
     finally:
         serve.close()
 
     measured = [r for r in rows if r["i"] > 0 and r["ok"]]
     w = sorted(r["wall_ms"] for r in measured)
     doc = {
-        "acos": args.acos,
+        "raydo": args.raydo,
         "mode": args.mode,
         "n": args.n,
         "rows": rows,

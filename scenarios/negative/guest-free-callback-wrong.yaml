@@ -1,0 +1,36 @@
+version: 1
+name: negative-guest-free-callback-wrong
+description: >-
+  NEGATIVE: the guest free callback runs exactly once; claiming it never ran
+  must fail with ASSERTION_FAILED.
+app: fixtures/build/apps/guest-free-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets:
+  memory_mib: 1024
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.guestfreeprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: free_status, text: {exact: "freed=1 bad=0 guest=1"}}
+      timeout_ms: 30000
+  - assert_log:
+      tag: AcosGuestFreeProbe
+      since_previous_step: false
+      patterns:
+        - '^ACOSPROBE guestfree freed=0 bad=0 guest=1$'

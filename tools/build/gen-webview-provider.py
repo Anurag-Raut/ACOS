@@ -68,10 +68,22 @@ STUB_CLASSES = {
     "android/webkit/WebViewFactoryProvider": "interface",
     "android/webkit/WebViewProvider": "interface",
     "android/webkit/WebViewDelegate": "class",
-    "android/webkit/PacProcessor": "class",
+    "android/webkit/PacProcessor": "interface",
     "android/webkit/TokenBindingService": "class",
     "android/webkit/WebViewFactory": "class",
     "android/webkit/WebView": "class",
+}
+
+# Methods of hidden-API types the provider implements; these interfaces are
+# not called by the framework, so METHODS.md does not list them.
+STUB_METHODS = {
+    "android/webkit/PacProcessor": [
+        ("setProxyScript", ["Ljava/lang/String;"], "Z"),
+        ("findProxyForUrl", ["Ljava/lang/String;"], "Ljava/lang/String;"),
+        ("release", [], "V"),
+        ("setNetwork", ["Landroid/net/Network;"], "V"),
+        ("getNetwork", [], "Landroid/net/Network;"),
+    ],
 }
 
 # Nested types the provider references by descriptor; declared inside the stub
@@ -216,6 +228,17 @@ SYSTEM_API_STUBS = {
     public abstract void retainIconForPageUrl(String url);
     public abstract void releaseIconForPageUrl(String url);
 }""",
+    "HttpAuthHandler": """public class HttpAuthHandler extends android.os.Handler {
+    public HttpAuthHandler() {}
+    public boolean useHttpAuthUsernamePassword() { return false; }
+    public void cancel() {}
+    public void proceed(String username, String password) {}
+}""",
+    "SslErrorHandler": """public class SslErrorHandler extends android.os.Handler {
+    public SslErrorHandler() {}
+    public void proceed() {}
+    public void cancel() {}
+}""",
 }
 
 
@@ -329,7 +352,7 @@ def provider_source(name: str, iface: str, methods, implemented, members="") -> 
             desc = f"({''.join(args)}){ret}"
             body = (
                 "        throw new UnsupportedOperationException(\n"
-                f'                "ACOS WebView provider: unsupported method '
+                f'                "Raydo WebView provider: unsupported method '
                 f'{short_iface}.{method_name}{desc}");'
             )
         lines.append(
@@ -383,7 +406,7 @@ def settings_source(methods, implemented, members="") -> str:
                 "    @Override\n"
                 f"    public {ret} {name}({params}) {{\n"
                 "        throw new UnsupportedOperationException(\n"
-                '                "ACOS WebView provider: unsupported method WebSettings: '
+                '                "Raydo WebView provider: unsupported method WebSettings: '
                 f'{desc}; WIRE v1 has no message for it (see '
                 'results/handoff/WV5a/WIRE-ADDITIONS.md)");\n'
                 "    }"
@@ -392,6 +415,18 @@ def settings_source(methods, implemented, members="") -> str:
             lines.append(
                 f"    @Override\n    public {ret} {name}({params}) {{\n{body}\n    }}"
             )
+    for name, args, ret, body in (
+        ("setPluginsEnabled", ["boolean"], "void", "        mCore.setPluginsEnabled(p0);"),
+        ("getPluginsEnabled", [], "boolean", "        return mCore.getPluginsEnabled();"),
+        ("setForceDark", ["int"], "void", "        mCore.setForceDark(p0);"),
+        ("getForceDark", [], "int", "        return mCore.getForceDark();"),
+        ("setAlgorithmicDarkeningAllowed", ["boolean"], "void",
+         "        mCore.setAlgorithmicDarkeningAllowed(p0);"),
+        ("isAlgorithmicDarkeningAllowed", [], "boolean",
+         "        return mCore.isAlgorithmicDarkeningAllowed();"),
+    ):
+        params = ", ".join(f"{a} p{i}" for i, a in enumerate(args))
+        lines.append(f"    public {ret} {name}({params}) {{\n{body}\n    }}")
     lines.append("}")
     return "\n".join(lines) + "\n"
 
@@ -399,7 +434,7 @@ def settings_source(methods, implemented, members="") -> str:
 def ws_reject(setter: str, detail: str, indent: str = "        ") -> str:
     return (
         f'{indent}throw new UnsupportedOperationException(\n'
-        f'{indent}        "ACOS WebView provider: WebSettings.{setter}(" + p0 '
+        f'{indent}        "Raydo WebView provider: WebSettings.{setter}(" + p0 '
         f'+ ") cannot be honoured: {detail}");'
     )
 
@@ -416,337 +451,17 @@ def ws_store_bool(setter: str, field: str, accept: bool, detail: str) -> str:
 
 def websettings_spec() -> tuple[dict[str, str], str]:
     impl: dict[str, str] = {}
-    fields: list[str] = []
-
-    def fwd(setter_key: str, setter_method: str, getter_key: str, getter_method: str) -> None:
-        impl[setter_key] = f"        mCore.{setter_method}(p0);"
-        impl[getter_key] = f"        return mCore.{getter_method}();"
-
-    def polarity(
-        setter_key: str,
-        setter_name: str,
-        getter_key: str,
-        getter_name: str,
-        field: str,
-        accept: bool,
-        detail: str,
-    ) -> None:
-        fields.append(f"    private volatile boolean {field} = {'true' if accept else 'false'};")
-        impl[setter_key] = ws_store_bool(setter_name, field, accept, detail)
-        if getter_key:
-            impl[getter_key] = f"        return this.{field};"
-
-    def always_reject(setter_key: str, setter_name: str, detail: str) -> None:
-        impl[setter_key] = ws_reject(setter_name, detail)
-
-    fwd(
-        "setJavaScriptEnabled(boolean)",
-        "setJavascriptEnabled",
-        "getJavaScriptEnabled()",
-        "javascriptEnabled",
-    )
-    fwd(
-        "setUserAgentString(java.lang.String)",
-        "setUserAgent",
-        "getUserAgentString()",
-        "userAgent",
-    )
-    fwd("setCacheMode(int)", "setCacheMode", "getCacheMode()", "cacheMode")
-    impl["setCacheMode(int)"] = (
-        "        if (p0 != -1 && p0 != 2) {\n"
-        + ws_reject(
-            "setCacheMode",
-            "only LOAD_DEFAULT (-1) and LOAD_NO_CACHE (2) map to the engine",
-            "            ",
-        )
-        + "\n        }\n        mCore.setCacheMode(p0);"
-    )
-    fwd(
-        "setLoadsImagesAutomatically(boolean)",
-        "setLoadsImagesAutomatically",
-        "getLoadsImagesAutomatically()",
-        "loadsImagesAutomatically",
-    )
-    fwd(
-        "setBlockNetworkImage(boolean)",
-        "setBlockNetworkImage",
-        "getBlockNetworkImage()",
-        "blockNetworkImage",
-    )
-    fwd(
-        "setBlockNetworkLoads(boolean)",
-        "setBlockNetworkLoads",
-        "getBlockNetworkLoads()",
-        "blockNetworkLoads",
-    )
-    fwd(
-        "setUseWideViewPort(boolean)",
-        "setUseWideViewPort",
-        "getUseWideViewPort()",
-        "useWideViewPort",
-    )
-    fwd(
-        "setLoadWithOverviewMode(boolean)",
-        "setLoadWithOverviewMode",
-        "getLoadWithOverviewMode()",
-        "loadWithOverviewMode",
-    )
-    fwd("setTextZoom(int)", "setTextZoom", "getTextZoom()", "textZoom")
-    impl["setTextZoom(int)"] = (
-        "        if (p0 <= 0) {\n"
-        + ws_reject("setTextZoom", "text zoom must be a positive percentage", "            ")
-        + "\n        }\n        mCore.setTextZoom(p0);"
-    )
-
-    for setter_key, setter_name, getter_key, getter_name, core_set, core_get in [
-        (
-            "setStandardFontFamily(java.lang.String)",
-            "setStandardFontFamily",
-            "getStandardFontFamily()",
-            "standardFontFamily",
-            "setStandardFontFamily",
-            "standardFontFamily",
-        ),
-        (
-            "setFixedFontFamily(java.lang.String)",
-            "setFixedFontFamily",
-            "getFixedFontFamily()",
-            "fixedFontFamily",
-            "setFixedFontFamily",
-            "fixedFontFamily",
-        ),
-        (
-            "setSansSerifFontFamily(java.lang.String)",
-            "setSansSerifFontFamily",
-            "getSansSerifFontFamily()",
-            "sansSerifFontFamily",
-            "setSansSerifFontFamily",
-            "sansSerifFontFamily",
-        ),
-        (
-            "setSerifFontFamily(java.lang.String)",
-            "setSerifFontFamily",
-            "getSerifFontFamily()",
-            "serifFontFamily",
-            "setSerifFontFamily",
-            "serifFontFamily",
-        ),
-        (
-            "setCursiveFontFamily(java.lang.String)",
-            "setCursiveFontFamily",
-            "getCursiveFontFamily()",
-            "cursiveFontFamily",
-            "setCursiveFontFamily",
-            "cursiveFontFamily",
-        ),
-        (
-            "setFantasyFontFamily(java.lang.String)",
-            "setFantasyFontFamily",
-            "getFantasyFontFamily()",
-            "fantasyFontFamily",
-            "setFantasyFontFamily",
-            "fantasyFontFamily",
-        ),
-    ]:
-        impl[setter_key] = f"        mCore.{core_set}(p0);"
-        impl[getter_key] = f"        return mCore.{core_get}();"
-    impl["setDefaultFontSize(int)"] = "        mCore.setDefaultFontSize(p0);"
-    impl["getDefaultFontSize()"] = "        return mCore.defaultFontSize();"
-    impl["setDefaultFixedFontSize(int)"] = "        mCore.setDefaultFixedFontSize(p0);"
-    impl["getDefaultFixedFontSize()"] = "        return mCore.defaultFixedFontSize();"
-
-    fwd(
-        "setSupportZoom(boolean)",
-        "setSupportZoom",
-        "supportZoom()",
-        "supportZoom",
-    )
-    polarity(
-        "setMediaPlaybackRequiresUserGesture(boolean)",
-        "setMediaPlaybackRequiresUserGesture",
-        "getMediaPlaybackRequiresUserGesture()",
-        "getMediaPlaybackRequiresUserGesture",
-        "mMediaPlaybackRequiresUserGesture",
-        True,
-        "the pinned engine has no per-view autoplay policy and always requires a user gesture",
-    )
-    impl["setBuiltInZoomControls(boolean)"] = "        mCore.setBuiltInZoomControls(p0);"
-    impl["getBuiltInZoomControls()"] = "        return mCore.builtInZoomControls();"
-    impl["setDisplayZoomControls(boolean)"] = "        mCore.setDisplayZoomControls(p0);"
-    impl["getDisplayZoomControls()"] = "        return mCore.displayZoomControls();"
-    fwd(
-        "setAllowFileAccess(boolean)",
-        "setAllowFileAccess",
-        "getAllowFileAccess()",
-        "allowFileAccess",
-    )
-    polarity(
-        "setAllowContentAccess(boolean)",
-        "setAllowContentAccess",
-        "getAllowContentAccess()",
-        "getAllowContentAccess",
-        "mAllowContentAccess",
-        False,
-        "content:// URLs are not served",
-    )
-    fwd(
-        "setSupportMultipleWindows(boolean)",
-        "setSupportMultipleWindows",
-        "supportMultipleWindows()",
-        "supportMultipleWindows",
-    )
-    polarity(
-        "setAllowUniversalAccessFromFileURLs(boolean)",
-        "setAllowUniversalAccessFromFileURLs",
-        "getAllowUniversalAccessFromFileURLs()",
-        "getAllowUniversalAccessFromFileURLs",
-        "mAllowUniversalAccessFromFileURLs",
-        False,
-        "file-URL universal access is not served",
-    )
-    fwd(
-        "setAllowFileAccessFromFileURLs(boolean)",
-        "setAllowFileAccessFromFileURLs",
-        "getAllowFileAccessFromFileURLs()",
-        "fileAccessFromFileURLs",
-    )
-    polarity(
-        "setDatabaseEnabled(boolean)",
-        "setDatabaseEnabled",
-        "getDatabaseEnabled()",
-        "getDatabaseEnabled",
-        "mDatabaseEnabled",
-        False,
-        "the pinned engine has no WebSQL database storage",
-    )
-    impl["setDomStorageEnabled(boolean)"] = "        mCore.setDomStorageEnabled(p0);"
-    impl["getDomStorageEnabled()"] = "        return mCore.domStorageEnabled();"
-    impl["setGeolocationEnabled(boolean)"] = (
-        "        if (p0) {\n"
-        + ws_reject(
-            "setGeolocationEnabled",
-            "WebView geolocation is not implemented",
-            "            ",
-        )
-        + "\n        }"
-    )
-    fwd(
-        "setJavaScriptCanOpenWindowsAutomatically(boolean)",
-        "setJavaScriptCanOpenWindowsAutomatically",
-        "getJavaScriptCanOpenWindowsAutomatically()",
-        "javaScriptCanOpenWindowsAutomatically",
-    )
-    polarity(
-        "setSafeBrowsingEnabled(boolean)",
-        "setSafeBrowsingEnabled",
-        "getSafeBrowsingEnabled()",
-        "getSafeBrowsingEnabled",
-        "mSafeBrowsingEnabled",
-        False,
-        "the pinned engine has no Safe Browsing integration",
-    )
-
-    always_reject(
-        "setMinimumFontSize(int)",
-        "setMinimumFontSize",
-        "the pinned engine has no per-view minimum font size control",
-    )
-    always_reject(
-        "setMinimumLogicalFontSize(int)",
-        "setMinimumLogicalFontSize",
-        "the pinned engine has no per-view minimum logical font size control",
-    )
-    always_reject(
-        "setDefaultTextEncodingName(java.lang.String)",
-        "setDefaultTextEncodingName",
-        "the pinned engine has no per-view default charset control",
-    )
-    impl["setLayoutAlgorithm(android.webkit.WebSettings.LayoutAlgorithm)"] = (
-        "        if (p0 != android.webkit.WebSettings.LayoutAlgorithm.NORMAL) {\n"
-        + ws_reject(
-            "setLayoutAlgorithm",
-            "modern Blink has no equivalent layout algorithm; only NORMAL is accepted",
-            "            ",
-        )
-        + "\n        }\n        this.mLayoutAlgorithm = p0;"
-    )
-    impl["setMixedContentMode(int)"] = (
-        "        if (p0 != android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW && p0 != android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW && p0 != android.webkit.WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE) {\n"
-        + ws_reject(
-            "setMixedContentMode",
-            "only MIXED_CONTENT_ALWAYS_ALLOW (0), MIXED_CONTENT_NEVER_ALLOW (1) and MIXED_CONTENT_COMPATIBILITY_MODE (2) are supported",
-            "            ",
-        )
-        + "\n        }\n        mCore.setMixedContentMode(p0);"
-    )
-    impl["getMixedContentMode()"] = "        return mCore.mixedContentMode();"
-    fields.extend(
-        [
-            "    private volatile boolean mEnableSmoothTransition = false;",
-            "    private volatile boolean mSaveFormData = false;",
-            "    private volatile boolean mSavePassword = true;",
-            "    private volatile boolean mLightTouchEnabled = false;",
-            "    private volatile android.webkit.WebSettings.LayoutAlgorithm mLayoutAlgorithm =",
-            "            android.webkit.WebSettings.LayoutAlgorithm.NORMAL;",
-            "    private volatile int mMinimumFontSize = 0;",
-            "    private volatile int mMinimumLogicalFontSize = 0;",
-            "    private volatile android.webkit.WebSettings.PluginState mPluginState =",
-            "            android.webkit.WebSettings.PluginState.OFF;",
-            '    private volatile String mDatabasePath = "";',
-            '    private volatile String mGeolocationDatabasePath = "";',
-            '    private volatile String mDefaultTextEncodingName = "windows-1252";',
-            "    private volatile android.webkit.WebSettings.RenderPriority mRenderPriority =",
-            "            android.webkit.WebSettings.RenderPriority.NORMAL;",
-            "    private volatile int mDisabledActionModeMenuItems = 0;",
-            "    private volatile android.webkit.WebSettings.ZoomDensity mDefaultZoom =",
-            "            android.webkit.WebSettings.ZoomDensity.MEDIUM;",
-        ]
-    )
-    impl["setNeedInitialFocus(boolean)"] = (
-        "        if (!p0) {\n"
-        + ws_reject(
-            "setNeedInitialFocus",
-            "the provider always focuses the page node on requestFocus",
-            "            ",
-        )
-        + "\n        }"
-    )
-    polarity(
-        "setOffscreenPreRaster(boolean)",
-        "setOffscreenPreRaster",
-        "getOffscreenPreRaster()",
-        "getOffscreenPreRaster",
-        "mOffscreenPreRaster",
-        False,
-        "offscreen pre-raster is not implemented; only false is accepted",
-    )
-    impl.update(
-        {
-            "setEnableSmoothTransition(boolean)": "        this.mEnableSmoothTransition = p0;",
-            "enableSmoothTransition()": "        return this.mEnableSmoothTransition;",
-            "setSaveFormData(boolean)": "        this.mSaveFormData = p0;",
-            "getSaveFormData()": "        return this.mSaveFormData;",
-            "setSavePassword(boolean)": "        this.mSavePassword = p0;",
-            "getSavePassword()": "        return this.mSavePassword;",
-            "setDefaultZoom(android.webkit.WebSettings.ZoomDensity)": "        this.mDefaultZoom = p0;",
-            "getDefaultZoom()": "        return this.mDefaultZoom;",
-            "setLightTouchEnabled(boolean)": "        this.mLightTouchEnabled = p0;",
-            "getLightTouchEnabled()": "        return this.mLightTouchEnabled;",
-            "getLayoutAlgorithm()": "        return this.mLayoutAlgorithm;",
-            "getMinimumFontSize()": "        return this.mMinimumFontSize;",
-            "getMinimumLogicalFontSize()": "        return this.mMinimumLogicalFontSize;",
-            "setPluginState(android.webkit.WebSettings.PluginState)": "        this.mPluginState = p0;",
-            "getPluginState()": "        return this.mPluginState;",
-            "setDatabasePath(java.lang.String)": "        this.mDatabasePath = p0;",
-            "getDatabasePath()": "        return this.mDatabasePath;",
-            "setGeolocationDatabasePath(java.lang.String)": "        this.mGeolocationDatabasePath = p0;",
-            "getDefaultTextEncodingName()": "        return this.mDefaultTextEncodingName;",
-            "setRenderPriority(android.webkit.WebSettings.RenderPriority)": "        this.mRenderPriority = p0;",
-            "setDisabledActionModeMenuItems(int)": "        this.mDisabledActionModeMenuItems = p0;",
-            "getDisabledActionModeMenuItems()": "        return this.mDisabledActionModeMenuItems;",
-        }
-    )
-    return impl, "\n".join(fields)
+    for name, args, ret in parse_websettings():
+        method = name[0].lower() + name[1:]
+        if name.startswith("set"):
+            if len(args) != 1 or ret != "void":
+                raise SystemExit(f"unexpected WebSettings setter shape: {name}")
+            impl[f"{name}({','.join(args)})"] = f"        mCore.{method}(p0);"
+        else:
+            if args or ret == "void":
+                raise SystemExit(f"unexpected WebSettings getter shape: {name}")
+            impl[f"{name}()"] = f"        return mCore.{method}();"
+    return impl, ""
 
 
 def write(path: str, text: str, check: bool) -> bool:
@@ -781,7 +496,9 @@ def main() -> int:
         for listed, lmethods in methods.items():
             if listed.startswith(binary + "$"):
                 nested_of[listed.split("$", 1)[1]] = lmethods
-        src = stub_source(binary, kind, methods.get(binary, []), nested)
+        src = stub_source(
+            binary, kind, methods.get(binary, []) + STUB_METHODS.get(binary, []), nested
+        )
         if binary == "android/webkit/WebView":
             src = src.replace(
                 "    public class WebViewTransport {}",
@@ -921,7 +638,7 @@ def main() -> int:
             "performLongClick()":
                 "        return mProvider.core().performLongClick();",
             "requestChildRectangleOnScreen(Landroid/view/View;Landroid/graphics/Rect;Z)":
-                "        return false;",
+                "        return mProvider.core().requestChildRectangleOnScreen(p0, p1, p2);",
             "autofill(Landroid/util/SparseArray;)":
                 "        // The provider offers no page fields to autofill.",
             "isVisibleToUserForAutofill(I)": "        return true;",
@@ -1063,10 +780,8 @@ def main() -> int:
             "onPause()": "        mCore.setPaused(true);",
             "onResume()": "        mCore.setPaused(false);",
             "isPaused()": "        return mCore.paused();",
-            # The engine cannot stop the timers of a visible page.
-            "pauseTimers()": "        android.util.Log.w(WebViewChromiumCore.TAG,\n"
-                "                \"pauseTimers: ACOS keeps the page timers running\");",
-            "resumeTimers()": "        // `pauseTimers` stops nothing, so there is nothing to start.",
+            "pauseTimers()": "        mCore.pauseTimers();",
+            "resumeTimers()": "        mCore.resumeTimers();",
             "isPrivateBrowsingEnabled()": "        return mCore.privateBrowsing();",
             "getTextClassifier()": "        return mTextClassifier != null ? mTextClassifier\n"
                 "                : mCore.webView().getContext()\n"
@@ -1080,28 +795,21 @@ def main() -> int:
             "getRendererPriorityWaivedWhenNotVisible()":
                 "        return mPriorityWaivedWhenHidden;",
             "setWebViewRenderProcessClient(Ljava/util/concurrent/Executor;Landroid/webkit/WebViewRenderProcessClient;)":
-                "        mRenderProcessClient = p1;",
-            "getWebViewRenderProcessClient()": "        return mRenderProcessClient;",
-            "getWebViewRenderProcess()":
-                # `false` is Android's answer for a renderer that cannot be ended.
-                "        return new WebViewRenderProcess() {\n"
-                "            @Override\n"
-                "            public boolean terminate() {\n"
-                "                return false;\n"
-                "            }\n"
-                "        };",
+                "        mCore.setRenderProcessClient(p0, p1);",
+            "getWebViewRenderProcessClient()":
+                "        return mCore.renderProcessClient();",
+            "getWebViewRenderProcess()": "        return mCore.renderProcess();",
             "setHttpAuthUsernamePassword(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)":
                 "        WebViewDatabase.getInstance(mCore.webView().getContext())\n"
                 "                .setHttpAuthUsernamePassword(p0, p1, p2, p3);",
             "getHttpAuthUsernamePassword(Ljava/lang/String;Ljava/lang/String;)":
                 "        return WebViewDatabase.getInstance(mCore.webView().getContext())\n"
                 "                .getHttpAuthUsernamePassword(p0, p1);",
-            # The engine reports no icons, and Android answers null without one.
-            "getFavicon()": "        return null;",
-            "getTouchIconUrl()": "        return null;",
+            "getFavicon()": "        return mCore.favicon();",
+            "getTouchIconUrl()": "        return mCore.touchIconUrl();",
             # Android's own provider does nothing in the methods below.
             "clearFormData()": "",
-            "clearSslPreferences()": "",
+            "clearSslPreferences()": "        mCore.clearSslPreferences();",
             "freeMemory()": "",
             "invokeZoomPicker()": "",
             "savePassword(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)": "",
@@ -1112,7 +820,7 @@ def main() -> int:
             "overlayHorizontalScrollbar()": "        return true;",
             "overlayVerticalScrollbar()": "        return false;",
             "getVisibleTitleHeight()": "        return 0;",
-            "getZoomControls()": "        return null;",
+            "getZoomControls()": "        return mCore.zoomControls();",
             "savePicture(Landroid/os/Bundle;Ljava/io/File;)": "        return false;",
             "restorePicture(Landroid/os/Bundle;Ljava/io/File;)": "        return false;",
             "dumpViewHierarchyWithProperties(Ljava/io/BufferedWriter;I)": "",
@@ -1128,6 +836,8 @@ def main() -> int:
                 "        mCore.addJavascriptInterface(p0, p1);",
             "removeJavascriptInterface(Ljava/lang/String;)":
                 "        mCore.removeJavascriptInterface(p0);",
+            "createPrintDocumentAdapter(Ljava/lang/String;)":
+                "        return mCore.createPrintDocumentAdapter(p0);",
             "createWebMessageChannel()":
                 "        return mCore.createWebMessageChannel();",
             "postMessageToMainFrame(Landroid/webkit/WebMessage;Landroid/net/Uri;)":
@@ -1137,7 +847,7 @@ def main() -> int:
             "destroy()": "        mCore.destroy();",
             "setWebViewClient(Landroid/webkit/WebViewClient;)":
                 "        mCore.setWebViewClient(p0);",
-            "getWebViewClient()": "        return mCore.client();",
+            "getWebViewClient()": "        return mCore.visibleClient();",
             "getUrl()": "        return mCore.currentUrl();",
             "getProgress()": "        return mCore.currentProgress();",
             "setNetworkAvailable(Z)": "        mCore.setNetworkAvailable(p0);",
@@ -1171,9 +881,14 @@ def main() -> int:
         {
             "createWebView(Landroid/webkit/WebView;Landroid/webkit/WebView$PrivateAccess;)":
                 "        WebViewChromiumCore core = new WebViewChromiumCore(transport(p0));\n"
+                "        core.setGeolocationPermissions(mGeolocation);\n"
+                "        core.setServiceWorkerController(serviceWorkerController());\n"
                 "        core.attach(p0, p1);\n"
                 "        return new WebViewChromium(core);",
             "getCookieManager()": "        return cookieManager();",
+            "createPacProcessor()": "        return new AcosPacProcessor();",
+            "getPacProcessor()": "        return pacProcessor();",
+            "getTracingController()": "        return mTracingController;",
             "getServiceWorkerController()": "        return serviceWorkerController();",
             "getStatics()": "        return statics();",
             "getWebStorage()": "        return mWebStorage;",
@@ -1184,14 +899,17 @@ def main() -> int:
                 "        return WebViewChromiumCore.class.getClassLoader();",
         },
         members=(
-            "    static final String TAG = \"ACOSWvProvider\";\n"
-            "    /** WIRE.md §0: the session socket ACOS bind-mounts into the guest. */\n"
-            "    static final String SOCKET_PATH = \"/run/acos/webview.sock\";\n"
+            "    static final String TAG = \"RAYDOWvProvider\";\n"
+            "    /** WIRE.md §0: the session socket Raydo bind-mounts into the guest. */\n"
+            "    static final String SOCKET_PATH = \"/run/raydo/webview.sock\";\n"
             "    private final android.webkit.WebViewDelegate mDelegate;\n"
             "    private AcosWebViewTransport.Transport mTransport;\n"
             "    private AcosCookieManager mCookieManager;\n"
             "    private AcosServiceWorkerController mServiceWorkerController;\n"
             "    private AcosStatics mStatics;\n"
+            "    private AcosPacProcessor mPacProcessor;\n"
+            "    private final AcosTracingController mTracingController =\n"
+            "            new AcosTracingController();\n"
             "    private final AcosWebViewDatabase mDatabase = new AcosWebViewDatabase();\n"
             "    private final AcosWebStorage mWebStorage = new AcosWebStorage();\n"
             "    private final AcosGeolocationPermissions mGeolocation =\n"
@@ -1207,7 +925,12 @@ def main() -> int:
             "     */\n"
             "    synchronized AcosWebViewTransport.Transport transport(android.webkit.WebView view) {\n"
             "        if (mTransport == null) {\n"
-            "            mTransport = AcosSessionSocket.open(SOCKET_PATH);\n"
+            "            String suffix = null;\n"
+            "            try {\n"
+            "                suffix = mDelegate.getDataDirectorySuffix();\n"
+            "            } catch (Throwable ignored) {\n"
+            "            }\n"
+            "            mTransport = AcosSessionSocket.open(SOCKET_PATH, suffix);\n"
             "        }\n"
             "        return mTransport;\n"
             "    }\n\n"
@@ -1222,6 +945,12 @@ def main() -> int:
             "            mServiceWorkerController = new AcosServiceWorkerController();\n"
             "        }\n"
             "        return mServiceWorkerController;\n"
+            "    }\n\n"
+            "    synchronized AcosPacProcessor pacProcessor() {\n"
+            "        if (mPacProcessor == null || mPacProcessor.isReleased()) {\n"
+            "            mPacProcessor = new AcosPacProcessor();\n"
+            "        }\n"
+            "        return mPacProcessor;\n"
             "    }\n\n"
             "    synchronized AcosStatics statics() {\n"
             "        if (mStatics == null) {\n"

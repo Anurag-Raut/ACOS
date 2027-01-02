@@ -18,6 +18,7 @@ SCRIPT = Path(__file__).resolve().parent / "run-app-set.py"
 spec = importlib.util.spec_from_file_location("run_app_set", SCRIPT)
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
+mod.WEBVIEW_PAINT_WAIT_SECS = 0.0
 
 
 def settled(result, width=200, height=300):
@@ -137,7 +138,7 @@ class CompatClassificationTest(unittest.TestCase):
         bounds = "[0,0][10,10]"
         target = {"class": "android.view.View", "bounds": bounds,
                   "visible": True, "clickable": True}
-        # ACOS never matches these two, so they must not shift or add an index.
+        # Raydo never matches these two, so they must not shift or add an index.
         hidden = dict(target, visible=False, clickable=False)
         occluded = dict(target, occluded=True, clickable=False)
         self.assertEqual(mod.clickable_targets([hidden, occluded, target]),
@@ -204,7 +205,7 @@ class CompatClassificationTest(unittest.TestCase):
     def test_early_bad_outcome_destroys_kept_session(self):
         calls = []
 
-        def fake_run_cli(acos, args, env, timeout):
+        def fake_run_cli(raydo, args, env, timeout):
             calls.append(list(args))
             if args[0] == "inspect":
                 return 0, {"ok": True, "status": "pass", "result": {}}, "", False
@@ -216,7 +217,7 @@ class CompatClassificationTest(unittest.TestCase):
 
         entry = {"name": "x", "framework": "androidx"}
         with mock.patch.object(mod, "run_cli", side_effect=fake_run_cli):
-            result, code, _ = mod.run_app("acos", entry, Path("x.apk"), {}, 30, set())
+            result, code, _ = mod.run_app("raydo", entry, Path("x.apk"), {}, 30, set())
         self.assertEqual((result, code), ("degraded", "EMPTY_TREE"))
         self.assertIn(["session", "destroy", "--session", "s_cli", "--json"], calls)
 
@@ -329,6 +330,40 @@ class EndlessAnimationProofTest(unittest.TestCase):
                                 self._frame(tmp, "f%d.png" % i, marks), {}))
             self.assertIsNone(mod.prove_endless_animation(samples))
 
+    def test_changed_bounds_of_animated_leaf_are_accepted(self):
+        bounds = ("[50,100][130,180]", "[54,104][134,184]", "[40,90][120,170]")
+        with tempfile.TemporaryDirectory() as tmp:
+            samples = []
+            for i, marks in enumerate(self._moving_marks()):
+                node = dict(self.NODE, bounds=bounds[i])
+                samples.append(([node], self._frame(tmp, "f%d.png" % i, marks), {}))
+            result = mod.prove_endless_animation(samples)
+            self.assertEqual(result, {
+                "node": "android.widget.ImageView",
+                "bounds": "[40,90][120,170]",
+                "frames": 3,
+            })
+
+    def test_changed_bounds_of_labelled_node_are_rejected(self):
+        bounds = ("[50,100][130,180]", "[54,104][134,184]", "[40,90][120,170]")
+        with tempfile.TemporaryDirectory() as tmp:
+            samples = []
+            for i, marks in enumerate(self._moving_marks()):
+                node = {"class": "android.widget.TextView", "text": "Title",
+                        "bounds": bounds[i], "visible": True}
+                samples.append(([node], self._frame(tmp, "f%d.png" % i, marks), {}))
+            self.assertIsNone(mod.prove_endless_animation(samples))
+
+    def test_blank_page_with_changed_leaf_bounds_is_rejected(self):
+        bounds = ("[50,100][130,180]", "[54,104][134,184]", "[40,90][120,170]")
+        with tempfile.TemporaryDirectory() as tmp:
+            samples = []
+            for i, value in enumerate(bounds):
+                path = Path(tmp) / ("blank%d.png" % i)
+                write_pixels_png(path, 200, 300, lambda _x, _y: (255, 255, 255, 255))
+                samples.append(([dict(self.NODE, bounds=value)], path, {}))
+            self.assertIsNone(mod.prove_endless_animation(samples))
+
     def test_sample_spacing_counts_from_the_first_observation(self):
         clock = [0.0]
         calls = []
@@ -339,7 +374,7 @@ class EndlessAnimationProofTest(unittest.TestCase):
         def sleep(seconds):
             clock[0] += seconds
 
-        def cli(_acos, args, _env, _timeout):
+        def cli(_raydo, args, _env, _timeout):
             calls.append(clock[0])
             if len(calls) == 1:
                 clock[0] += 1.5
@@ -352,7 +387,7 @@ class EndlessAnimationProofTest(unittest.TestCase):
                 mock.patch.object(mod, "run_cli", side_effect=cli), \
                 tempfile.TemporaryDirectory() as tmp:
             samples = mod.sample_endless_animation_frames(
-                "acos", {"ACOS_RUNTIME_DIR": tmp}, {"name": "x"}, 30)
+                "raydo", {"RAYDO_RUNTIME_DIR": tmp}, {"name": "x"}, 30)
         self.assertEqual(len(samples), 3)
         self.assertEqual(calls, [0.0, 2.5, 3.5])
         self.assertGreaterEqual(calls[-1] - calls[0],
@@ -362,6 +397,123 @@ class EndlessAnimationProofTest(unittest.TestCase):
         large = {"class": "android.widget.ImageView", "bounds": "[0,0][200,160]",
                  "visible": True}
         self.assertIsNone(self._proof([large], self._moving_marks()))
+
+    def test_custom_surface_view_subclass_is_accepted(self):
+        surface = {"class": "com.example.preview.MySurfaceView",
+                   "bounds": "[50,100][130,180]", "visible": True}
+        result = self._proof([surface], self._moving_marks())
+        self.assertEqual(result, {
+            "node": "com.example.preview.MySurfaceView",
+            "bounds": "[50,100][130,180]",
+            "frames": 3,
+        })
+
+    def test_large_surface_view_with_visible_content_is_accepted(self):
+        surface = {"class": "com.example.preview.MySurfaceView",
+                   "bounds": "[0,20][200,280]", "visible": True}
+        button = {"class": "android.widget.Button", "bounds": "[20,290][180,298]",
+                  "text": "Next", "clickable": True, "visible": True}
+        frames = (
+            ((60, 100, 70, 120, (0, 0, 0, 255)),),
+            ((70, 100, 80, 120, (0, 0, 0, 255)),),
+            ((80, 100, 90, 120, (0, 0, 0, 255)),),
+        )
+        result = self._proof([surface, button], frames)
+        self.assertEqual(result, {
+            "node": "com.example.preview.MySurfaceView",
+            "bounds": "[0,20][200,280]",
+            "frames": 3,
+        })
+
+    def test_large_surface_view_without_visible_content_is_rejected(self):
+        surface = {"class": "com.example.preview.MySurfaceView",
+                   "bounds": "[0,20][200,280]", "visible": True}
+        frames = (
+            ((60, 100, 70, 120, (0, 0, 0, 255)),),
+            ((70, 100, 80, 120, (0, 0, 0, 255)),),
+            ((80, 100, 90, 120, (0, 0, 0, 255)),),
+        )
+        self.assertIsNone(self._proof([surface], frames))
+
+    def test_custom_leaf_view_subclass_is_accepted(self):
+        custom = {"class": "app.matrixrain.MatrixRainView",
+                  "bounds": "[50,100][130,180]", "visible": True}
+        result = self._proof([custom], self._moving_marks())
+        self.assertEqual(result, {
+            "node": "app.matrixrain.MatrixRainView",
+            "bounds": "[50,100][130,180]",
+            "frames": 3,
+        })
+
+    def test_layout_view_is_not_an_animation_node(self):
+        scroll = {"class": "android.widget.ScrollView",
+                  "bounds": "[50,100][130,180]", "visible": True}
+        self.assertIsNone(self._proof([scroll], self._moving_marks()))
+
+    def test_react_surface_view_is_not_an_animation_node(self):
+        surface = {"class": "com.facebook.react.runtime.ReactSurfaceView",
+                   "bounds": "[50,100][130,180]", "visible": True}
+        self.assertIsNone(self._proof([surface], self._moving_marks()))
+
+    def test_full_screen_animated_background_with_content_is_accepted(self):
+        background = {"class": "android.widget.ImageView", "bounds": "[0,0][200,300]",
+                      "visible": True}
+        title = {"class": "android.widget.TextView", "bounds": "[20,30][180,60]",
+                 "text": "Oracle", "visible": True}
+        frames = (
+            ((0, 0, 200, 10, (0, 0, 0, 255)),),
+            ((0, 0, 200, 20, (0, 0, 0, 255)),),
+            ((0, 0, 200, 30, (0, 0, 0, 255)),),
+        )
+        result = self._proof([background, title], frames)
+        self.assertEqual(result, {
+            "node": "android.widget.ImageView",
+            "bounds": "[0,0][200,300]",
+            "frames": 3,
+        })
+
+    def test_full_screen_animated_background_without_content_is_rejected(self):
+        background = {"class": "android.widget.ImageView", "bounds": "[0,0][200,300]",
+                      "visible": True}
+        frames = (
+            ((0, 0, 200, 10, (0, 0, 0, 255)),),
+            ((0, 0, 200, 20, (0, 0, 0, 255)),),
+            ((0, 0, 200, 30, (0, 0, 0, 255)),),
+        )
+        self.assertIsNone(self._proof([background], frames))
+
+    def _queue_proof(self, nodes, frames, reason="queue"):
+        with tempfile.TemporaryDirectory() as tmp:
+            samples = []
+            for i, marks in enumerate(frames):
+                env = {"result": {"settle": {"settled": False, "reason": reason,
+                                             "bound": "timeout"}}}
+                samples.append(([dict(node) for node in nodes],
+                                self._frame(tmp, "f%d.png" % i, marks), env))
+            return mod.prove_periodic_queue(samples)
+
+    def test_identical_frames_with_periodic_app_queue_are_proven(self):
+        button = {"class": "android.widget.Button", "bounds": "[50,100][130,180]",
+                  "text": "Next", "clickable": True, "visible": True}
+        static = (((60, 120, 70, 140, (0, 0, 0, 255)),),) * 3
+        self.assertEqual(self._queue_proof([button], static),
+                         {"frames": 3, "reason": "queue"})
+
+    def test_static_frames_with_other_unsettled_reason_are_rejected(self):
+        button = {"class": "android.widget.Button", "bounds": "[50,100][130,180]",
+                  "text": "Next", "clickable": True, "visible": True}
+        static = (((60, 120, 70, 140, (0, 0, 0, 255)),),) * 3
+        for reason in ("newer-store", "deadline", "animating"):
+            self.assertIsNone(self._queue_proof([button], static, reason))
+
+    def test_changing_frames_do_not_prove_a_periodic_queue(self):
+        button = {"class": "android.widget.Button", "bounds": "[50,100][130,180]",
+                  "text": "Next", "clickable": True, "visible": True}
+        self.assertIsNone(self._queue_proof([button], self._moving_marks()))
+
+    def test_static_queue_without_visible_content_is_rejected(self):
+        static = (((60, 120, 70, 140, (0, 0, 0, 255)),),) * 3
+        self.assertIsNone(self._queue_proof([self.NODE], static))
 
 
 class WebViewPixelHonestyTest(unittest.TestCase):
@@ -438,6 +590,91 @@ class WebViewPixelHonestyTest(unittest.TestCase):
             write_pixels_png(path, 300, 400, pixel)
             result = mod.blank_webview_outcome(nodes, path)
         self.assertEqual((result[0], result[1]), ("degraded", "BLANK_WEBVIEW"))
+
+    def test_rich_virtual_page_text_without_edges_passes(self):
+        tree = {"result": {"tree": {"nodes": [{
+            "class": "android.webkit.WebView", "webview": True,
+            "bounds": "[0,0][100,100]", "visible": True, "text": "",
+            "children": [{
+                "class": "android.widget.TextView", "virtual": True,
+                "bounds": "[10,10][90,90]", "visible": True,
+                "text": "Rich text", "children": []}]}]}}}
+        nodes = mod.tree_nodes(tree)
+        for shades, expected in ((8, None), (7, ("degraded", "WEBVIEW_UNVERIFIED"))):
+            with self.subTest(shades=shades), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "rich.png"
+                def pixel(x, y, shades=shades):
+                    if 10 <= x < 90 and 10 <= y < 90:
+                        level = ((x // 4) + (y // 4)) % shades
+                        value = 240 - level * 4
+                        return (value, value, value, 255)
+                    return (255, 255, 255, 255)
+                write_pixels_png(path, 100, 100, pixel)
+                result = mod.blank_webview_outcome(nodes, path)
+                if expected is None:
+                    self.assertIsNone(result)
+                else:
+                    self.assertEqual((result[0], result[1]), expected)
+
+    def _native_sibling_tree(self, buttons, clickable=(True, False, False), nested=False):
+        nodes = [
+            {"class": "android.webkit.WebView", "webview": True,
+             "bounds": "[0,0][300,400]", "visible": True, "text": "", "children": []},
+        ]
+        for index, bounds in enumerate(buttons):
+            node = {"class": "android.widget.Button", "bounds": bounds, "visible": True,
+                    "text": "Action %d" % index, "clickable": clickable[index],
+                    "children": []}
+            if nested:
+                nodes[0]["children"].append(node)
+            else:
+                nodes.append(node)
+        return mod.tree_nodes({"result": {"tree": {"nodes": nodes}}})
+
+    def _sibling_pixel(self, buttons):
+        def pixel(x, y):
+            for index, bounds in enumerate(buttons):
+                rect = mod.parse_bounds(bounds)
+                if rect[0] <= x < rect[2] and rect[1] <= y < rect[3]:
+                    return (30, 60, 200, 255) if x % 8 < 4 else (200, 220, 255, 255)
+            band = x * 4 // 300
+            colors = ((220, 60, 60, 255), (60, 180, 60, 255),
+                      (60, 60, 220, 255), (220, 180, 60, 255))
+            return colors[band % len(colors)]
+        return pixel
+
+    BUTTONS = ("[10,10][110,60]", "[10,70][110,120]", "[10,130][110,180]")
+
+    def test_painted_native_siblings_cover_textless_webview(self):
+        nodes = self._native_sibling_tree(self.BUTTONS)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "siblings.png"
+            write_pixels_png(path, 300, 400, self._sibling_pixel(self.BUTTONS))
+            self.assertIsNone(mod.blank_webview_outcome(nodes, path))
+
+    def test_native_siblings_need_clickable_and_three_controls(self):
+        cases = (
+            (self.BUTTONS, (False, False, False), False),
+            (self.BUTTONS[:2], (True, False), False),
+            (self.BUTTONS, (True, False, False), True),
+        )
+        for buttons, clickable, nested in cases:
+            with self.subTest(buttons=buttons, clickable=clickable, nested=nested), \
+                    tempfile.TemporaryDirectory() as tmp:
+                nodes = self._native_sibling_tree(buttons, clickable, nested)
+                path = Path(tmp) / "siblings.png"
+                write_pixels_png(path, 300, 400, self._sibling_pixel(buttons))
+                result = mod.blank_webview_outcome(nodes, path)
+                self.assertEqual((result[0], result[1]), ("degraded", "WEBVIEW_UNVERIFIED"))
+
+    def test_native_siblings_below_ten_percent_do_not_cover_webview(self):
+        buttons = ("[10,10][30,40]", "[10,50][30,80]", "[10,90][30,120]")
+        with tempfile.TemporaryDirectory() as tmp:
+            nodes = self._native_sibling_tree(buttons)
+            path = Path(tmp) / "small-siblings.png"
+            write_pixels_png(path, 300, 400, self._sibling_pixel(buttons))
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertEqual((result[0], result[1]), ("degraded", "WEBVIEW_UNVERIFIED"))
 
     def test_later_overlapping_webview_masks_earlier_blank_webview(self):
         tree = {"result": {"tree": {"nodes": [
@@ -781,6 +1018,101 @@ class WebViewPixelHonestyTest(unittest.TestCase):
         self.assertEqual(result[0], "degraded")
         self.assertIn(result[1], ("BLANK_WEBVIEW", "WEBVIEW_UNVERIFIED"))
 
+    def test_earlier_sibling_leaf_does_not_mask_webview(self):
+        tree = {"result": {"tree": {"nodes": [{
+            "class": "android.widget.FrameLayout", "bounds": "[0,0][300,400]",
+            "visible": True, "text": "", "children": [
+                {"class": "ky5", "bounds": "[0,0][300,400]", "visible": True,
+                 "text": "", "clickable": False, "children": []},
+                {"class": "android.widget.FrameLayout", "bounds": "[0,0][300,400]",
+                 "visible": True, "text": "", "children": [{
+                     "class": "android.webkit.WebView", "webview": True,
+                     "bounds": "[0,0][300,400]", "visible": True, "text": "",
+                     "children": [{
+                         "class": "android.widget.TextView", "virtual": True,
+                         "bounds": "[20,20][140,140]", "visible": True,
+                         "text": "Sparse note", "children": [],
+                     }],
+                 }]},
+            ],
+        }]}}}
+        nodes = mod.tree_nodes(tree)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "earlier-sibling.png"
+            write_three_band_png(path, 300, 400, rect=(20, 20, 140, 140))
+            self.assertIsNone(mod.blank_webview_outcome(nodes, path))
+
+    def test_earlier_sibling_button_does_not_mask_webview(self):
+        tree = {"result": {"tree": {"nodes": [{
+            "class": "android.widget.FrameLayout", "bounds": "[0,0][300,400]",
+            "visible": True, "text": "", "children": [
+                {"class": "android.widget.Button", "bounds": "[100,100][180,180]",
+                 "visible": True, "text": "", "clickable": True, "children": []},
+                {"class": "android.webkit.WebView", "webview": True,
+                 "bounds": "[0,0][300,400]", "visible": True, "text": "",
+                 "children": [{
+                     "class": "android.widget.TextView", "virtual": True,
+                     "bounds": "[100,100][180,180]", "visible": True,
+                     "text": "Sparse note", "children": [],
+                 }]},
+            ],
+        }]}}}
+        nodes = mod.tree_nodes(tree)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "earlier-sibling-button.png"
+            write_three_band_png(path, 300, 400, rect=(100, 100, 180, 180))
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertIsNone(result)
+
+    def test_covered_webview_needs_an_earlier_painted_screenshot(self):
+        def node(cls, bounds, **fields):
+            return dict({"class": cls, "bounds": bounds, "visible": True, "text": "",
+                         "window_id": "w1", "children": []}, **fields)
+        nodes = mod.tree_nodes({"result": {"tree": {"nodes": [node(
+            "android.widget.FrameLayout", "[0,0][300,400]", children=[
+                node("android.webkit.WebView", "[0,0][300,400]", webview=True),
+                node("android.view.View", "[0,0][300,400]", clickable=True),
+                node("android.widget.TextView", "[20,20][140,140]", text="Menu"),
+            ])]}}})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "drawer.png"
+            write_three_band_png(path, 300, 400, rect=(20, 20, 140, 140))
+            for seen in ((), {("w1", "[0,0][300,399]")}, {("w2", "[0,0][300,400]")}):
+                self.assertEqual(mod.blank_webview_outcome(nodes, path, seen_webviews=seen)[1],
+                                 "WEBVIEW_UNVERIFIED")
+            self.assertIsNone(mod.blank_webview_outcome(
+                nodes, path, seen_webviews={("w1", "[0,0][300,400]")}))
+            write_png(path, 300, 400, rect=(0, 0, 1, 1))
+            self.assertIsNotNone(mod.blank_webview_outcome(
+                nodes, path, seen_webviews={("w1", "[0,0][300,400]")}))
+
+    def test_later_sibling_leaf_masks_webview(self):
+        tree = {"result": {"tree": {"nodes": [{
+            "class": "android.widget.FrameLayout", "bounds": "[0,0][300,400]",
+            "visible": True, "text": "", "children": [
+                {"class": "android.widget.FrameLayout", "bounds": "[0,0][300,400]",
+                 "visible": True, "text": "", "children": [{
+                     "class": "android.webkit.WebView", "webview": True,
+                     "bounds": "[0,0][300,400]", "visible": True, "text": "",
+                     "children": [{
+                         "class": "android.widget.TextView", "virtual": True,
+                         "bounds": "[20,20][140,140]", "visible": True,
+                         "text": "Sparse note", "children": [],
+                     }],
+                 }]},
+                {"class": "android.widget.ProgressBar", "bounds": "[10,10][150,150]",
+                 "visible": True, "text": "", "clickable": False, "children": []},
+            ],
+        }]}}}
+        nodes = mod.tree_nodes(tree)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "later-sibling.png"
+            write_three_band_png(path, 300, 400, rect=(20, 20, 140, 140))
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertIsNotNone(result)
+        self.assertEqual(result[0], "degraded")
+        self.assertIn(result[1], ("BLANK_WEBVIEW", "WEBVIEW_UNVERIFIED"))
+
     def test_shaded_perimeter_with_masked_page_text_is_blank(self):
         tree = {"result": {"tree": {"nodes": [{
             "class": "android.webkit.WebView", "webview": True,
@@ -972,7 +1304,7 @@ class WebViewPixelHonestyTest(unittest.TestCase):
     def test_webview_candidate_requires_webview_marker(self):
         for name in ("android.webkit.WebView",
                      "com.reactnativecommunity.webview.RNCWebView",
-                     "dev.acos.AcosWebView",
+                     "dev.raydo.RaydoWebView",
                      "com.foo.Outer$SettingsWebView",
                      "com.app.WebViewImpl",
                      "com.app.CustomWebview",
@@ -2057,7 +2389,7 @@ class WebViewPixelHonestyTest(unittest.TestCase):
         node = {"class": "android.widget.Button", "text": "Start",
                 "bounds": "[0,0][10,10]", "visible": True, "clickable": True}
 
-        def fake_run_cli(acos, args, env, timeout):
+        def fake_run_cli(raydo, args, env, timeout):
             calls.append(list(args))
             if args[0] == "inspect":
                 return 0, {"ok": True, "status": "pass", "result": {}}, "", False
@@ -2075,9 +2407,9 @@ class WebViewPixelHonestyTest(unittest.TestCase):
 
         entry = {"name": "x", "framework": "androidx"}
         with tempfile.TemporaryDirectory() as tmp:
-            env = {"ACOS_RUNTIME_DIR": tmp}
+            env = {"RAYDO_RUNTIME_DIR": tmp}
             with mock.patch.object(mod, "run_cli", side_effect=fake_run_cli):
-                result = mod.run_app("acos", entry, Path("x.apk"), env, 30, set())
+                result = mod.run_app("raydo", entry, Path("x.apk"), env, 30, set())
         return result, calls
 
     def test_final_post_tap_placeholder_is_degraded(self):
@@ -2096,7 +2428,7 @@ class WebViewPixelHonestyTest(unittest.TestCase):
 
     def test_screenshot_path_is_unique_per_app_and_run(self):
         with tempfile.TemporaryDirectory() as tmp:
-            env = {"ACOS_RUNTIME_DIR": tmp}
+            env = {"RAYDO_RUNTIME_DIR": tmp}
             with mock.patch.object(mod.time, "time_ns", side_effect=[100, 200, 300]):
                 first = mod.screenshot_path(env, "Breezy Weather 6.2.2")
                 second = mod.screenshot_path(env, "Breezy Weather 6.2.2")
@@ -2111,12 +2443,12 @@ class WebViewPixelHonestyTest(unittest.TestCase):
         calls = []
         stale_seen = []
         with tempfile.TemporaryDirectory() as tmp:
-            env = {"ACOS_RUNTIME_DIR": tmp}
+            env = {"RAYDO_RUNTIME_DIR": tmp}
             with mock.patch.object(mod.time, "time_ns", return_value=1234):
                 stale = mod.screenshot_path(env, "x")
                 stale.write_bytes(b"stale")
 
-                def fake_run_cli(acos, args, env, timeout):
+                def fake_run_cli(raydo, args, env, timeout):
                     calls.append(list(args))
                     if args[0] == "inspect":
                         return 0, {"ok": True, "status": "pass", "result": {}}, "", False
@@ -2137,7 +2469,7 @@ class WebViewPixelHonestyTest(unittest.TestCase):
 
                 entry = {"name": "x", "framework": "androidx"}
                 with mock.patch.object(mod, "run_cli", side_effect=fake_run_cli):
-                    result = mod.run_app("acos", entry, Path("x.apk"), env, 30, set())
+                    result = mod.run_app("raydo", entry, Path("x.apk"), env, 30, set())
         self.assertEqual(result[0], "works")
         self.assertEqual(stale_seen, [False])
         self.assertTrue(any("--screenshot" in call for call in calls))
@@ -2193,6 +2525,26 @@ class CoveredTextStripTest(unittest.TestCase):
         self._assert_unverified(result)
         self.assertEqual(unchecked, ["text 'No history' rect " + self.STRIP])
 
+    def test_unitto_covered_strip_under_painted_later_view_is_ignored(self):
+        def cli(raydo, args, env, timeout):
+            if "--screenshot" in args:
+                path = Path(args[args.index("--screenshot") + 1])
+                write_pixels_png(path, 300, 400, lambda x, y: (
+                    (20, 40, 60, 255) if 10 <= x < 60 and 70 <= y < 90
+                    else (30, 30, 30, 255) if 30 <= x < 60 and 210 <= y < 240
+                    else (255, 255, 255, 255)))
+            result = (settled({"tree": {"nodes": self._tree()}}, 300, 400)
+                      if "observe" in args else {})
+            return 0, {"ok": True, "status": "pass", "result": result}, "", False
+
+        evidence = {}
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(mod, "run_cli", side_effect=cli):
+            outcome = mod.run_app("raydo", {"name": "x"}, Path("x.apk"),
+                                  {"RAYDO_RUNTIME_DIR": tmp}, 30, set(), evidence)
+        self.assertEqual(outcome[0], "works")
+        self.assertNotIn("native_text_unchecked", evidence)
+
     def test_strip_cut_from_above_is_unchecked(self):
         later = [{"class": "View", "bounds": "[0,0][300,61]", "visible": True, "window_id": "w1"},
                  {"class": "View", "bounds": "[0,10][300,50]", "visible": True, "window_id": "w1"}]
@@ -2212,6 +2564,41 @@ class CoveredTextStripTest(unittest.TestCase):
         tree[0]["children"][-1] = dict(
             tree[0]["children"][0], text="Other", bounds="[30,210][60,221]")
         self._assert_blank(tree)
+
+    def test_text_clipped_by_scroll_viewport_with_painted_content_is_ignored(self):
+        def node(cls, bounds, **fields):
+            return dict({"class": cls, "bounds": bounds, "visible": True,
+                         "window_id": "w1"}, **fields)
+        tree = [node("DecorView", "[0,0][300,400]", children=[
+            node("android.widget.ScrollView", "[0,20][300,61]"),
+            node("android.widget.TextView", "[20,20][100,50]", text="Title"),
+            node("android.widget.TextView", "[120,53][180,61]", text="Days"),
+            node("android.view.View", "[200,200][260,260]", content_desc="Pi"),
+        ])]
+        nodes = []
+        mod.collect_nodes(tree, nodes)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "clipped.png"
+            write_png(path, 300, 400, rect=(20, 25, 100, 45))
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertIsNone(result)
+
+    def test_text_clipped_by_scroll_viewport_without_painted_content_is_blank(self):
+        def node(cls, bounds, **fields):
+            return dict({"class": cls, "bounds": bounds, "visible": True,
+                         "window_id": "w1"}, **fields)
+        tree = [node("DecorView", "[0,0][300,400]", children=[
+            node("android.widget.ScrollView", "[0,20][300,61]"),
+            node("android.widget.TextView", "[120,53][180,61]", text="Days"),
+            node("android.view.View", "[200,200][260,260]", content_desc="Pi"),
+        ])]
+        nodes = []
+        mod.collect_nodes(tree, nodes)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "clipped-blank.png"
+            write_png(path, 300, 400, rect=(30, 210, 60, 240))
+            result = mod.blank_webview_outcome(nodes, path)
+        self.assertEqual(result[:2], ("degraded", "BLANK_WEBVIEW"))
 
     def test_full_height_blank_text_is_degraded(self):
         self._assert_blank(self._tree(text_bounds="[120,30][180,61]"))
@@ -2253,7 +2640,7 @@ class CoveredTextStripTest(unittest.TestCase):
                      "window_id": "w1"}, **fields)
 
     def _run_app(self, tree):
-        def cli(acos, args, env, timeout):
+        def cli(raydo, args, env, timeout):
             if "--screenshot" in args:
                 write_png(Path(args[args.index("--screenshot") + 1]), 300, 400,
                           rect=(30, 210, 60, 240))
@@ -2264,8 +2651,8 @@ class CoveredTextStripTest(unittest.TestCase):
         evidence = {}
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(mod, "run_cli", side_effect=cli):
-            outcome = mod.run_app("acos", {"name": "x"}, Path("x.apk"),
-                                  {"ACOS_RUNTIME_DIR": tmp}, 30, set(), evidence)
+            outcome = mod.run_app("raydo", {"name": "x"}, Path("x.apk"),
+                                  {"RAYDO_RUNTIME_DIR": tmp}, 30, set(), evidence)
         return outcome, evidence
 
     def test_blank_text_under_row_and_transparent_overlay_never_works(self):
@@ -2326,7 +2713,7 @@ class TargetPollTest(unittest.TestCase):
         clock = FakeClock()
         calls = []
 
-        def fake_run_cli(acos, args, env, timeout):
+        def fake_run_cli(raydo, args, env, timeout):
             calls.append(list(args))
             if args[:2] == ["session", "observe"]:
                 if "--screenshot" in args:
@@ -2341,8 +2728,8 @@ class TargetPollTest(unittest.TestCase):
                 mock.patch.object(mod, "run_cli", side_effect=fake_run_cli), \
                 mock.patch.object(mod.time, "monotonic", clock.monotonic), \
                 mock.patch.object(mod.time, "sleep", clock.sleep):
-            outcome = mod.run_app("acos", {"name": "x"}, Path("x.apk"),
-                                  {"ACOS_RUNTIME_DIR": tmp}, 30, set(), evidence)
+            outcome = mod.run_app("raydo", {"name": "x"}, Path("x.apk"),
+                                  {"RAYDO_RUNTIME_DIR": tmp}, 30, set(), evidence)
         taps = [c for c in calls if c[:2] == ["session", "tap"]]
         return outcome, evidence, clock, taps
 
@@ -2391,11 +2778,11 @@ class SweepTest(unittest.TestCase):
             apk.write_bytes(name.encode())
             rows.append("%s\tClassic\t%s\t%s\tMIT" % (name, apk, mod.sha256_file(apk)))
         (tmp / "apps.tsv").write_text("\n".join(rows) + "\n")
-        (tmp / "acos").write_text("")
+        (tmp / "raydo").write_text("")
         pending = {name: list(results) for name, results in outcomes.items()}
         envs = []
 
-        def fake_run_app(acos, entry, apk, env, timeout, pids, evidence):
+        def fake_run_app(raydo, entry, apk, env, timeout, pids, evidence):
             envs.append(dict(env))
             result = pending[entry["name"]].pop(0)
             evidence["artifacts_dir"] = "%s-%d" % (entry["name"], len(envs))
@@ -2407,25 +2794,25 @@ class SweepTest(unittest.TestCase):
                 mock.patch.object(mod, "run_app", side_effect=fake_run_app), \
                 mock.patch.object(mod, "run_cli", side_effect=cli), \
                 mock.patch.dict(mod.os.environ, environ or {}), redirect_stdout(stdout):
-            for key in ("ACOS_BOOT_IMAGE_CACHE", "ACOS_ART_BOOT_IMAGE", "ACOS_SHARED_BOOT_IMAGE"):
+            for key in ("RAYDO_BOOT_IMAGE_CACHE", "RAYDO_ART_BOOT_IMAGE", "RAYDO_SHARED_BOOT_IMAGE"):
                 if key not in (environ or {}):
                     mod.os.environ.pop(key, None)
-            rc = mod.main(["--acos", str(tmp / "acos"), "--manifest", str(tmp / "apps.tsv"),
+            rc = mod.main(["--raydo", str(tmp / "raydo"), "--manifest", str(tmp / "apps.tsv"),
                            "--json-out", str(tmp / "out.json"), *flags])
         self.assertEqual(rc, 0)
         return json.loads((tmp / "out.json").read_text()), envs, stdout.getvalue()
 
-    # A fake `acos` that validates or builds the boot image, as `acos-art` does.
+    # A fake `raydo` that validates or builds the boot image, as `raydo-art` does.
     def _image_cli(self, launches):
-        def run_cli(acos, args, env, timeout):
+        def run_cli(raydo, args, env, timeout):
             result = {}
             if args[0] == "launch":
-                image = Path(env["ACOS_BOOT_IMAGE_CACHE"]) / "fixed-1/x86_64/boot.art"
+                image = Path(env["RAYDO_BOOT_IMAGE_CACHE"]) / "fixed-1/x86_64/boot.art"
                 state = "hit" if image.is_file() and image.read_bytes() == b"art" else "built"
                 launches.append((Path(args[1]).stem, state))
                 image.parent.mkdir(parents=True, exist_ok=True)
                 image.write_bytes(b"art")
-                frames = Path(env["ACOS_SERVE_ARTIFACTS"]) / str(len(launches)) / "art-frames"
+                frames = Path(env["RAYDO_SERVE_ARTIFACTS"]) / str(len(launches)) / "art-frames"
                 frames.mkdir(parents=True)
                 (frames / "session-exit.json").write_text("{}")
                 (frames / "live-session.json").write_text(json.dumps(
@@ -2449,8 +2836,8 @@ class SweepTest(unittest.TestCase):
         self.assertEqual([w["boot_image_cache"] for w in first["boot_image_warmups"]], ["built"])
         self.assertEqual([w["boot_image_cache"] for w in second["boot_image_warmups"]], ["hit"])
         envs += more
-        self.assertEqual({e["ACOS_BOOT_IMAGE_CACHE"] for e in envs}, {expected})
-        for key in ("ACOS_RUNTIME_DIR", "ACOS_CACHE_DIR", "ACOS_SERVE_ARTIFACTS"):
+        self.assertEqual({e["RAYDO_BOOT_IMAGE_CACHE"] for e in envs}, {expected})
+        for key in ("RAYDO_RUNTIME_DIR", "RAYDO_CACHE_DIR", "RAYDO_SERVE_ARTIFACTS"):
             self.assertNotEqual(envs[0][key], envs[-1][key])
             self.assertFalse(envs[0][key].startswith(expected))
 
@@ -2458,11 +2845,11 @@ class SweepTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             explicit = str(Path(tmp) / "mine")
             _doc, envs, _ = self._sweep(
-                tmp, {"A": ["works"]}, environ={"ACOS_BOOT_IMAGE_CACHE": explicit})
-        self.assertEqual(envs[0]["ACOS_BOOT_IMAGE_CACHE"], explicit)
+                tmp, {"A": ["works"]}, environ={"RAYDO_BOOT_IMAGE_CACHE": explicit})
+        self.assertEqual(envs[0]["RAYDO_BOOT_IMAGE_CACHE"], explicit)
 
     def test_failed_warmup_is_recorded_and_the_sweep_continues(self):
-        def run_cli(acos, args, env, timeout):
+        def run_cli(raydo, args, env, timeout):
             if args[0] == "launch":
                 return 1, {"ok": False, "status": "error",
                            "error": {"code": "APP_CRASHED", "message": "boom"}}, "", False
@@ -2489,11 +2876,11 @@ class SweepTest(unittest.TestCase):
         launches = []
         image_cli = self._image_cli(launches)
 
-        def run_cli(acos, args, env, timeout):
+        def run_cli(raydo, args, env, timeout):
             if args[0] == "launch" and Path(args[1]).stem == "A":
                 return 1, {"ok": False, "status": "error",
                            "error": {"code": "UNSUPPORTED_ABI"}}, "", False
-            return image_cli(acos, args, env, timeout)
+            return image_cli(raydo, args, env, timeout)
 
         with tempfile.TemporaryDirectory() as tmp:
             doc, _envs, _ = self._sweep(
@@ -2504,10 +2891,10 @@ class SweepTest(unittest.TestCase):
 
     def test_only_the_shared_fixed_image_is_warmed(self):
         for environ, warmups in (
-                ({"ACOS_ART_BOOT_IMAGE": "lz4"}, 0),
-                ({"ACOS_ART_BOOT_IMAGE": "shared-aslr"}, 0),
-                ({"ACOS_SHARED_BOOT_IMAGE": "/image"}, 0),
-                ({"ACOS_ART_BOOT_IMAGE": "shared-fixed"}, 1)):
+                ({"RAYDO_ART_BOOT_IMAGE": "lz4"}, 0),
+                ({"RAYDO_ART_BOOT_IMAGE": "shared-aslr"}, 0),
+                ({"RAYDO_SHARED_BOOT_IMAGE": "/image"}, 0),
+                ({"RAYDO_ART_BOOT_IMAGE": "shared-fixed"}, 1)):
             launches = []
             with self.subTest(environ=environ), tempfile.TemporaryDirectory() as tmp:
                 self._sweep(tmp, {"A": ["works"]}, environ=environ,
@@ -2612,7 +2999,7 @@ class FakeDaemon:
         self.live = self.pending = None
         self.log.append("stop")
 
-    def cli(self, acos, args, env, timeout):
+    def cli(self, raydo, args, env, timeout):
         def reply(**result):
             return 0, {"ok": True, "status": "pass", "result": result}, "", False
 
@@ -2648,7 +3035,7 @@ class PendingLaunchTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             (tmp / "A.apk").write_bytes(b"A")
-            (tmp / "acos").write_text("")
+            (tmp / "raydo").write_text("")
             (tmp / "apps.tsv").write_text("h\nA\tC\t%s\t\t\n" % (tmp / "A.apk"))
             with mock.patch.object(mod, "REPO", tmp), \
                     mock.patch.object(mod, "run_cli", daemon.cli), \
@@ -2656,10 +3043,10 @@ class PendingLaunchTest(unittest.TestCase):
                     mock.patch.dict(mod.os.environ, environ or {}), \
                     redirect_stdout(io.StringIO()):
                 if not environ:
-                    mod.os.environ.pop("ACOS_ART_BOOT_IMAGE", None)
-                mod.os.environ.pop("ACOS_SHARED_BOOT_IMAGE", None)
-                mod.os.environ.pop("ACOS_BOOT_IMAGE_CACHE", None)
-                mod.main(["--acos", str(tmp / "acos"), "--manifest", str(tmp / "apps.tsv"),
+                    mod.os.environ.pop("RAYDO_ART_BOOT_IMAGE", None)
+                mod.os.environ.pop("RAYDO_SHARED_BOOT_IMAGE", None)
+                mod.os.environ.pop("RAYDO_BOOT_IMAGE_CACHE", None)
+                mod.main(["--raydo", str(tmp / "raydo"), "--manifest", str(tmp / "apps.tsv"),
                           "--json-out", str(tmp / "out.json"), *flags])
             return json.loads((tmp / "out.json").read_text())
 
@@ -2672,7 +3059,7 @@ class PendingLaunchTest(unittest.TestCase):
 
     def test_retry_after_timeout_gets_a_fresh_launch(self):
         daemon = FakeDaemon(timeouts=1)
-        doc = self._sweep(daemon, "--retries", "1", environ={"ACOS_ART_BOOT_IMAGE": "lz4"})
+        doc = self._sweep(daemon, "--retries", "1", environ={"RAYDO_ART_BOOT_IMAGE": "lz4"})
         self.assertEqual(daemon.log[:3], ["timeout", "stop", "launch"])
         self.assertEqual((doc["apps"][0]["first_attempt_result"], doc["apps"][0]["result"]),
                          ("hang", "works"))
@@ -2685,7 +3072,7 @@ class PendingLaunchTest(unittest.TestCase):
             daemon.live, daemon.pending = daemon.pending, None
 
         doc = self._sweep(daemon, "--retries", "1", stop=broken_stop,
-                          environ={"ACOS_ART_BOOT_IMAGE": "lz4"})
+                          environ={"RAYDO_ART_BOOT_IMAGE": "lz4"})
         app = doc["apps"][0]
         self.assertEqual((app["result"], app["code"]), ("degraded", "SESSION_REUSED"))
         self.assertEqual(daemon.log, ["timeout", "reused", "destroy"])
@@ -2693,7 +3080,7 @@ class PendingLaunchTest(unittest.TestCase):
 
     def test_failed_destroy_restarts_the_daemon(self):
         daemon = FakeDaemon(timeouts=0, destroy_fails=1)
-        doc = self._sweep(daemon, environ={"ACOS_ART_BOOT_IMAGE": "lz4"})
+        doc = self._sweep(daemon, environ={"RAYDO_ART_BOOT_IMAGE": "lz4"})
         self.assertEqual(daemon.log, ["launch", "stop", "stop"])  # restart, then sweep end
         self.assertEqual(doc["apps"][0]["result"], "works")
 
@@ -2704,20 +3091,23 @@ class PendingLaunchTest(unittest.TestCase):
             self.assertTrue(mod.launch_may_be_pending(code, timed_out))
 
     def test_stop_daemon_finds_only_its_own_unreported_daemon(self):
-        def spawn(runtime, *args):
+        def spawn(runtime, *args, program="raydo"):
             return subprocess.Popen(
-                [sys.executable, "-c", "import time; time.sleep(60)", *args],
-                env=dict(os.environ, ACOS_RUNTIME_DIR=str(runtime)))
+                [program, "-c", "import time; time.sleep(60)", *args],
+                executable=sys.executable,
+                env=dict(os.environ, RAYDO_RUNTIME_DIR=str(runtime)))
 
         with tempfile.TemporaryDirectory() as tmp:
             mine, other = Path(tmp) / "mine", Path(tmp) / "other"
-            procs = [spawn(mine, "serve"), spawn(other, "serve"), spawn(mine)]
+            procs = [spawn(mine, "serve"), spawn(other, "serve"), spawn(mine),
+                     spawn(mine, "serve", program="raydo-netd")]
             try:
                 self.assertEqual(mod.serve_pids(mine), {procs[0].pid})
                 mod.stop_daemon(set(), mine)
                 self.assertEqual(procs[0].wait(timeout=5), -signal.SIGTERM)
                 self.assertIsNone(procs[1].poll())
                 self.assertIsNone(procs[2].poll())
+                self.assertIsNone(procs[3].poll())
             finally:
                 for proc in procs:
                     proc.kill()
@@ -2725,7 +3115,7 @@ class PendingLaunchTest(unittest.TestCase):
 
 
 class MainFlowTest(unittest.TestCase):
-    """Run main() with a fake `acos` command. run_app is the real one."""
+    """Run main() with a fake `raydo` command. run_app is the real one."""
 
     BUTTON = {"class": "Button", "text": "Go", "bounds": "[0,0][40,40]", "visible": True,
               "clickable": True, "window_id": "w0"}
@@ -2735,9 +3125,10 @@ class MainFlowTest(unittest.TestCase):
     # `launch(n)` returns the n-th launch reply: a result dict, or "timeout". `error` in the
     # dict makes the launch fail with that code.
     def _main(self, reply=None, inked=(), launch=None, names=("A",), environ=None, flags=(),
-              png=None, calls=None, shot_pngs=None):
+              png=None, calls=None, shot_pngs=None, shot_replies=None, settle_retries=0):
         envs, launches = [], []
         shot_calls = [0]
+        reply_calls = [0]
 
         def pixel(x, y):
             for x1, y1, x2, y2 in ((0, 0, 40, 40), *inked):
@@ -2745,7 +3136,7 @@ class MainFlowTest(unittest.TestCase):
                     return (0, 0, 0, 255) if x % 6 else (120, 0, 0, 255)
             return (255, 255, 255, 255)
 
-        def cli(acos, args, env, timeout):
+        def cli(raydo, args, env, timeout):
             if calls is not None:
                 calls.append(list(args))
             envs.append(dict(env))
@@ -2757,7 +3148,7 @@ class MainFlowTest(unittest.TestCase):
                     return None, None, "", True
                 state = result.pop("image", None)
                 if state:
-                    frames = Path(env["ACOS_SERVE_ARTIFACTS"]) / str(len(launches)) / "art-frames"
+                    frames = Path(env["RAYDO_SERVE_ARTIFACTS"]) / str(len(launches)) / "art-frames"
                     frames.mkdir(parents=True)
                     (frames / "session-exit.json").write_text("{}")
                     (frames / "live-session.json").write_text(json.dumps(
@@ -2768,7 +3159,12 @@ class MainFlowTest(unittest.TestCase):
                         "code": result["error"], "details": {
                             "session_exit_path": str(frames / "session-exit.json")}}}, "", False
             elif "observe" in args:
-                result = settled(dict(reply or {"tree": {"nodes": [self.BUTTON]}}))
+                base = dict(reply or {"tree": {"nodes": [self.BUTTON]}})
+                if "--screenshot" in args and shot_replies is not None:
+                    index = min(reply_calls[0], len(shot_replies) - 1)
+                    base = dict(shot_replies[index])
+                    reply_calls[0] += 1
+                result = settled(base)
                 if "--screenshot" in args:
                     shot = Path(args[args.index("--screenshot") + 1])
                     if shot_pngs is not None:
@@ -2784,29 +3180,31 @@ class MainFlowTest(unittest.TestCase):
         out = io.StringIO()
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
-            (tmp / "acos").write_text("")
+            (tmp / "raydo").write_text("")
             rows = ["h"]
             for name in names:
                 (tmp / (name + ".apk")).write_text(name)
                 rows.append("%s\tC\t%s\t\t" % (name, tmp / (name + ".apk")))
             (tmp / "apps.tsv").write_text("\n".join(rows))
             with mock.patch.object(mod, "REPO", tmp), mock.patch.object(mod, "run_cli", cli), \
-                    mock.patch.dict(mod.os.environ, environ or {"ACOS_ART_BOOT_IMAGE": "lz4"}), \
+                    mock.patch.object(mod, "OBSERVATION_SETTLE_RETRIES", settle_retries), \
+                    mock.patch.object(mod, "OBSERVATION_SETTLE_POLL_SECS", 0.0), \
+                    mock.patch.dict(mod.os.environ, environ or {"RAYDO_ART_BOOT_IMAGE": "lz4"}), \
                     redirect_stdout(out):
-                mod.main(["--acos", str(tmp / "acos"), "--manifest", str(tmp / "apps.tsv"),
+                mod.main(["--raydo", str(tmp / "raydo"), "--manifest", str(tmp / "apps.tsv"),
                           "--json-out", str(tmp / "out.json"), *flags])
             doc = json.loads((tmp / "out.json").read_text())
         return doc, launches, envs, out.getvalue()
 
     # Judge a screen whose reply is one compact page. The page holds only the button.
-    def _judge(self, nodes, inked=(), windows=None, truncated=False, tree_path=None):
+    def _judge(self, nodes, inked=(), windows=None, truncated=False, tree_path=None, png=None):
         with tempfile.TemporaryDirectory() as tmp:
             full = Path(tmp) / "1.json"
             full.write_text(json.dumps({"nodes": [self.BUTTON, *nodes], "truncated": truncated,
                                         "windows": windows or []}))
             doc, *_ = self._main({
                 "tree": {"compact": True, "nodes": [self.BUTTON], "next_cursor": 1},
-                "tree_path": tree_path or str(full)}, inked)
+                "tree_path": tree_path or str(full)}, inked, png=png)
         app = doc["apps"][0]
         return (app["result"], app["code"]), app
 
@@ -2820,6 +3218,31 @@ class MainFlowTest(unittest.TestCase):
         self.assertEqual(self._judge([text], [(10, 70, 90, 110)])[0], ("works", "-"))
         web = self._node("android.webkit.WebView", "[0,60][100,200]", webview=True, text="")
         self.assertEqual(self._judge([web])[0], ("degraded", "BLANK_WEBVIEW"))
+
+    def test_minority_uniform_label_on_painted_screen_does_not_false_alarm(self):
+        painted_nodes = [
+            self._node("TextView", "[10,%d][180,%d]" % (50 + i * 30, 75 + i * 30), text="Row %d" % i)
+            for i in range(6)
+        ]
+        painted_rects = [(15, 55 + i * 30, 175, 70 + i * 30) for i in range(6)]
+        hidden_label = self._node("TextView", "[10,250][180,280]", text="Hidden label")
+        verdict, app = self._judge([*painted_nodes, hidden_label], painted_rects)
+        self.assertEqual(verdict, ("works", "-"))
+        self.assertEqual(app["native_uniform_ignored"],
+                         ["text 'Hidden label' rect [10,250][180,280]"])
+        blank_web = self._node("android.webkit.WebView", "[0,240][200,300]", webview=True, text="")
+        self.assertEqual(
+            self._judge([*painted_nodes, blank_web], painted_rects)[0],
+            ("degraded", "BLANK_WEBVIEW"),
+        )
+        many_uniform = [
+            self._node("TextView", "[10,%d][180,%d]" % (235 + i * 20, 250 + i * 20), text="Blank %d" % i)
+            for i in range(3)
+        ]
+        self.assertEqual(
+            self._judge([*painted_nodes, *many_uniform], painted_rects)[0],
+            ("degraded", "BLANK_WEBVIEW"),
+        )
 
     def test_incomplete_tree_is_unverified(self):
         self.assertEqual(self._judge([], tree_path="/missing.json")[0],
@@ -2879,6 +3302,16 @@ class MainFlowTest(unittest.TestCase):
         self.assertEqual((app["result"], app["code"]),
                          ("degraded", "OBSERVATION_UNSETTLED"))
 
+    def test_unsettled_queue_that_settles_on_reobserve_works(self):
+        queue = {"tree": {"nodes": [self.BUTTON]},
+                 "settle": {"settled": False, "reason": "queue",
+                            "animating": False, "bound": "timeout"}}
+        settled_reply = {"tree": {"nodes": [self.BUTTON]}}
+        doc, *_ = self._main(shot_replies=[queue, settled_reply], settle_retries=2)
+        app = doc["apps"][0]
+        self.assertEqual((app["result"], app["code"]), ("works", "-"))
+        self.assertNotIn("periodic_queue", app)
+
     def test_endless_animation_with_bound_frame_still_works(self):
         doc, *_ = self._main({"tree": {"nodes": [self.BUTTON]},
                               "settle": {"settled": False, "reason": "animating",
@@ -2924,6 +3357,26 @@ class MainFlowTest(unittest.TestCase):
                       app["cause"])
         self.assertIn("endless animation: android.widget.ImageView", out)
 
+    def test_static_page_with_periodic_app_queue_works(self):
+        shottmp = tempfile.NamedTemporaryFile(suffix=".png")
+        self.addCleanup(shottmp.close)
+        def pixel(x, y):
+            if x < 40 and y < 40 and x % 6 < 3:
+                return (0, 0, 0, 255) if x % 6 else (120, 0, 0, 255)
+            return (255, 255, 255, 255)
+        write_pixels_png(shottmp.name, 200, 300, pixel)
+        shot = Path(shottmp.name).read_bytes()
+        reply = {"tree": {"nodes": [self.BUTTON]},
+                 "settle": {"settled": False, "reason": "queue",
+                            "animating": False, "bound": "timeout"}}
+        with mock.patch.object(mod, "ENDLESS_ANIMATION_MIN_SPAN_SECS", 0.0):
+            doc, _launches, _envs, out = self._main(reply, shot_pngs=[shot] * 4)
+        app = doc["apps"][0]
+        self.assertEqual((app["result"], app["code"]), ("works", "-"))
+        self.assertEqual(app["periodic_queue"], {"frames": 3, "reason": "queue"})
+        self.assertIn("static UI with periodic app queue (3 frames)", app["cause"])
+        self.assertIn("static UI with periodic app queue", out)
+
     LOW = "[100,200][160,230]"
 
     def _windows(self, high_nodes, inked, high_z=1, low=()):
@@ -2960,6 +3413,36 @@ class MainFlowTest(unittest.TestCase):
         pane = self._node("FrameLayout", "[0,0][200,300]", content_desc="Bottom sheet")
         self.assertEqual(judge(sheet), ("degraded", "BLANK_WEBVIEW"))
         self.assertEqual(judge(pane, sheet), ("degraded", "BLANK_WEBVIEW"))
+
+    def test_low_label_under_opaque_card_padding_is_not_blank(self):
+        low = self._node("TextView", "[30,55][100,75]", text="Socials")
+        high = [self._node("TextView", "[30,80][120,110]", window_id="w1", text="Dialog")]
+        nodes = [low, self._node("DecorView", "[20,50][180,290]", window_id="w1",
+                                 children=high)]
+        windows = [{"id": "w0", "z": 0, "bounds": [0, 0, 200, 300]},
+                   {"id": "w1", "z": 1, "bounds": [20, 50, 180, 290]}]
+
+        def card_png(card_color):
+            def pixel(x, y):
+                if x < 40 and y < 40 and x % 6 < 3:
+                    return (0, 0, 0, 255)
+                if 20 <= x < 180 and 50 <= y < 290:
+                    if 30 <= x < 120 and 80 <= y < 110 and x % 6 < 3:
+                        return (0, 0, 0, 255)
+                    return card_color
+                return (255, 255, 255, 255)
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "card.png"
+                write_pixels_png(path, 200, 300, pixel)
+                return path.read_bytes()
+
+        verdict, app = self._judge(nodes, windows=windows, png=card_png((128, 128, 128, 255)))
+        self.assertEqual(verdict, ("works", "-"))
+        self.assertEqual(app["native_text_in_covered_window"],
+                         ["text 'Socials' rect [30,55][100,75]"])
+        transparent, _app = self._judge(nodes, windows=windows,
+                                        png=card_png((255, 255, 255, 255)))
+        self.assertEqual(transparent, ("degraded", "BLANK_WEBVIEW"))
 
     def test_higher_window_without_own_ink_does_not_hide_blank_text(self):
         title = self._node("TextView", "[30,60][120,90]", text="Forecast")
@@ -3026,7 +3509,16 @@ class MainFlowTest(unittest.TestCase):
         image = self._node("android.widget.ImageView", "[0,0][200,300]")
         self.assertEqual(self._webview([image], [self.PAGE]), ("degraded", "WEBVIEW_UNVERIFIED"))
 
-    SHARED = {"ACOS_ART_BOOT_IMAGE": "shared-fixed"}
+    def test_empty_host_and_higher_dialog_content_do_not_hide_visible_page(self):
+        page = self._node("android.view.View", "[40,120][100,150]", text="Page", virtual=True)
+        web = self._node("RNCWebView", "[0,60][200,300]", webview=True, text="", children=[page])
+        host = self._node("com.example.ModalHostView", "[0,0][200,300]")
+        label = self._node("TextView", "[120,220][160,250]", window_id="w1", text="Save")
+        dialog = self._node("DecorView", "[0,0][200,300]", window_id="w1", children=[label])
+        ink = [self.PAGE, (120, 220, 160, 250)]
+        self.assertEqual(self._judge([web, host, dialog], ink)[0], ("works", "-"))
+
+    SHARED = {"RAYDO_ART_BOOT_IMAGE": "shared-fixed"}
 
     def test_attempt_that_builds_the_image_is_a_warmup_and_runs_again(self):
         states = {1: "timeout", 2: {"image": "built"}}
@@ -3079,14 +3571,14 @@ class MainFlowTest(unittest.TestCase):
                          (1, 0))
 
     def test_inherited_daemon_and_session_variables_are_removed(self):
-        inherited = {"ACOS_SESSION_SOCKET": "/owner.sock", "ACOS_NO_DAEMON": "1",
-                     "ACOS_ZYGOTE_SESSION": "/owner", "ACOS_ZYGOTE_SESSION_DATA_DIR": "/owner"}
+        inherited = {"RAYDO_SESSION_SOCKET": "/owner.sock", "RAYDO_NO_DAEMON": "1",
+                     "RAYDO_ZYGOTE_SESSION": "/owner", "RAYDO_ZYGOTE_SESSION_DATA_DIR": "/owner"}
         doc, _launches, envs, _out = self._main(
-            environ=dict(inherited, ACOS_ART_BOOT_IMAGE="lz4", ACOS_FONT_DIR="/fonts"))
+            environ=dict(inherited, RAYDO_ART_BOOT_IMAGE="lz4", RAYDO_FONT_DIR="/fonts"))
         self.assertEqual(doc["apps"][0]["result"], "works")
         for env in envs:
             self.assertFalse(set(inherited) & set(env))
-            self.assertEqual(env["ACOS_FONT_DIR"], "/fonts")
+            self.assertEqual(env["RAYDO_FONT_DIR"], "/fonts")
 
     def test_launch_that_keeps_earlier_app_data_is_rejected(self):
         keys = ("reused_live_session", "relaunch", "restarted_finished_task")
@@ -3255,7 +3747,7 @@ class CrashAttributionTest(unittest.TestCase):
         })
         ev2 = {}
         mod.record_envelope(ev2, {
-            "error": {"code": "APP_CRASHED", "details": {"reason": "ACOSLAUNCH " + payload}}
+            "error": {"code": "APP_CRASHED", "details": {"reason": "RAYDOLAUNCH " + payload}}
         }, "APP_CRASHED", "guest crashed")
         self.assertEqual(ev2["attribution_source"], "acoslaunch")
         self.assertEqual(ev2["failure_class"], "java.lang.IllegalStateException")
@@ -3288,7 +3780,7 @@ class CrashAttributionTest(unittest.TestCase):
 
             # Online classification via run_app
             live_ev = {}
-            def fake_run_cli(acos, args, env, timeout):
+            def fake_run_cli(raydo, args, env, timeout):
                 if args[0] == "inspect":
                     return 0, {"ok": True, "status": "pass", "result": {}}, "", False
                 if args[0] == "launch":
@@ -3305,7 +3797,7 @@ class CrashAttributionTest(unittest.TestCase):
                 return 0, {"ok": True, "status": "pass", "result": {}}, "", False
 
             with mock.patch.object(mod, "run_cli", side_effect=fake_run_cli):
-                result, code, _ = mod.run_app("acos", {"name": "demo"}, Path("x.apk"), {}, 30, set(), live_ev)
+                result, code, _ = mod.run_app("raydo", {"name": "demo"}, Path("x.apk"), {}, 30, set(), live_ev)
             self.assertEqual((result, code), ("crash", "APP_CRASHED"))
 
             # Offline --reclassify using an old hardcoded absolute prefix + stale wrong attribution
@@ -3394,7 +3886,7 @@ class CrashAttributionTest(unittest.TestCase):
             out_json = Path(tmp) / "out.json"
             with redirect_stdout(io.StringIO()):
                 rc = mod.main([
-                    "--acos", str(Path(tmp) / "no-acos"),
+                    "--raydo", str(Path(tmp) / "no-raydo"),
                     "--manifest", str(manifest),
                     "--json-out", str(out_json),
                 ])

@@ -21,6 +21,9 @@ description: >-
   getNetworkCapabilities/getLinkProperties replies decode in the framework's
   own readers (REL3P2).
 app: fixtures/build/apps/pms-parcel.apk
+services:
+  - id: network
+    profile: "off"
 engine: native-preferred
 fallback: report-and-escalate
 api_level: 34

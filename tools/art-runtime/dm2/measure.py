@@ -2,7 +2,7 @@
 """measure.py -- D-M2a: measured facts for the M2 (per-session memory) diagnosis.
 
 Diagnosis only: this harness never touches the ART engine or the product code.
-It holds N (`--n`) real `acos serve --engine art` sessions of
+It holds N (`--n`) real `raydo serve --engine art` sessions of
 `fixtures/build/apps/counter.apk`, settles 60 s after the LAST first frame (the
 exact W57/M2 state: `tools/art-runtime/d2_warm.py` semantics), and then dumps the
 actual process trees and their `/proc/PID/smaps` so the per-session cost can be
@@ -22,7 +22,7 @@ and cgroup helpers; it does not change its verdict behaviour).
 Grouping (analysis):
   one rule per mapping pathname (libs, boot image, framework jar/dex, dalvik
   spaces, JIT cache, linear alloc, malloc, memfd/ashmem, fonts, resources, icu,
-  stacks, acos-art host/compositor, other). Every group reports Rss, Pss,
+  stacks, raydo-art host/compositor, other). Every group reports Rss, Pss,
   Private_Dirty, Private_Clean, Shared_Clean, Shared_Dirty, Swap and the Pss
   components. Across sessions, `sum(Pss)` is the system-wide unique-page total
   for that group (each page shared by k mappings contributes size/k to each of
@@ -185,7 +185,7 @@ def fds_of(pid):
         except OSError:
             pass
         out["memfd"].append(rec)
-        if "acos-gralloc" in target:
+        if "raydo-gralloc" in target:
             out["gralloc"].append(rec)
         elif "ashmem" in target:
             out["ashmem"].append(rec)
@@ -265,7 +265,7 @@ GROUPS = (
     "resources (apk)",
     "icu (.dat)",
     "stacks",
-    "acos-art host/compositor (anon)",
+    "raydo-art host/compositor (anon)",
     "other",
 )
 
@@ -302,7 +302,7 @@ def group_of(path, role):
             return "malloc (scudo/libc_malloc/[heap])"
         if anon:
             return "dalvik linear alloc + other dalvik anon"
-    if "acos-gralloc" in low:
+    if "raydo-gralloc" in low:
         return "gralloc memfd buffers"
     if "/memfd:" in low or low.startswith("memfd:") or "ashmem" in low \
             or "dmabuf" in low:
@@ -331,10 +331,10 @@ def group_of(path, role):
         return "malloc (scudo/libc_malloc/[heap])"
     if anon or low.startswith("[anon"):
         if role == "launcher":
-            return "acos-art host/compositor (anon)"
+            return "raydo-art host/compositor (anon)"
         return "other"
     if role == "launcher":
-        return "acos-art host/compositor (anon)"
+        return "raydo-art host/compositor (anon)"
     return "other"
 
 
@@ -343,7 +343,7 @@ def role_of(comm, exe, pid, daemon_pid):
         return "daemon"
     if comm == "bwrap":
         return "sandbox"
-    if comm == "acos-art":
+    if comm == "raydo-art":
         return "launcher"
     if comm in ("fixtures.counter", "dalvikvm64") or "dalvikvm" in (exe or ""):
         return "guest"
@@ -413,31 +413,31 @@ def run_phase(args):
         shutil.rmtree(evidence)
     raw_dir = evidence / "raw"
     raw_dir.mkdir(parents=True, exist_ok=True)
-    doc = {"schema": "acos-dm2-measure-run/1", "utc": uid(), "phase": "run",
+    doc = {"schema": "raydo-dm2-measure-run/1", "utc": uid(), "phase": "run",
            "n": args.n, "rep": args.rep, "settle_s": args.settle,
            "engine": "art", "apk": str(APK),
            "apk_sha256": benchlib.sha256_file(APK),
            "git_head": subprocess.run(
                ["git", "-C", str(REPO), "rev-parse", "HEAD"],
                capture_output=True, text=True).stdout.strip(),
-           "binary": args.acos, "binary_sha256": benchlib.sha256_file(args.acos),
+           "binary": args.raydo, "binary_sha256": benchlib.sha256_file(args.raydo),
            "host_before": d2_warm.host_now(), "launches": [], "ok": False}
-    art_bin = str(Path(args.acos).with_name("acos-art"))
-    doc["acos_art"] = art_bin
-    doc["acos_art_sha256"] = benchlib.sha256_file(art_bin)
+    art_bin = str(Path(args.raydo).with_name("raydo-art"))
+    doc["raydo_art"] = art_bin
+    doc["raydo_art_sha256"] = benchlib.sha256_file(art_bin)
     serve = daemon = sampler = None
     t0 = time.time()
     try:
-        probe = benchlib.binary_provenance(args.acos)
+        probe = benchlib.binary_provenance(args.raydo)
         doc["profile"] = probe.get("profile")
         doc["verdict_eligible_binary"] = probe.get("verdict_eligible")
         if not probe.get("verdict_eligible"):
             raise RuntimeError("refusing a non-release binary: %s"
                                % probe.get("not_eligible_reason"))
-        serve = d2_warm.Serve(args.acos, scratch, max_sessions=max(args.n + 2, 8))
+        serve = d2_warm.Serve(args.raydo, scratch, max_sessions=max(args.n + 2, 8))
         job = benchlib.cgroup_path(serve.proc.pid)
         if job is None:
-            raise RuntimeError("cannot resolve the job cgroup of acos serve")
+            raise RuntimeError("cannot resolve the job cgroup of raydo serve")
         doc["job_cgroup"] = str(job)
         daemon = serve.client()
         daemon.call("ping", {})
@@ -455,7 +455,7 @@ def run_phase(args):
         for i in range(args.n):
             before = d2_warm.descendants(serve.proc.pid)
             sid, base = d2_warm.launch_session(daemon, i, "dm2")
-            r = daemon.call("acos_launch", {"base": base, "apk": str(APK)})
+            r = daemon.call("raydo_launch", {"base": base, "apk": str(APK)})
             env = r["envelope"]
             value = env.get("result") or {}
             new = sorted(d2_warm.descendants(serve.proc.pid) - before)
@@ -552,7 +552,7 @@ def run_phase(args):
                 min(roots) if roots else 0, records,
                 "session %d" % i)
         doc["tree_host"] = tree_text(serve.proc.pid, records,
-                                     "acos serve (daemon) tree")
+                                     "raydo serve (daemon) tree")
         # per-session process anon+shmem (M2 attribution)
         per = []
         for i in range(args.n):
@@ -565,10 +565,10 @@ def run_phase(args):
         doc["per_session"] = per
         # guest heap properties (the launcher writes them into the session data dir)
         # The heap table the launcher bound into the sandbox: the run-exclusive
-        # data dir (ACOS_ART_DATA) holds the /data/acos.properties it ro-binds.
+        # data dir (RAYDO_ART_DATA) holds the /data/raydo.properties it ro-binds.
         # It is deleted with the acquisition, so it is copied here, at settle.
         props = {}
-        art_data = os.environ.get("ACOS_ART_DATA")
+        art_data = os.environ.get("RAYDO_ART_DATA")
         if art_data:
             for p in sorted(Path(art_data).glob("*.properties")):
                 props[str(p)] = read_text(p)
@@ -588,7 +588,7 @@ def run_phase(args):
         if daemon is not None:
             try:
                 for s in doc["launches"]:
-                    daemon.call("acos_destroy", {"base": {
+                    daemon.call("raydo_destroy", {"base": {
                         "request_id": "dm2-destroy-%s" % s["session_id"],
                         "session_id": s["session_id"]}})
             except Exception:  # noqa: BLE001
@@ -638,7 +638,7 @@ def run_phase(args):
 
 
 def scan_leftovers(scratch):
-    """Any ART guest / bwrap / acos-art still naming this rep's scratch."""
+    """Any ART guest / bwrap / raydo-art still naming this rep's scratch."""
     out = []
     for pid in all_pids():
         cmd = read_text("/proc/%d/cmdline" % pid).replace("\0", " ")
@@ -672,7 +672,7 @@ def analyse_evidence(root):
         d = json.loads(p.read_text())
         d["_dir"] = str(p.parent)
         runs.append(d)
-    doc = {"schema": "acos-dm2-analysis/1", "utc": uid(), "runs": {}}
+    doc = {"schema": "raydo-dm2-analysis/1", "utc": uid(), "runs": {}}
     for run in runs:
         n = run["n"]
         tag = "n%d-rep%d" % (n, run["rep"])
@@ -798,7 +798,7 @@ def analyse_evidence(root):
             "unique_mib": unique,
             "shared_mib": shared, "rep": run["rep"], "ok": run.get("ok"),
             "binary_sha256": run.get("binary_sha256"),
-            "acos_art_sha256": run.get("acos_art_sha256"),
+            "raydo_art_sha256": run.get("raydo_art_sha256"),
             "git_head": run.get("git_head"),
             "settle_s": run.get("settle_s"),
             "total_anon_shmem_mib": run.get("total_anon_shmem_mib"),
@@ -983,7 +983,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--phase", choices=("run", "analyze", "self-test"))
-    ap.add_argument("--acos")
+    ap.add_argument("--raydo")
     ap.add_argument("--n", type=int, default=1)
     ap.add_argument("--rep", type=int, default=0)
     ap.add_argument("--outdir", default=str(REPO / ".cache/dm2"))
@@ -997,10 +997,10 @@ def main(argv=None):
     if args.phase == "self-test":
         return self_test()
     if args.phase == "run":
-        if not args.acos:
-            ap.error("--acos is required")
-        if "/release/" not in args.acos.replace(os.sep, "/"):
-            print("dm2: refusing a non-release binary path %s" % args.acos,
+        if not args.raydo:
+            ap.error("--raydo is required")
+        if "/release/" not in args.raydo.replace(os.sep, "/"):
+            print("dm2: refusing a non-release binary path %s" % args.raydo,
                   file=sys.stderr)
             return 2
         Path(args.outdir).mkdir(parents=True, exist_ok=True)
@@ -1049,14 +1049,14 @@ def self_test():
     check("scudo", group_of("[anon:scudo:primary]", "guest")
           == "malloc (scudo/libc_malloc/[heap])")
     check("heap", group_of("[heap]", "guest") == "malloc (scudo/libc_malloc/[heap])")
-    check("gralloc", group_of("/memfd:acos-gralloc (deleted)", "guest")
+    check("gralloc", group_of("/memfd:raydo-gralloc (deleted)", "guest")
           == "gralloc memfd buffers")
     check("font", group_of("/system/fonts/Roboto-Regular.ttf", "guest")
           == "fonts (.ttf/.otf/.ttc)")
     check("icu", group_of("/system/usr/icu/icudt72l.dat", "guest") == "icu (.dat)")
     check("apk", group_of("/data/app/x/base.apk", "guest") == "resources (apk)")
     check("stack", group_of("[stack]", "guest") == "stacks")
-    check("launcher anon", group_of("", "launcher") == "acos-art host/compositor (anon)")
+    check("launcher anon", group_of("", "launcher") == "raydo-art host/compositor (anon)")
     print("dm2 self-test: %s" % ("ok" if ok else "FAILED"))
     return 0 if ok else 1
 

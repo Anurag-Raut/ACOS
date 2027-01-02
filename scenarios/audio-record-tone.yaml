@@ -1,0 +1,81 @@
+version: 1
+name: audio-record-tone
+description: >-
+  The microphone plays a 440 Hz WAV chosen by the agent through the typed
+  media.playback control op; 16 kHz mono and 44.1 kHz stereo AudioRecord
+  conversions both report the 440 Hz tone and the module status reports the
+  source and the frames the app read.
+app: fixtures/build/apps/audio-record-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+services:
+  - id: system.permissions
+    profile: real
+  - id: media.playback
+    profile: real
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.audiorecordprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: status, text: {exact: "READY audiorecordprobe"}}
+      timeout_ms: 20000
+  - service_ctl:
+      module: media.playback
+      op: set_microphone
+      args:
+        source: wav
+        path: fixtures/build/media/media-playback-probe/sample.wav
+        loop: false
+      expect:
+        ok: true
+        value:
+          source: wav
+          sample_rate: 44100
+          channels: 1
+          frames: 88200
+          duration_ms: 2000
+          loop: false
+  - service_ctl:
+      module: system.permissions
+      op: grant
+      args: {permission: "android.permission.RECORD_AUDIO"}
+      expect:
+        ok: true
+  - tap: {selector: {text: {exact: "Record16"}}}
+  - wait_for:
+      selector: {id: status, text: {contains: "RECORD16"}}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {exact: "RECORD16 state=1 frames=8000 rms=2895 peak=4094 freq=440 errors=0 saved=8000"}
+  - tap: {selector: {text: {exact: "Record44"}}}
+  - wait_for:
+      selector: {id: status, text: {contains: "RECORD44"}}
+      timeout_ms: 20000
+  - assert_text:
+      selector: {id: status}
+      text: {exact: "RECORD44 state=1 frames=22050 rms=2896 peak=4095 freq=440 errors=0 saved=44100"}
+  - service_ctl:
+      module: media.playback
+      op: status
+      args: {}
+      expect:
+        ok: true
+        value:
+          microphone:
+            source: wav
+            sample_rate: 44100
+            channels: 1
+            source_frames: 88200
+            duration_ms: 2000
+            loop: false
+            recording: false
+            active_records: 0
+            frames_read: 30050
+  - assert_no_crash: {}

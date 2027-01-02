@@ -1,10 +1,9 @@
 version: 1
 name: webview-settings-reject
 description: >-
-  A WebSettings value ACOS cannot honour (setAllowContentAccess(true))
-  must fail loudly: the setter throws UnsupportedOperationException naming the
-  setter and value and the app crashes with APP_CRASHED carrying the fatal
-  exception, never a silent pass.
+  An invalid WebSettings argument that stock Android 14 rejects
+  (setLayoutAlgorithm(null)) must throw IllegalArgumentException and crash the
+  uncaught caller with APP_CRASHED.
 app: fixtures/build/apps/webview-settings-probe.apk
 engine: native-preferred
 fallback: report-and-escalate

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Extract this probe's KEYPROBE records from an `acos logs --json` envelope.
+"""Extract this probe's KEYPROBE records from an `raydo logs --json` envelope.
 
-`acos launch` does not surface a guest's stdout, but the guest log buffer is
-readable through the session daemon (`acos logs --tag KEYPROBE --json`). The
+`raydo launch` does not surface a guest's stdout, but the guest log buffer is
+readable through the session daemon (`raydo logs --tag KEYPROBE --json`). The
 probe writes every check to both stdout and logd, so this is the same set of
 records, just carried by the channel the harness can read.
 

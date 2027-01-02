@@ -10,6 +10,7 @@ public final class AcosCookieManager extends CookieManager {
     private static final String TAG = "ACOSWvCookie";
     private final WebViewChromiumFactoryProvider mProvider;
     private volatile boolean mAcceptCookie = true;
+    private volatile boolean mAcceptFileSchemeCookies;
 
     AcosCookieManager(WebViewChromiumFactoryProvider provider) {
         mProvider = provider;
@@ -40,7 +41,7 @@ public final class AcosCookieManager extends CookieManager {
             return mProvider.transport(null).call(op, params).result();
         } catch (Exception e) {
             throw new IllegalStateException(
-                    "ACOS WebView provider: CookieManager." + op + " failed: " + e, e);
+                    "Raydo WebView provider: CookieManager." + op + " failed: " + e, e);
         }
     }
 
@@ -75,7 +76,7 @@ public final class AcosCookieManager extends CookieManager {
         WebViewChromiumCore core = WebViewChromiumCore.forWebView(webview);
         if (core == null) {
             throw new IllegalArgumentException(
-                    "ACOS WebView provider: setAcceptThirdPartyCookies on a WebView without a provider");
+                    "Raydo WebView provider: setAcceptThirdPartyCookies on a WebView without a provider");
         }
         core.setAcceptThirdPartyCookies(accept);
     }
@@ -131,14 +132,14 @@ public final class AcosCookieManager extends CookieManager {
 
     @Override
     public void removeSessionCookies(ValueCallback<Boolean> callback) {
-        boolean ok = true;
+        boolean removed = false;
         try {
-            call("cookie.removeSession", new JSONObject());
+            JSONObject result = call("cookie.removeSession", new JSONObject());
+            removed = result.optInt("removed", 0) > 0;
         } catch (RuntimeException e) {
             Log.w(TAG, "removeSessionCookies failed: " + e);
-            ok = false;
         }
-        postCallback(callback, ok);
+        postCallback(callback, removed);
     }
 
     @Override
@@ -152,14 +153,14 @@ public final class AcosCookieManager extends CookieManager {
 
     @Override
     public void removeAllCookies(ValueCallback<Boolean> callback) {
-        boolean ok = true;
+        boolean removed = false;
         try {
-            call("cookie.removeAll", new JSONObject());
+            JSONObject result = call("cookie.removeAll", new JSONObject());
+            removed = result.optInt("removed", 0) > 0;
         } catch (RuntimeException e) {
             Log.w(TAG, "removeAllCookies failed: " + e);
-            ok = false;
         }
-        postCallback(callback, ok);
+        postCallback(callback, removed);
     }
 
     @Override
@@ -175,6 +176,18 @@ public final class AcosCookieManager extends CookieManager {
         } catch (RuntimeException e) {
             Log.w(TAG, "removeExpiredCookie failed: " + e);
         }
+    }
+
+    public boolean hasCookies(boolean privateBrowsing) {
+        return hasCookies();
+    }
+
+    protected boolean allowFileSchemeCookiesImpl() {
+        return mAcceptFileSchemeCookies;
+    }
+
+    protected void setAcceptFileSchemeCookiesImpl(boolean accept) {
+        mAcceptFileSchemeCookies = accept;
     }
 
     @Override

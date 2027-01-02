@@ -1,0 +1,16 @@
+[package]
+name = "raydo-seccomp-guard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "LD_PRELOAD guard that installs the audited raydo-sandbox seccomp-bpf filter after execve, for the arm64 qemu transport (W191-A)."
+
+[lib]
+name = "raydo_seccomp_guard"
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+raydo-sandbox = { path = "../raydo-sandbox" }
+libc = "0.2"

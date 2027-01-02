@@ -15,7 +15,7 @@
      }
  }
  
-+/// ACOS patch (BUILDCACHE): make `SCCACHE_BASEDIRS` mean for Rust what it already
++/// Raydo patch (BUILDCACHE): make `SCCACHE_BASEDIRS` mean for Rust what it already
 +/// means for C/C++, i.e. "these directories hold interchangeable checkouts of one
 +/// tree".
 +///
@@ -27,7 +27,7 @@
 +///
 +/// A value below a base directory hashes as `<basedir>` plus its path below that
 +/// base directory with one leading component removed. That component is the
-+/// interchangeable part: the worktree directory (`.../acos/t3-1a2b`) or, when the
++/// interchangeable part: the worktree directory (`.../raydo/t3-1a2b`) or, when the
 +/// base directory is itself a checkout, nothing at all.
 +///
 +/// Values that a compile *depends* on (the env-deps rustc records in its
@@ -86,7 +86,7 @@
              .cloned()
              .collect();
          env_vars.sort();
-+        // ACOS patch: the variables rustc itself recorded as dependencies were
++        // Raydo patch: the variables rustc itself recorded as dependencies were
 +        // hashed verbatim above, so a crate that bakes an absolute path into its
 +        // artifact (`CARGO_MANIFEST_DIR`) keeps one entry per checkout. The rest
 +        // are hashed only for cacheability, and a path-valued one under a base
@@ -121,7 +121,7 @@
          }
          // 9. The cwd of the compile. This will wind up in the rlib.
 -        cwd.hash(&mut HashToDigest { digest: &mut m });
-+        //    ACOS patch: see `normalized_basedir_value`.
++        //    Raydo patch: see `normalized_basedir_value`.
 +        m.update(&normalized_basedir_value(cwd.as_os_str().as_encoded_bytes(), storage.basedirs()));
          // 10. The version of the compiler.
          self.version.hash(&mut HashToDigest { digest: &mut m });

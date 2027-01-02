@@ -18,6 +18,8 @@ capabilities:
 expectation: pass
 budgets: {memory_mib: 1024, wall_ms: 240000}
 services:
+  - id: network
+    profile: "off"
   - id: system.permissions
     profile: real
     config:

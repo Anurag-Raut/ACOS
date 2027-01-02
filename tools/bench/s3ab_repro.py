@@ -5,7 +5,7 @@ The H6/P5 loop already runs the exact task that S3 found the two reset defects
 in (`launch -> inspect -> tap -> observe -> assert -> reset`). Two things make
 it unsuitable as a *failure* reproducer at scale:
 
-* `acos_bench.py` deletes the loop scratch directory in `finally`, so the
+* `raydo_bench.py` deletes the loop scratch directory in `finally`, so the
   per-session `session-exit.json` (the guard line, the guest's own crash line,
   its stdout/stderr tail and the C1/layer evidence) is gone by the time a
   failure is visible in the merged JSON; and
@@ -29,13 +29,13 @@ Usage (always under the ART lock + guard):
 
   tools/art-runtime/run-exclusive.sh --task S3AB -- \
     tools/guard/guarded.sh --mem 24G --time 590 -- \
-    python3 tools/bench/s3ab_repro.py --acos target/release/acos \
+    python3 tools/bench/s3ab_repro.py --raydo target/release/raydo \
       --out .cache/s3ab/repro-n20-on.json \
       --scratch .cache/s3ab/repro-n20-on \
       --n 20 --tasks 1 --reps 30 --animations on
 
 `--tasks` is the number of **measured** tasks per session per rep; a rep is
-`n * tasks` tasks. `--reps` repeats whole serve cohorts (a fresh `acos serve`
+`n * tasks` tasks. `--reps` repeats whole serve cohorts (a fresh `raydo serve`
 each time, like S3's per-cell reps).
 """
 
@@ -72,7 +72,7 @@ def _on_term(signum, _frame):
     """Make SIGTERM/SIGINT unwind through p5's `finally` (serve.close()).
 
     `guarded.sh` sends SIGTERM at its wall clock. Without this, Python dies
-    without running `finally`, and `acos serve` (started in its own session by
+    without running `finally`, and `raydo serve` (started in its own session by
     `d2_warm.Serve`) survives as an orphan holding 20–40 sessions. The outer
     cleanup below is the second line of defence.
     """
@@ -128,7 +128,7 @@ def cleanup_scratch(scratch_root: Path) -> int:
 
 def with_arm(tool: str, args: dict, animations: str) -> dict:
     """Attach the animation arm to the launch (reset inherits the session arm)."""
-    if tool == "acos_launch" and "animations" not in args:
+    if tool == "raydo_launch" and "animations" not in args:
         args = dict(args)
         args["animations"] = animations
     return args
@@ -213,7 +213,7 @@ def run_rep(args, rep: int, scratch: Path) -> dict:
 
     p5.TaskRunner.call = call_with_arm
     argv = [
-        "--acos", str(Path(args.acos).resolve()),
+        "--raydo", str(Path(args.raydo).resolve()),
         "--out", str(out_json),
         "--scratch", str(scratch),
         "--n", str(args.n),
@@ -285,7 +285,7 @@ def run_rep(args, rep: int, scratch: Path) -> dict:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--acos", required=True)
+    parser.add_argument("--raydo", required=True)
     parser.add_argument("--out", required=True)
     parser.add_argument("--scratch", required=True)
     parser.add_argument("--n", type=int, default=20)
@@ -302,7 +302,7 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGTERM, _on_term)
     signal.signal(signal.SIGINT, _on_term)
 
-    # Resolve every path before p5 hands it to `acos serve`/`Serve`, whose
+    # Resolve every path before p5 hands it to `raydo serve`/`Serve`, whose
     # subprocesses run with cwd=REPO (the main checkout): a relative scratch
     # would put the socket in the main tree and never be found here.
     scratch_root = Path(args.scratch).resolve()
@@ -374,11 +374,11 @@ def main(argv: list[str] | None = None) -> int:
         cleanup_scratch(scratch_root)
 
     summary = {
-        "schema": "acos-s3ab-repro/1",
+        "schema": "raydo-s3ab-repro/1",
         "started_utc": started,
         "finished_utc": benchlib.utc_now(),
-        "acos": str(Path(args.acos).resolve()),
-        "binary_sha256": benchlib.binary_provenance(str(Path(args.acos).resolve())).get("sha256"),
+        "raydo": str(Path(args.raydo).resolve()),
+        "binary_sha256": benchlib.binary_provenance(str(Path(args.raydo).resolve())).get("sha256"),
         "n": args.n,
         "tasks_per_session": args.tasks,
         "reps": len(reps),

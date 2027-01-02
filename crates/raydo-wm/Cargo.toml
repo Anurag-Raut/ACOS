@@ -1,0 +1,36 @@
+[package]
+name = "raydo-wm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Raydo in-process WindowManager, compositor, input dispatcher, IME and vsync state machines (VM-independent, pure Rust)"
+
+[lib]
+name = "raydo_wm"
+path = "src/lib.rs"
+
+[dependencies]
+raydo-parcel = { path = "../raydo-parcel" }
+raydo-aidl = { path = "../raydo-aidl" }
+raydo-protocol = { path = "../raydo-protocol" }
+raydo-render = { path = "../raydo-render" }
+bytemuck = "1"
+rustix = { version = "1.1", features = ["fs", "net", "event", "time"] }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+raydo-dex = { path = "../raydo-dex" }
+proptest = "1"
+
+[[bench]]
+name = "wm_bench"
+harness = false
+
+[[example]]
+name = "derive_layouts"
+path = "examples/derive_layouts.rs"
+
+[[example]]
+name = "replay_report"
+path = "examples/replay_report.rs"

@@ -1,0 +1,26 @@
+version: 1
+name: negative-arm64-hello-jni-wrong
+description: >-
+  Require a wrong ISA value on the arm64-v8a-only hello-jni app; must fail.
+app: fixtures/build/apps/hello-jni-arm64.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: fail
+budgets: {memory_mib: 1536, wall_ms: 60000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.hellojni/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector:
+        class: android.widget.TextView
+        text: {contains: "stringFromJNI=Hello from native C"}
+      timeout_ms: 15000
+  - assert_text:
+      selector:
+        class: android.widget.TextView
+        text: {contains: "stringFromJNI=Hello from native C"}
+      text: {contains: "archFromJNI=isa=not-aarch64"}

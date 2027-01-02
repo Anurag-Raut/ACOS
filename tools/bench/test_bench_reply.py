@@ -91,8 +91,8 @@ def launch_compact(count_text="0", tree_path=None, pixels=True):
 
 class TreeShapeTest(unittest.TestCase):
     def test_inline_full_tree_is_used_as_is(self):
-        res = R.result_of(launch_inline(), "acos_launch")
-        tree = R.full_tree(res, "acos_launch")
+        res = R.result_of(launch_inline(), "raydo_launch")
+        tree = R.full_tree(res, "raydo_launch")
         self.assertEqual(len(R.nodes(tree)), 5)
         self.assertEqual(R.count_text(tree), "0")
         R.require_counter_screen(tree, "reference")
@@ -103,7 +103,7 @@ class TreeShapeTest(unittest.TestCase):
             path.parent.mkdir()
             path.write_text(json.dumps(counter_nodes("0")))
             envelope_ = launch_compact(tree_path=str(path))
-            res, tree = R.require_launch(envelope_, "acos_launch")
+            res, tree = R.require_launch(envelope_, "raydo_launch")
             # NOT the compact page: the full fixture tree (5 recursive nodes here).
             self.assertNotIn("compact", tree)
             self.assertEqual(len(R.nodes(tree)), 5)
@@ -113,8 +113,8 @@ class TreeShapeTest(unittest.TestCase):
     def test_compact_page_without_tree_path_fails_loudly(self):
         # This is the integration failure: a page walked as if it were the screen.
         with self.assertRaises(R.ReplyShapeError) as ctx:
-            R.full_tree(R.result_of(launch_compact(tree_path=None), "acos_launch"),
-                        "acos_launch")
+            R.full_tree(R.result_of(launch_compact(tree_path=None), "raydo_launch"),
+                        "raydo_launch")
         self.assertIn("names no `tree_path`", str(ctx.exception))
 
     def test_tree_path_naming_a_compact_page_is_refused(self):
@@ -123,19 +123,19 @@ class TreeShapeTest(unittest.TestCase):
             path.write_text(json.dumps(compact_page()))
             with self.assertRaises(R.ReplyShapeError) as ctx:
                 R.full_tree(R.result_of(launch_compact(tree_path=str(path)),
-                                        "acos_launch"), "acos_launch")
+                                        "raydo_launch"), "raydo_launch")
         self.assertIn("is not a full tree", str(ctx.exception))
 
     def test_missing_tree_path_file_fails_loudly(self):
         with self.assertRaises(R.ReplyShapeError):
             R.full_tree(R.result_of(launch_compact(tree_path="/nope/5.json"),
-                                    "acos_launch"), "acos_launch")
+                                    "raydo_launch"), "raydo_launch")
 
     def test_tree_without_nodes_fails_loudly(self):
         result = launch_inline()["result"]
         result["tree"] = {"nothing": True}
         with self.assertRaises(R.ReplyShapeError) as ctx:
-            R.full_tree(result, "acos_launch")
+            R.full_tree(result, "raydo_launch")
         self.assertIn("neither a full tree", str(ctx.exception))
 
 
@@ -177,16 +177,16 @@ class CounterScreenTest(unittest.TestCase):
 
 class FrameTest(unittest.TestCase):
     def test_pixel_frame_md5_is_read(self):
-        res = R.result_of(launch_inline(pixels=True), "acos_launch")
-        self.assertEqual(R.frame_md5(res, "acos_launch"), "a" * 32)
+        res = R.result_of(launch_inline(pixels=True), "raydo_launch")
+        self.assertEqual(R.frame_md5(res, "raydo_launch"), "a" * 32)
 
     def test_metadata_frame_without_pixels_is_an_error(self):
         # The `two consecutive settled captures differ: [None, None]` failure:
         # a launch that did not ask for pixels has an empty md5, so a comparison
         # of two such replies is meaningless. Fail at the field, not with None.
         with self.assertRaises(R.ReplyShapeError) as ctx:
-            R.frame_md5(R.result_of(launch_inline(pixels=False), "acos_launch"),
-                        "acos_launch")
+            R.frame_md5(R.result_of(launch_inline(pixels=False), "raydo_launch"),
+                        "raydo_launch")
         self.assertIn("pixels:true", str(ctx.exception))
 
     def test_identical_captures(self):
@@ -204,19 +204,19 @@ class FrameTest(unittest.TestCase):
     def test_capture_reply_needs_frame_seq(self):
         result = {"frame": {"md5": "a" * 32}}
         with self.assertRaises(R.ReplyShapeError):
-            R.require_capture(envelope(result), "acos_observe")
+            R.require_capture(envelope(result), "raydo_observe")
 
 
 class ScreenshotTest(unittest.TestCase):
     def test_reported_path_is_used(self):
         path, meta = R.screenshot_path(
-            {"screenshot": {"path": "/tmp/x/m5.png", "bytes": 10}}, "acos_observe")
+            {"screenshot": {"path": "/tmp/x/m5.png", "bytes": 10}}, "raydo_observe")
         self.assertEqual(str(path), "/tmp/x/m5.png")
         self.assertEqual(meta["bytes"], 10)
 
     def test_absent_screenshot_block_is_an_error(self):
         with self.assertRaises(R.ReplyShapeError):
-            R.screenshot_path({}, "acos_observe")
+            R.screenshot_path({}, "raydo_observe")
 
 
 class VerbReplyTest(unittest.TestCase):
@@ -224,14 +224,14 @@ class VerbReplyTest(unittest.TestCase):
         result = launch_inline()["result"]
         del result["settle"]
         with self.assertRaises(R.ReplyShapeError) as ctx:
-            R.require_launch(envelope(result), "acos_launch")
+            R.require_launch(envelope(result), "raydo_launch")
         self.assertIn("settle", str(ctx.exception))
 
     def test_renamed_launched_field_fails_loudly(self):
         result = launch_inline()["result"]
         result["started"] = result.pop("launched")
         with self.assertRaises(R.ReplyShapeError) as ctx:
-            R.require_launch(envelope(result), "acos_launch")
+            R.require_launch(envelope(result), "raydo_launch")
         self.assertIn("launched", str(ctx.exception))
 
     def test_reset_needs_state_and_frame_seq(self):
@@ -239,20 +239,20 @@ class VerbReplyTest(unittest.TestCase):
                   "tree_path": None, "tree": counter_nodes("0"),
                   "settle": {"mode": "strict", "settled": True, "bound": "x"}}
         with self.assertRaises(R.ReplyShapeError):
-            R.require_reset(envelope(result), "acos_reset")
+            R.require_reset(envelope(result), "raydo_reset")
 
     def test_tap_needs_the_phase_fields(self):
         with self.assertRaises(R.ReplyShapeError):
-            R.require_tap(envelope({"settle": {"mode": "strict"}}), "acos_tap")
+            R.require_tap(envelope({"settle": {"mode": "strict"}}), "raydo_tap")
         # The verdict is the TOP-LEVEL `state_changed`. settle.state_changed is
-        # null in strict mode (acos-art SettleTiming), so a bench that reads it
+        # null in strict mode (raydo-art SettleTiming), so a bench that reads it
         # from settle checks nothing: `None is not False` was always true.
         with self.assertRaises(R.ReplyShapeError) as ctx:
             R.require_tap(envelope({"settle": {"mode": "strict", "settled": True,
                                                "bound": "state-commit",
                                                "state_changed": None,
                                                "ack_ms": 1.0,
-                                               "frame_ms": 2.0}}), "acos_tap")
+                                               "frame_ms": 2.0}}), "raydo_tap")
         self.assertIn("result.state_changed", str(ctx.exception))
         # A present-but-false verdict is a legitimate failed tap, not a shape
         # error: the field exists, the check still fails the step.
@@ -261,7 +261,7 @@ class VerbReplyTest(unittest.TestCase):
                       "settle": {"mode": "strict", "settled": True,
                                  "bound": "state-commit", "ack_ms": 1.0,
                                  "frame_ms": 2.0, "state_changed": None}}),
-            "acos_tap")
+            "raydo_tap")
         self.assertFalse(res["state_changed"])
         self.assertIsNone(settle["state_changed"])
         self.assertEqual(settle["ack_ms"], 1.0)
@@ -270,16 +270,16 @@ class VerbReplyTest(unittest.TestCase):
         with self.assertRaises(R.ReplyShapeError) as ctx:
             R.result_of({"ok": False, "error": {"code": "INVALID_ARGUMENT",
                                                "message": "screenshot outside"}},
-                        "acos_observe")
+                        "raydo_observe")
         self.assertIn("INVALID_ARGUMENT", str(ctx.exception))
 
     def test_destroy_needs_teardown_verified(self):
         with self.assertRaises(R.ReplyShapeError):
             R.require_destroy(envelope({"teardown": {"lifecycle": "x"}}),
-                              "acos_destroy")
+                              "raydo_destroy")
         _, teardown = R.require_destroy(
             envelope({"teardown": {"verified": True, "lifecycle": "x"}}),
-            "acos_destroy")
+            "raydo_destroy")
         self.assertTrue(teardown["verified"])
 
 

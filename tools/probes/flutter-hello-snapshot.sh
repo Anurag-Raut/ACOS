@@ -5,7 +5,7 @@
 #   .cache/flutter-1/lib-x86_64/libapp_probe.so
 #
 # It is the same `dart:ui`-only fixture as `fixtures/apps/flutter-hello/lib/
-# main.dart` plus `print("ACOS_DART_MAIN entered")` at the top of `main()`, so a
+# main.dart` plus `print("RAYDO_DART_MAIN entered")` at the top of `main()`, so a
 # confined run logs a hard proof that the engine executed the app snapshot.
 #
 # It reuses `.cache/flutter-1/engine/{linux64/gen_snapshot,patched/...}` and the
@@ -18,7 +18,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 CACHE="$ROOT/.cache/flutter-1"
 PATCHED="$CACHE/engine/patched/flutter_patched_sdk_product"
 APP_DIR="$ROOT/fixtures/apps/flutter-hello"
-SRC="$ROOT/crates/acos-jni/tests/data/flutter_probe_main.dart"
+SRC="$ROOT/crates/raydo-jni/tests/data/flutter_probe_main.dart"
 OUT="$CACHE/lib-x86_64/libapp_probe.so"
 WORK="$ROOT/target/tmp/flutter-hello-snapshot"
 DART_SDK="${DART_SDK:-/opt/dart-sdk}"

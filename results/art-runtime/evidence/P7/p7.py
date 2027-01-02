@@ -6,11 +6,11 @@ Diagnosis only. Nothing in ``crates/`` is changed; every measurement goes
 through the release binaries' own public surface:
 
   * M4 / M3 use the daemon an agent uses (`acos serve` + newline-JSON on its
-    unix socket) and the two verbs an agent uses (`acos_launch`,
-    `acos_observe`, `acos_observe_tree`, `acos_destroy`).
-  * `phases` spawns `acos-art` with exactly the argv/environment
+    unix socket) and the two verbs an agent uses (`raydo_launch`,
+    `raydo_observe`, `raydo_observe_tree`, `raydo_destroy`).
+  * `phases` spawns `raydo-art` with exactly the argv/environment
     `crates/acos-cli/src/engine/art.rs::ArtSession::start` uses, so the host
-    phase ladder (`ACOS_ART_STAGE_TIMING`, an existing env-gated trace) and the
+    phase ladder (`RAYDO_ART_STAGE_TIMING`, an existing env-gated trace) and the
     guest marker ladder (`ACOSLAUNCH_GUEST_STDOUT_FILE`, an existing tee) line
     up with the real daemon path.
 
@@ -50,8 +50,8 @@ sys.path.insert(0, str(REPO / "tools/bench"))
 import benchlib  # noqa: E402
 import bench_reply  # noqa: E402  (BENCHFIX: the reply/tree contract)
 
-BIN = REPO / "target/release/acos"
-ART_BIN = REPO / "target/release/acos-art"
+BIN = REPO / "target/release/raydo"
+ART_BIN = REPO / "target/release/raydo-art"
 APK = REPO / "fixtures/build/apps/counter.apk"
 SYSROOT = REPO / ".cache/art/sysroot"
 COUNT_RID = "dev.acos.fixtures.counter:id/count"
@@ -204,10 +204,10 @@ def start_daemon(scratch, tag, boot_cache=None):
     if sock.exists():
         sock.unlink()
     env = dict(os.environ)
-    env["ACOS_RUNTIME_DIR"] = str(scratch / ("rt-%s" % tag))
-    env["ACOS_CACHE_DIR"] = str(scratch / ("cache-%s" % tag))
+    env["RAYDO_RUNTIME_DIR"] = str(scratch / ("rt-%s" % tag))
+    env["RAYDO_CACHE_DIR"] = str(scratch / ("cache-%s" % tag))
     if boot_cache is not None:
-        env["ACOS_BOOT_IMAGE_CACHE"] = str(boot_cache)
+        env["RAYDO_BOOT_IMAGE_CACHE"] = str(boot_cache)
     t0 = time.perf_counter()
     proc = subprocess.Popen(
         [str(BIN), "serve", "--socket", str(sock), "--idle-timeout", "600",
@@ -243,16 +243,16 @@ def make_reference(scratch, boot_cache=None):
         # BENCHFIX: `pixels: true` is what makes the launch reply's frame a real
         # capture with an md5 (on rel-030 a metadata-only frame carries ""), and the
         # screen is read from the full tree the reply points at, not from a compact
-        # page.  The two captures are frame-only `acos_observe` replies: FB2c
+        # page.  The two captures are frame-only `raydo_observe` replies: FB2c
         # confines a `screenshot: <path>` to the session's artifacts directory, so
         # the old `<scratch>/ref-N.png` was an argument error and both captures
         # came back with no frame at all.
-        ms, r = d.call("acos_launch", {"base": base, "apk": str(APK), "pixels": True})
+        ms, r = d.call("raydo_launch", {"base": base, "apk": str(APK), "pixels": True})
         res, res_tree = bench_reply.require_launch(r.get("envelope"), "reference launch")
         bench_reply.require_counter_screen(res_tree, "reference launch")
         md5s = []
         for i in (1, 2):
-            _ms, rr = d.call("acos_observe", {"base": base, "tree": False})
+            _ms, rr = d.call("raydo_observe", {"base": base, "tree": False})
             _value, md5 = bench_reply.require_capture(
                 rr.get("envelope"), "reference capture %d" % i)
             md5s.append(md5)
@@ -262,7 +262,7 @@ def make_reference(scratch, boot_cache=None):
         if launch_md5 != md5:
             raise RuntimeError("launch frame %s != settled capture %s"
                                % (launch_md5, md5))
-        d.call("acos_destroy", {"base": base})
+        d.call("raydo_destroy", {"base": base})
         d.close()
         return {"md5": md5, "nodes": len(nodes_of(res_tree)),
                 "count_text": count_text(res_tree), "daemon_start_ms": sock_ms,
@@ -283,7 +283,7 @@ def one_launch(d, base, ref_md5, scratch, tag, t0, t0_utc):
     row["launch_start_ms"] = (t_launch_send - t0) * 1000.0
     # BENCHFIX: pixels give the reply a real capture md5 (M3 compares it to the
     # reference); the screen is the full tree, never the compact page.
-    launch_ms, reply = d.call("acos_launch", {"base": base, "apk": str(APK),
+    launch_ms, reply = d.call("raydo_launch", {"base": base, "apk": str(APK),
                                               "pixels": True})
     env = reply.get("envelope") or {}
     row["launch_wall_ms"] = launch_ms
@@ -310,7 +310,7 @@ def one_launch(d, base, ref_md5, scratch, tag, t0, t0_utc):
         # observing real captures until one is (P6's screencap poll).
         while polls < 30:
             polls += 1
-            ms, r = d.call("acos_observe", {"base": base, "tree": False})
+            ms, r = d.call("raydo_observe", {"base": base, "tree": False})
             fr = ((r.get("envelope") or {}).get("result") or {}).get("frame") or {}
             if fr.get("md5") == ref_md5:
                 accepted = ("poll", (time.perf_counter() - t_launch_send) * 1000.0,
@@ -328,7 +328,7 @@ def one_launch(d, base, ref_md5, scratch, tag, t0, t0_utc):
     row["frame_landed_ms"] = (None if accepted[2] is None
                               else row["launch_start_ms"] + accepted[2])
     # P6's rule: re-read the tree AFTER the accepted frame.
-    tv_ms, tv = d.call("acos_observe_tree", {"base": base})
+    tv_ms, tv = d.call("raydo_observe_tree", {"base": base})
     vres, vtree = bench_reply.require_tree_read(tv.get("envelope"),
                                                 "M3/M4 verify tree")
     row["verify_tree_wall_ms"] = tv_ms
@@ -361,15 +361,15 @@ def phase_m4(scratch, reps, ref, out):
         d = Daemon(sock)
         # warm-up: one launch+destroy, discarded (P6's "previous process warm")
         b = {"session_id": "s_warm0"}
-        d.call("acos_launch", {"base": b, "apk": str(APK)})
-        d.call("acos_destroy", {"base": b})
+        d.call("raydo_launch", {"base": b, "apk": str(APK)})
+        d.call("raydo_destroy", {"base": b})
         for i in range(reps):
             base = {"session_id": "s_m4_%d" % i}
             row = {"rep": i, "phase": "M4", "host": host_now()}
             t0, t0_utc = time.perf_counter(), utc()
             r = one_launch(d, base, ref["md5"], scratch, "m4-%d" % i, t0, t0_utc)
             row.update(r)
-            dms, dr = d.call("acos_destroy", {"base": base})
+            dms, dr = d.call("raydo_destroy", {"base": base})
             row["destroy_wall_ms"] = dms
             row["destroy_clean"] = bool(((dr.get("envelope") or {}).get("result") or {})
                                         .get("teardown", {}).get("verified"))
@@ -381,7 +381,7 @@ def phase_m4(scratch, reps, ref, out):
     finally:
         stop_daemon(proc)
     payload = {"phase": "M4", "rows": rows, "daemon_start_ms": sock_ms,
-               "definition": "daemon already up, app not running -> acos_launch -> "
+               "definition": "daemon already up, app not running -> raydo_launch -> "
                              "first frame byte-identical to the verified count-0 reference",
                "utc": utc()}
     benchlib.write_json(str(out), payload)
@@ -408,7 +408,7 @@ def phase_m3(scratch, reps, ref, out, drop, boot_cache=None):
             if r.get("frame_landed_ms") is not None and r.get("launch_start_ms") is not None:
                 row["cold_frame_ms"] = r["launch_start_ms"] + r["frame_landed_ms"]
             if r.get("ok"):
-                dms, dr = d.call("acos_destroy", {"base": base})
+                dms, dr = d.call("raydo_destroy", {"base": base})
                 row["destroy_wall_ms"] = dms
             d.close()
         finally:
@@ -419,7 +419,7 @@ def phase_m3(scratch, reps, ref, out, drop, boot_cache=None):
                  row.get("launch_wall_ms", -1), row.get("m3_ms", -1), row.get("ok")),
               flush=True)
     payload = {"phase": "M3-cold-cache" if drop else "M3", "rows": rows,
-               "definition": "nothing running -> acos serve + acos_launch -> first frame "
+               "definition": "nothing running -> acos serve + raydo_launch -> first frame "
                              "byte-identical to the verified count-0 reference",
                "page_cache_dropped": bool(drop), "utc": utc()}
     benchlib.write_json(str(out), payload)
@@ -431,7 +431,7 @@ STAGE_RE = None
 
 
 def phase_phases(scratch, reps, out):
-    """Spawn acos-art exactly as ArtSession::start does, and time the ladder."""
+    """Spawn raydo-art exactly as ArtSession::start does, and time the ladder."""
     rows = []
     for i in range(reps):
         run = scratch / ("ph%d" % i)
@@ -444,7 +444,7 @@ def phase_phases(scratch, reps, out):
             "ACOSLAUNCH_INTERACTIVE": "1",
             "ACOSLAUNCH_LIVE_PROBE": "1",
             "ACOSLAUNCH_FRAME_WAIT_SECS": "3",     # art.rs DEFAULT_FRAME_WAIT_SECS
-            "ACOS_ART_STAGE_TIMING": "1",
+            "RAYDO_ART_STAGE_TIMING": "1",
             "ACOSLAUNCH_GUEST_STDOUT_FILE": str(tee),
         })
         t0 = time.perf_counter()
@@ -459,8 +459,8 @@ def phase_phases(scratch, reps, out):
         def read_err(p=proc):
             for line in p.stderr:
                 ms = (time.perf_counter() - t0) * 1000.0
-                if "acos-art: stage " in line:
-                    name = line.split("acos-art: stage ", 1)[1].split()[0]
+                if "raydo-art: stage " in line:
+                    name = line.split("raydo-art: stage ", 1)[1].split()[0]
                     with lock:
                         host_stages.append({"name": name, "recv_ms": ms, "line": line.strip()})
 
@@ -556,7 +556,7 @@ def phase_phases(scratch, reps, out):
               flush=True)
         shutil.rmtree(run, ignore_errors=True)
     payload = {"phase": "phases", "rows": rows, "utc": utc(),
-               "argv": "acos-art launch --apk <counter.apk> --until activity-resumed "
+               "argv": "raydo-art launch --apk <counter.apk> --until activity-resumed "
                        "--out <art-frames>  (env: ACOSLAUNCH_INTERACTIVE=1, "
                        "ACOSLAUNCH_LIVE_PROBE=1, ACOSLAUNCH_FRAME_WAIT_SECS=3)"}
     benchlib.write_json(str(out), payload)

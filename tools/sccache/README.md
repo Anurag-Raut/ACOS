@@ -1,4 +1,4 @@
-# Shared compiler cache (sccache) for ACOS worktrees
+# Shared compiler cache (sccache) for Raydo worktrees
 
 `sccache` is the shared compiler cache every agent worktree uses. `tools/dev/agent-env.sh`
 is the only place that wires it up; `docs/DEV_WORKFLOW.md` ("Shared compiler
@@ -23,7 +23,7 @@ script records and verifies:
 
 The build uses `--no-default-features`, i.e. the local disk cache only. The
 remote-storage backends (S3/GCS/Azure/…) pull in `opendal`, which requires a
-newer rustc than the host toolchain (1.90.0), and ACOS does not use them.
+newer rustc than the host toolchain (1.90.0), and Raydo does not use them.
 
 ## Why the patch (`sccache-basedirs-cwd.patch`)
 
@@ -46,7 +46,7 @@ The patch (≈120 lines including comments, `src/compiler/rust.rs` only):
 
 1. **cwd** — a cwd below a base directory hashes as `<basedir>` plus its path
    below the base directory with one leading component removed. That component
-   is the interchangeable part: the worktree directory (`…/acos/t3-1a2b`) or,
+   is the interchangeable part: the worktree directory (`…/raydo/t3-1a2b`) or,
    when the base directory is itself a checkout (`<main checkout>`),
    nothing at all.
 2. **`CARGO_*`** — a variable that rustc recorded in its dep-info as a real

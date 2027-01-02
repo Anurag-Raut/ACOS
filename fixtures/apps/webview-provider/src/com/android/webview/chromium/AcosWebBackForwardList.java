@@ -13,12 +13,15 @@ final class AcosWebBackForwardList extends WebBackForwardList {
         private final String mUrl;
         private final String mTitle;
         private final String mOriginalUrl;
+        private final Bitmap mFavicon;
 
-        AcosWebHistoryItem(int id, String url, String title, String originalUrl) {
+        AcosWebHistoryItem(int id, String url, String title, String originalUrl,
+                Bitmap favicon) {
             mOriginalUrl = originalUrl;
             mId = id;
             mUrl = url;
             mTitle = title;
+            mFavicon = favicon;
         }
 
         public int getId() {
@@ -42,7 +45,7 @@ final class AcosWebBackForwardList extends WebBackForwardList {
 
         @Override
         public Bitmap getFavicon() {
-            return null;
+            return mFavicon;
         }
 
         @Override

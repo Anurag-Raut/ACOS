@@ -1,6 +1,6 @@
 package com.android.webview.chromium;
 
-// WV2: the guest side of the ACOS WebView wire protocol
+// WV2: the guest side of the Raydo WebView wire protocol
 // (results/handoff/WVB/WIRE.md §1-§5, normative; the broker's
 // `crates/acos-webview/src/wire.rs` is the executable copy).
 //
@@ -14,7 +14,7 @@ package com.android.webview.chromium;
 // This class is the *stand-in* the broker client satisfies: it owns no socket
 // creation and no engine knowledge. `Socket` is constructed over the stream
 // pair of the session socket the ACOS sandbox bind-mounts at
-// `/run/acos/webview.sock`, so wiring the broker in is
+// `/run/raydo/webview.sock`, so wiring the broker in is
 // `new AcosWebViewTransport.Socket(input, output)` — no provider code changes.
 //
 // Nothing here exposes a DevTools port, a target id or a Chromium pid: the
@@ -146,10 +146,17 @@ public final class AcosWebViewTransport {
 
         /** `hello` must be the first frame (`WIRE.md` §6). */
         public JSONObject hello(String client) throws IOException {
+            return hello(client, null);
+        }
+
+        public JSONObject hello(String client, String dataDirSuffix) throws IOException {
             JSONObject params = new JSONObject();
             try {
                 params.put("proto", 2);
                 params.put("client", client);
+                if (dataDirSuffix != null && !dataDirSuffix.isEmpty()) {
+                    params.put("dataDirSuffix", dataDirSuffix);
+                }
             } catch (org.json.JSONException e) {
                 throw new TransportException("BAD_REQUEST", e.toString());
             }

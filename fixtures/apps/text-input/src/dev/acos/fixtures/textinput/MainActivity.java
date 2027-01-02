@@ -34,8 +34,28 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         Intent launch = getIntent();
+        if (launch != null && LongTextActivity.ACTION_LONG_TEXT.equals(launch.getAction())) {
+            startActivity(new Intent(this, LongTextActivity.class));
+            finish();
+            return;
+        }
         if (launch != null && ImeProbeActivity.ACTION_PROBE.equals(launch.getAction())) {
             startActivity(new Intent(this, VisibleEditorActivity.class));
+            finish();
+            return;
+        }
+        if (launch != null && KeyboardModeActivity.ACTION_RESIZE.equals(launch.getAction())) {
+            startActivity(new Intent(this, KeyboardResizeActivity.class));
+            finish();
+            return;
+        }
+        if (launch != null && KeyboardModeActivity.ACTION_PAN.equals(launch.getAction())) {
+            startActivity(new Intent(this, KeyboardPanActivity.class));
+            finish();
+            return;
+        }
+        if (launch != null && KeyboardModeActivity.ACTION_NOTHING.equals(launch.getAction())) {
+            startActivity(new Intent(this, KeyboardNothingActivity.class));
             finish();
             return;
         }

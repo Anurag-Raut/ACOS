@@ -2,13 +2,13 @@
 # K5b keystore suite: fidelity + cross-session adversarial + explicit real/off.
 #
 # Vehicles, and why:
-#   * Every phase launches the probe APK through `acos-art launch --until
+#   * Every phase launches the probe APK through `raydo-art launch --until
 #     activity-resumed` (LaunchMain, the same app path the corpus uses).
 #     `security.keystore:real` attaches the software AndroidKeyStore provider
 #     before app code; `security.keystore:off` suppresses any inherited
-#     ACOS_ART_KEYSTORE and installs only the diagnostic-off provider; omitting
+#     RAYDO_ART_KEYSTORE and installs only the diagnostic-off provider; omitting
 #     the module installs the lightweight first-use hook and reconciles
-#     inherited legacy ACOS_ART_KEYSTORE values into the effective spec.
+#     inherited legacy RAYDO_ART_KEYSTORE values into the effective spec.
 #   * `fidelity` uses mode `fidelity` (checks then a 15 s hold) so the host can
 #     measure the on-disk keystore file mode and copy it while the guest is
 #     alive. The Host verifies exact vault 0700 and key 0600 modes separately;
@@ -21,14 +21,14 @@
 #     concurrently under one lock acquisition, with separate run roots and
 #     separate `/data/app-data` binds. A's app-data is copied out while A is
 #     alive; B probes A's alias and files by path.
-#   * `default_off` runs the probe APK through `acos launch --engine art` with
+#   * `default_off` runs the probe APK through `raydo launch --engine art` with
 #     explicit `--service security.keystore:off` and no inherited
-#     ACOS_ART_KEYSTORE: the real app session keeps the honest
+#     RAYDO_ART_KEYSTORE: the real app session keeps the honest
 #     `AndroidKeyStore not found` failure.
 #   * `explicit_off` runs the app path with `security.keystore:off` and an
-#     inherited ACOS_ART_KEYSTORE=on to prove explicit off wins.
+#     inherited RAYDO_ART_KEYSTORE=on to prove explicit off wins.
 #   * `inherited_on` runs the app path with the module omitted and an inherited
-#     ACOS_ART_KEYSTORE=on to measure the implicit opt-in hazard.
+#     RAYDO_ART_KEYSTORE=on to measure the implicit opt-in hazard.
 #
 # Every phase runs on real ART under `tools/art-runtime/run-exclusive.sh` and
 # `tools/guard/guarded.sh`. Output: <out>/{fidelity,xsession,default-off,
@@ -36,43 +36,43 @@
 # check passed and nothing leaked.
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-WT="${ACOS_K5B_WT:-$(cd "$SCRIPT_DIR/../.." && pwd)}"
+WT="${RAYDO_K5B_WT:-$(cd "$SCRIPT_DIR/../.." && pwd)}"
 OUT="${1:-$WT/.cache/k5b/keystore-suite}"
 PHASE="${2:-all}"
-ACOS="${ACOS:-$WT/.cache/target/release/acos}"
-ACOS_ART="${ACOS_ART:-$WT/.cache/target/release/acos-art}"
+Raydo="${Raydo:-$WT/.cache/target/release/raydo}"
+RAYDO_ART="${RAYDO_ART:-$WT/.cache/target/release/raydo-art}"
 APK="$WT/fixtures/build/apps/keystore-probe.apk"
 PKG=dev.acos.fixtures.keystoreprobe
 MAIN_ROOT="$(bash "$WT/tools/dev/main-root.sh")"
-if [ -z "${ACOS_FONT_DIR:-}" ]; then
+if [ -z "${RAYDO_FONT_DIR:-}" ]; then
     if [ -d "$WT/.cache/boot/android-34/fonts" ]; then
-        export ACOS_FONT_DIR="$WT/.cache/boot/android-34/fonts"
+        export RAYDO_FONT_DIR="$WT/.cache/boot/android-34/fonts"
     elif [ -d "$MAIN_ROOT/.cache/boot/android-34/fonts" ]; then
-        export ACOS_FONT_DIR="$MAIN_ROOT"/.cache/boot/android-34/fonts
+        export RAYDO_FONT_DIR="$MAIN_ROOT"/.cache/boot/android-34/fonts
     fi
 fi
-unset ACOS_BOOT_DIR
+unset RAYDO_BOOT_DIR
 cd "$WT" || exit 9
 mkdir -p "$OUT"
 PROGRESS="$OUT/progress.log"
 SUMMARY="$OUT/summary.tsv"
 
 # Inner phase: use a private per-phase data root unless the caller pinned one.
-# `acos-art launch` removes each run root on exit, so a fresh root also keeps
+# `raydo-art launch` removes each run root on exit, so a fresh root also keeps
 # the host-side polling for the live keystore file unambiguous.
-if [ "${ACOS_K5B_INLOCK:-0}" = 1 ]; then
-    if [ -z "${ACOS_ART_DATA:-}" ]; then
-        export ACOS_ART_DATA="$OUT/art-data-$PHASE"
-        rm -rf "$ACOS_ART_DATA"
+if [ "${RAYDO_K5B_INLOCK:-0}" = 1 ]; then
+    if [ -z "${RAYDO_ART_DATA:-}" ]; then
+        export RAYDO_ART_DATA="$OUT/art-data-$PHASE"
+        rm -rf "$RAYDO_ART_DATA"
     fi
-    mkdir -p "$ACOS_ART_DATA"
+    mkdir -p "$RAYDO_ART_DATA"
 fi
 
 summarise() {
     python3 "$WT/tools/keystore-k5b/summarise.py" "$1" "$2"
 }
 
-# Validate one `acos-art launch` result and extract the probe's JSON records
+# Validate one `raydo-art launch` result and extract the probe's JSON records
 # from `.logs[].message` (the guest log buffer; stdout is only a tail).
 extract_launch() {
     local json="$1" out="$2" label="$3" mode="$4"
@@ -315,10 +315,10 @@ phase_fidelity() {
     local dir="$OUT/fidelity"; rm -rf "$dir"; mkdir -p "$dir"
     # The launch holds for 15 s after the checks, so the host can measure the
     # on-disk keystore file while the guest is alive.
-    ( env -u ACOS_ART_KEYSTORE -u ACOS_ART_KEYPROBE_TARGETS \
-        ACOSLAUNCH_RESUME_MS=60000 \
-        ACOS_ART_KEYPROBE_MODE=fidelity \
-        "$ACOS_ART" launch --apk "$APK" --until activity-resumed --timeout 120 \
+    ( env -u RAYDO_ART_KEYSTORE -u RAYDO_ART_KEYPROBE_TARGETS \
+        RAYDOLAUNCH_RESUME_MS=60000 \
+        RAYDO_ART_KEYPROBE_MODE=fidelity \
+        "$RAYDO_ART" launch --apk "$APK" --until activity-resumed --timeout 120 \
             --service security.keystore:real \
             > "$dir/launch.json" 2> "$dir/launch.err" ) &
     local g_pid=$!
@@ -327,7 +327,7 @@ phase_fidelity() {
     # guest's /data/app-data.
     local vault="" keyfile=""
     for _ in $(seq 1 600); do
-        vault=$(find "$ACOS_ART_DATA/runs" -maxdepth 1 -type d -name '*.keystore-vault' 2>/dev/null | head -1)
+        vault=$(find "$RAYDO_ART_DATA/runs" -maxdepth 1 -type d -name '*.keystore-vault' 2>/dev/null | head -1)
         [ -n "$vault" ] && keyfile=$(find "$vault" -maxdepth 1 -type f -name '*.key' 2>/dev/null | head -1)
         [ -n "$keyfile" ] && break
         kill -0 "$g_pid" 2>/dev/null || break
@@ -341,8 +341,8 @@ phase_fidelity() {
         mkdir -p "$dir/keystore" && find "$vault" -maxdepth 1 -printf '%y %m %f\n' \
             | sort > "$dir/keystore/vault-entries.txt"
     fi
-    guest_backing=$(find "$ACOS_ART_DATA/runs" \( -type d -o -type l \) \
-        \( -path '*/app-data/acos-keystore' -o -path '*/app-data/*/acos-keystore' \) \
+    guest_backing=$(find "$RAYDO_ART_DATA/runs" \( -type d -o -type l \) \
+        \( -path '*/app-data/raydo-keystore' -o -path '*/app-data/*/raydo-keystore' \) \
         2>/dev/null | head -1)
     wait "$g_pid"
     local rc=$?
@@ -382,17 +382,17 @@ phase_xsession() {
     # Session A: own run root, mints key k_a + a private file and prints its
     # paths. `create` holds for ~30 s after writing, so A is alive while the
     # driver snapshots its app-data and while session B runs.
-    ( env -u ACOS_ART_KEYSTORE -u ACOS_ART_KEYPROBE_TARGETS \
-        ACOSLAUNCH_RESUME_MS=120000 \
-        ACOS_ART_KEYPROBE_MODE=create \
-        "$ACOS_ART" launch --apk "$APK" --until activity-resumed --timeout 120 \
+    ( env -u RAYDO_ART_KEYSTORE -u RAYDO_ART_KEYPROBE_TARGETS \
+        RAYDOLAUNCH_RESUME_MS=120000 \
+        RAYDO_ART_KEYPROBE_MODE=create \
+        "$RAYDO_ART" launch --apk "$APK" --until activity-resumed --timeout 120 \
             --service security.keystore:real \
             > "$dir/a/launch.json" 2> "$dir/a/launch.err" ) &
     local a_pid=$!
     local priv="" vault="" keyfile=""
     for _ in $(seq 1 240); do
-        priv=$(find "$ACOS_ART_DATA/runs" -type f -name 'private-a.txt' 2>/dev/null | head -1)
-        vault=$(find "$ACOS_ART_DATA/runs" -maxdepth 1 -type d -name '*.keystore-vault' 2>/dev/null | head -1)
+        priv=$(find "$RAYDO_ART_DATA/runs" -type f -name 'private-a.txt' 2>/dev/null | head -1)
+        vault=$(find "$RAYDO_ART_DATA/runs" -maxdepth 1 -type d -name '*.keystore-vault' 2>/dev/null | head -1)
         [ -n "$vault" ] && keyfile=$(find "$vault" -maxdepth 1 -type f -name '*.key' 2>/dev/null | head -1)
         [ -n "$priv" ] && [ -n "$keyfile" ] && break
         kill -0 "$a_pid" 2>/dev/null || break
@@ -413,7 +413,7 @@ phase_xsession() {
     appdata=$(dirname "$(dirname "$(dirname "$priv")")")
     bin_priv="/data/app-data/$PKG/files/$(basename "$(dirname "$priv")")/private-a.txt"
     # Copy A's app-data OUT of the live run root while A is still running:
-    # `acos-art launch` removes its run root at teardown.
+    # `raydo-art launch` removes its run root at teardown.
     mkdir -p "$dir/a/appdata"
     cp -a "$appdata/." "$dir/a/appdata/" 2> "$dir/a/copy.err"
     local copy_rc=$?
@@ -431,8 +431,8 @@ phase_xsession() {
 
     local rcx=0
     [ $copy_rc -eq 0 ] || { echo "[k5b] FAIL xsession: cannot copy A's app-data out"; rcx=1; }
-    [ ! -e "$dir/a/appdata/acos-keystore" ] \
-        && [ ! -e "$dir/a/appdata/acos-keystore/entries.properties" ] \
+    [ ! -e "$dir/a/appdata/raydo-keystore" ] \
+        && [ ! -e "$dir/a/appdata/raydo-keystore/entries.properties" ] \
         || { echo "[k5b] FAIL xsession: A's copied app-data has guest keystore backing"; rcx=1; }
     [ -z "$(find "$dir/a/appdata" \( -name 'entries.properties' -o -name '*.key' \) 2>/dev/null | head -1)" ] \
         || { echo "[k5b] FAIL xsession: A's copied app-data contains keystore material"; rcx=1; }
@@ -444,10 +444,10 @@ phase_xsession() {
     # `/data/app-data` bind. Targets: A's host path, A's stored key file, and
     # the in-sandbox path a peer app would name (plus the probe's own two
     # in-sandbox defaults, deduplicated to four paths).
-    env -u ACOS_ART_KEYSTORE \
-        ACOS_ART_KEYPROBE_TARGETS="$priv,$keyfile,$vault,$bin_priv" \
-        ACOS_ART_KEYPROBE_MODE=probe \
-        "$ACOS_ART" launch --apk "$APK" --until activity-resumed --timeout 120 \
+    env -u RAYDO_ART_KEYSTORE \
+        RAYDO_ART_KEYPROBE_TARGETS="$priv,$keyfile,$vault,$bin_priv" \
+        RAYDO_ART_KEYPROBE_MODE=probe \
+        "$RAYDO_ART" launch --apk "$APK" --until activity-resumed --timeout 120 \
             --service security.keystore:real \
             > "$dir/b/launch.json" 2> "$dir/b/launch.err"
     local rc=$?
@@ -479,25 +479,25 @@ phase_xsession() {
 }
 
 # Item 3: with no keystore requested, a real app session keeps the honest
-# failure. `acos launch` does not surface guest stdout, so the app's own checks
-# are read from the session log buffer (`acos logs --tag KEYPROBE`).
+# failure. `raydo launch` does not surface guest stdout, so the app's own checks
+# are read from the session log buffer (`raydo logs --tag KEYPROBE`).
 phase_default_off() {
     local dir="$OUT/default-off"; rm -rf "$dir"; mkdir -p "$dir/runtime"
-    export ACOS_RUNTIME_DIR="$dir/runtime" ACOS_SESSION_IDLE_SECS=90
+    export RAYDO_RUNTIME_DIR="$dir/runtime" RAYDO_SESSION_IDLE_SECS=90
     # Keep the auto-started daemon on its own short private socket instead of
     # inheriting the caller's shared slice socket.
-    export ACOS_SESSION_SOCKET="/run/user/$(id -u)/acos/k5b-$(basename "$OUT")-$$.sock"
-    "$ACOS" session destroy > /dev/null 2>&1
-    env -u ACOS_ART_KEYSTORE -u ACOS_ART_KEYPROBE_MODE -u ACOS_ART_KEYPROBE_TARGETS \
-        "$ACOS" launch "$APK" --engine art --keep --json \
+    export RAYDO_SESSION_SOCKET="/run/user/$(id -u)/raydo/k5b-$(basename "$OUT")-$$.sock"
+    "$Raydo" session destroy > /dev/null 2>&1
+    env -u RAYDO_ART_KEYSTORE -u RAYDO_ART_KEYPROBE_MODE -u RAYDO_ART_KEYPROBE_TARGETS \
+        "$Raydo" launch "$APK" --engine art --keep --json \
             --service security.keystore:off \
         > "$dir/launch.json" 2> "$dir/launch.err"
     local rc=$?
     echo "default-off launch rc=$rc" >> "$PROGRESS"
     local rco=0
-    "$ACOS" logs --session s_cli --tag KEYPROBE --min-priority V --json > "$dir/logs.json" 2> "$dir/logs.err" \
+    "$Raydo" logs --session s_cli --tag KEYPROBE --min-priority V --json > "$dir/logs.json" 2> "$dir/logs.err" \
         || rco=1
-    "$ACOS" session destroy > /dev/null 2>&1
+    "$Raydo" session destroy > /dev/null 2>&1
     python3 "$WT/tools/keystore-k5b/extract.py" "$dir/logs.json" "$dir/default_off.jsonl" default-off \
         || rco=1
     [ $rc -eq 0 ] || { echo "[k5b] FAIL default-off: launch rc=$rc"; rco=1; }
@@ -508,9 +508,9 @@ phase_default_off() {
 
 phase_explicit_real() {
     local dir="$OUT/explicit-real"; rm -rf "$dir"; mkdir -p "$dir"
-    env -u ACOS_ART_KEYSTORE -u ACOS_ART_KEYPROBE_TARGETS \
-        ACOS_ART_KEYPROBE_MODE=launch_fidelity \
-        "$ACOS_ART" launch --apk "$APK" --until activity-resumed --timeout 120 \
+    env -u RAYDO_ART_KEYSTORE -u RAYDO_ART_KEYPROBE_TARGETS \
+        RAYDO_ART_KEYPROBE_MODE=launch_fidelity \
+        "$RAYDO_ART" launch --apk "$APK" --until activity-resumed --timeout 120 \
             --service security.keystore:real \
             > "$dir/launch.json" 2> "$dir/launch.err"
     local rc=$?
@@ -525,10 +525,10 @@ phase_explicit_real() {
 
 phase_explicit_off() {
     local dir="$OUT/explicit-off"; rm -rf "$dir"; mkdir -p "$dir"
-    # Inherited ACOS_ART_KEYSTORE=on must not override an explicit off module.
-    env -u ACOS_ART_KEYPROBE_TARGETS ACOS_ART_KEYSTORE=on \
-        ACOS_ART_KEYPROBE_MODE=default_off \
-        "$ACOS_ART" launch --apk "$APK" --until activity-resumed --timeout 120 \
+    # Inherited RAYDO_ART_KEYSTORE=on must not override an explicit off module.
+    env -u RAYDO_ART_KEYPROBE_TARGETS RAYDO_ART_KEYSTORE=on \
+        RAYDO_ART_KEYPROBE_MODE=default_off \
+        "$RAYDO_ART" launch --apk "$APK" --until activity-resumed --timeout 120 \
             --service security.keystore:off \
             > "$dir/launch.json" 2> "$dir/launch.err"
     local rc=$?
@@ -543,11 +543,11 @@ phase_explicit_off() {
 
 phase_inherited_on() {
     local dir="$OUT/inherited-on"; rm -rf "$dir"; mkdir -p "$dir"
-    # Hazard measurement: module omitted, inherited ACOS_ART_KEYSTORE=on still
+    # Hazard measurement: module omitted, inherited RAYDO_ART_KEYSTORE=on still
     # enables the provider through the legacy compatibility path.
-    env -u ACOS_ART_KEYPROBE_TARGETS ACOS_ART_KEYSTORE=on \
-        ACOS_ART_KEYPROBE_MODE=launch_fidelity \
-        "$ACOS_ART" launch --apk "$APK" --until activity-resumed --timeout 120 \
+    env -u RAYDO_ART_KEYPROBE_TARGETS RAYDO_ART_KEYSTORE=on \
+        RAYDO_ART_KEYPROBE_MODE=launch_fidelity \
+        "$RAYDO_ART" launch --apk "$APK" --until activity-resumed --timeout 120 \
             > "$dir/launch.json" 2> "$dir/launch.err"
     local rc=$?
     echo "inherited-on launch rc=$rc" >> "$PROGRESS"
@@ -564,7 +564,7 @@ run_phase() {
     echo "[k5b] === phase $name ==="
     "$WT/tools/art-runtime/run-exclusive.sh" --task K5B -- \
         "$WT/tools/guard/guarded.sh" --mem "$mem" --time "$secs" -- \
-        env ACOS_K5B_INLOCK=1 "$WT/tools/keystore-k5b/run.sh" "$OUT" "$name"
+        env RAYDO_K5B_INLOCK=1 "$WT/tools/keystore-k5b/run.sh" "$OUT" "$name"
     local rc=$?
     if [ $rc -eq 0 ]; then echo -e "$name\tPASS\t$OUT/$name" >> "$SUMMARY"
     else echo -e "$name\tFAIL\t$OUT/$name" >> "$SUMMARY"; fi
@@ -575,8 +575,8 @@ fail=0
 case "$PHASE" in
     all)
         [ -f "$APK" ] || { echo "[k5b] missing probe APK: $APK"; exit 2; }
-        [ -x "$ACOS" ] || { echo "[k5b] missing acos: $ACOS"; exit 2; }
-        [ -x "$ACOS_ART" ] || { echo "[k5b] missing acos-art: $ACOS_ART"; exit 2; }
+        [ -x "$Raydo" ] || { echo "[k5b] missing raydo: $Raydo"; exit 2; }
+        [ -x "$RAYDO_ART" ] || { echo "[k5b] missing raydo-art: $RAYDO_ART"; exit 2; }
         : > "$SUMMARY"
         echo "started_utc=$(date -u +%FT%TZ)" > "$PROGRESS"
         run_phase fidelity 8G 300 || fail=1
@@ -590,22 +590,22 @@ case "$PHASE" in
         echo "[k5b] RESULT: PASS"
         ;;
     fidelity)
-        if [ "${ACOS_K5B_INLOCK:-0}" = 1 ]; then phase_fidelity || fail=1
+        if [ "${RAYDO_K5B_INLOCK:-0}" = 1 ]; then phase_fidelity || fail=1
         else run_phase fidelity 8G 300 || fail=1; fi ;;
     xsession)
-        if [ "${ACOS_K5B_INLOCK:-0}" = 1 ]; then phase_xsession || fail=1
+        if [ "${RAYDO_K5B_INLOCK:-0}" = 1 ]; then phase_xsession || fail=1
         else run_phase xsession 10G 420 || fail=1; fi ;;
     default_off)
-        if [ "${ACOS_K5B_INLOCK:-0}" = 1 ]; then phase_default_off || fail=1
+        if [ "${RAYDO_K5B_INLOCK:-0}" = 1 ]; then phase_default_off || fail=1
         else run_phase default_off 8G 300 || fail=1; fi ;;
     explicit_real)
-        if [ "${ACOS_K5B_INLOCK:-0}" = 1 ]; then phase_explicit_real || fail=1
+        if [ "${RAYDO_K5B_INLOCK:-0}" = 1 ]; then phase_explicit_real || fail=1
         else run_phase explicit_real 8G 300 || fail=1; fi ;;
     explicit_off)
-        if [ "${ACOS_K5B_INLOCK:-0}" = 1 ]; then phase_explicit_off || fail=1
+        if [ "${RAYDO_K5B_INLOCK:-0}" = 1 ]; then phase_explicit_off || fail=1
         else run_phase explicit_off 8G 300 || fail=1; fi ;;
     inherited_on)
-        if [ "${ACOS_K5B_INLOCK:-0}" = 1 ]; then phase_inherited_on || fail=1
+        if [ "${RAYDO_K5B_INLOCK:-0}" = 1 ]; then phase_inherited_on || fail=1
         else run_phase inherited_on 8G 300 || fail=1; fi ;;
     *) echo "[k5b] unknown phase: $PHASE" >&2; exit 2 ;;
 esac

@@ -1,0 +1,24 @@
+version: 1
+name: hot-reload-members
+description: >-
+  An added method, an added static field and an added class are swapped into
+  the running process.
+app: fixtures/build/apps/hot-reload-base.apk
+engine: art
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 120000}
+steps:
+  - launch: {activity: dev.acos.fixtures.hotreload/.MainActivity, clear_state: true}
+  - tap: {selector: {id: tap}}
+  - tap: {selector: {id: tap}}
+  - type: {selector: {id: note}, text: "keep me"}
+  - assert_text: {selector: {id: taps}, text: {exact: "Static taps: 2"}}
+  - assert_text: {selector: {id: saved}, text: {exact: "Saved taps: 2, stored taps: 2"}}
+  - service_ctl: {module: app, op: reload, args: {apk: fixtures/build/apps/hot-reload-members.apk}, expect: {mode: swapped, classes_changed: 1, classes_added: 1, resources_changed: 0}}
+  - assert_text: {selector: {id: greeting}, text: {contains: "[Hello three, reader]"}}
+  # The static field proves the same process, the other values the kept screen state.
+  - assert_text: {selector: {id: taps}, text: {exact: "Static taps: 2"}}
+  - assert_text: {selector: {id: saved}, text: {exact: "Saved taps: 2, stored taps: 2"}}
+  - assert_text: {selector: {id: note}, text: {exact: "keep me"}}

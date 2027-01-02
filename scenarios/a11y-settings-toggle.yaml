@@ -1,0 +1,102 @@
+version: 1
+name: a11y-settings-toggle
+description: >-
+  Settings lists the installed fixture accessibility service with its real
+  state. Toggling the switch on binds the service and its process logs the
+  connection; toggling it off unbinds it and clears the stored setting.
+app: fixtures/build/apps/settings-probe.apk
+engine: art
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+  - ui.text
+services:
+  - id: system.settings
+    profile: real
+expectation: pass
+budgets:
+  memory_mib: 1024
+  wall_ms: 240000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.settingsprobe/.MainActivity
+      clear_state: true
+
+  - wait_for:
+      selector: {id: btn_accessibility}
+      timeout_ms: 20000
+
+  - tap:
+      selector: {id: btn_accessibility}
+
+  - wait_for:
+      selector: {id: settings_title, text: {exact: "Accessibility"}}
+      timeout_ms: 30000
+
+  - assert_text:
+      selector: {id: settings_action}
+      text: {exact: "android.settings.ACCESSIBILITY_SETTINGS"}
+
+  - assert_text:
+      selector: {id: settings_detail}
+      text: {exact: "Toggle an accessibility service to bind or unbind it live"}
+
+  - wait_for:
+      selector: {id: settings_a11y_switch, text: {contains: "dev.acos.fixtures.settingsprobe/.ProbeAccessibilityService"}}
+      timeout_ms: 10000
+
+  - assert_state:
+      selector: {id: settings_a11y_switch}
+      checked: false
+
+  - tap:
+      selector: {id: settings_a11y_switch}
+
+  - assert_state:
+      selector: {id: settings_a11y_switch}
+      checked: true
+
+  - assert_log:
+      tag: AcosSettings
+      since_previous_step: false
+      patterns:
+        - '^ACOSPROBE settings_a11y_toggle component=dev\.acos\.fixtures\.settingsprobe/\.ProbeAccessibilityService enabled=true total=1$'
+      timeout_ms: 10000
+
+  - assert_log:
+      tag: AcosSettingsProbe
+      since_previous_step: false
+      patterns:
+        - '^ACOSPROBE a11y-connected component=dev\.acos\.fixtures\.settingsprobe\.ProbeAccessibilityService$'
+      timeout_ms: 30000
+
+  - tap:
+      selector: {id: settings_a11y_switch}
+
+  - assert_state:
+      selector: {id: settings_a11y_switch}
+      checked: false
+
+  - assert_log:
+      tag: AcosSettings
+      since_previous_step: false
+      patterns:
+        - '^ACOSPROBE settings_a11y_toggle component=dev\.acos\.fixtures\.settingsprobe/\.ProbeAccessibilityService enabled=false total=0$'
+      timeout_ms: 10000
+
+  - assert_log:
+      tag: AcosSettingsProbe
+      since_previous_step: false
+      patterns:
+        - '^ACOSPROBE a11y-unbound$'
+      timeout_ms: 30000
+
+  - assert_no_crash: {}

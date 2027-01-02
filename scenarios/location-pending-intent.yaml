@@ -48,7 +48,7 @@ steps:
       timeout_ms: 20000
   - assert_text:
       selector: {id: state}
-      text: {contains: "state=unavailable"}
+      text: {contains: "state=ready providers=fused,gps,network,passive enabled=false gps=false"}
   - assert_text:
       selector: {id: pending}
       text: {exact: "pi=none"}

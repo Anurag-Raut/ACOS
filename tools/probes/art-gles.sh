@@ -23,9 +23,9 @@
 #                                   (the image's ld.config has no
 #                                   /vendor/${LIB}/egl in the default namespace)
 #
-# and `acos-art` (through `crates/acos-gles-provider`, the provider contract it
-# shares with `acos doctor`/`acos_capabilities`) bind-mounts lib64 at
-# /vendor/lib64 and sets ro.hardware.egl=<egl-tag> when ACOS_GUEST_GLES=<tag>.
+# and `raydo-art` (through `crates/raydo-gles-provider`, the provider contract it
+# shares with `raydo doctor`/`raydo_capabilities`) bind-mounts lib64 at
+# /vendor/lib64 and sets ro.hardware.egl=<egl-tag> when RAYDO_GUEST_GLES=<tag>.
 #
 # GLSPIKE2 adds the Vulkan ICD an ANGLE build needs to *initialize* (ANGLE has
 # no software rasteriser of its own; `EGL_NOT_INITIALIZED` in GLSPIKE was the
@@ -46,7 +46,7 @@
 # launcher caches the digest as <provider>/.verified, next to the provider).
 #
 # GLSHIP: `angle-swiftshader` is the **default** provider when it is installed
-# (`ACOS_GUEST_GLES=off` disables software GL, `=mesa-host` is reserved for the
+# (`RAYDO_GUEST_GLES=off` disables software GL, `=mesa-host` is reserved for the
 # GPU track and is only ever selected explicitly). This script runs as part of
 # the sysroot build (`tools/fetch/art-sysroot.sh`, step 5c); `tools/release/install.sh`
 # is unnecessary: the install copies the whole sysroot, provider included.
@@ -84,11 +84,11 @@
 #
 # The provider lives next to the guest's shared, read-only inputs — the *sysroot*
 # (`<sysroot>/gles/<tag>`, the same add-on path as `<sysroot>/shim/`), which is
-# NOT per-run: `run-exclusive.sh` gives every run a fresh `ACOS_ART_DATA`, so a
+# NOT per-run: `run-exclusive.sh` gives every run a fresh `RAYDO_ART_DATA`, so a
 # provider under the data dir would vanish with the run. The default --sysroot
-# is `$ACOS_ART_SYSROOT`, else the repo's `.cache/art/sysroot`; the launcher
-# finds it there (`crates/acos-gles-provider/src/lib.rs`), or under
-# `$ACOS_GUEST_GLES_DIR` when an arm wants a private copy. A run without the
+# is `$RAYDO_ART_SYSROOT`, else the repo's `.cache/art/sysroot`; the launcher
+# finds it there (`crates/raydo-gles-provider/src/lib.rs`), or under
+# `$RAYDO_GUEST_GLES_DIR` when an arm wants a private copy. A run without the
 # flag never looks, so the add-on is invisible by default.
 #
 # The emulator source is the *guest* vendor image (`system-images/.../vendor.img`,
@@ -112,7 +112,7 @@ PROVIDER=""
 VERSION=""
 LICENCE=""
 SOURCE=""
-SYSROOT="${ACOS_ART_SYSROOT:-$WT/.cache/art/sysroot}"
+SYSROOT="${RAYDO_ART_SYSROOT:-$WT/.cache/art/sysroot}"
 DRIVER_FILES=(libEGL libGLESv1_CM libGLESv2)
 
 die() { echo "art-gles: $*" >&2; exit 2; }
@@ -354,4 +354,4 @@ PY
 
 rm -rf "$STAGE"
 mv "$tmp" "$STAGE"
-echo "art-gles: installed $STAGE  (run with ACOS_GUEST_GLES=$TAG)"
+echo "art-gles: installed $STAGE  (run with RAYDO_GUEST_GLES=$TAG)"

@@ -1,5 +1,5 @@
 {
-  "acos_version": "0.8.1",
+  "raydo_version": "0.8.1",
   "agent_efficiency": {
     "binary_sha256": "3f240fb973e5076726b875cda1f7ee6115b6db618f8324f5f71a0859824e006e",
     "errors": [],
@@ -9,18 +9,18 @@
     "ok": true,
     "overall_verdict": "PASS"
   },
-  "artifacts": "/home/user/acos/.cache/metrics/v0.8.1-release",
+  "artifacts": "/home/user/raydo/.cache/metrics/v0.8.1-release",
   "binary_sha256s": {
-    "acos": "3f240fb973e5076726b875cda1f7ee6115b6db618f8324f5f71a0859824e006e",
-    "acos-art": "d5d3c1d1de7d36bb8d362b98ccb25877dcdccbd84c44fccff35cf58a602a74a3",
-    "acos-mcp": "2f838978a3939c4950606d05a73860dfa1808b9dbbe9497e7fc886757b4cfef2",
-    "acos-netd": "6d7b39fe60062282ee6a3ca94a5154bd4ab5196d0833c7169b2b67a583666395",
-    "acos-webview": "4533f1d55545fb0bfc6777162f006a0068ce9e4680c712c5d152087b10a2b2f9"
+    "raydo": "3f240fb973e5076726b875cda1f7ee6115b6db618f8324f5f71a0859824e006e",
+    "raydo-art": "d5d3c1d1de7d36bb8d362b98ccb25877dcdccbd84c44fccff35cf58a602a74a3",
+    "raydo-mcp": "2f838978a3939c4950606d05a73860dfa1808b9dbbe9497e7fc886757b4cfef2",
+    "raydo-netd": "6d7b39fe60062282ee6a3ca94a5154bd4ab5196d0833c7169b2b67a583666395",
+    "raydo-webview": "4533f1d55545fb0bfc6777162f006a0068ce9e4680c712c5d152087b10a2b2f9"
   },
   "branch": "release/0.8.1",
   "commit": "17bf1f72dc08d46b99f5b4095335f7b6b6be94a8",
   "comparison": {
-    "binary_size_bytes.acos": {
+    "binary_size_bytes.raydo": {
       "baseline": {
         "ci95": null,
         "iqr": null,
@@ -57,7 +57,7 @@
       "deterministic": true,
       "direction": "lower",
       "hard_violations": [],
-      "metric_id": "binary_size_bytes.acos",
+      "metric_id": "binary_size_bytes.raydo",
       "metric_type": "deterministic",
       "missing_baseline": true,
       "reasons": [
@@ -67,7 +67,7 @@
       "verdict": "PASS",
       "warnings": []
     },
-    "binary_size_bytes.acos-art": {
+    "binary_size_bytes.raydo-art": {
       "baseline": {
         "ci95": null,
         "iqr": null,
@@ -104,7 +104,7 @@
       "deterministic": true,
       "direction": "lower",
       "hard_violations": [],
-      "metric_id": "binary_size_bytes.acos-art",
+      "metric_id": "binary_size_bytes.raydo-art",
       "metric_type": "deterministic",
       "missing_baseline": true,
       "reasons": [
@@ -114,7 +114,7 @@
       "verdict": "PASS",
       "warnings": []
     },
-    "binary_size_bytes.acos-mcp": {
+    "binary_size_bytes.raydo-mcp": {
       "baseline": {
         "ci95": null,
         "iqr": null,
@@ -151,7 +151,7 @@
       "deterministic": true,
       "direction": "lower",
       "hard_violations": [],
-      "metric_id": "binary_size_bytes.acos-mcp",
+      "metric_id": "binary_size_bytes.raydo-mcp",
       "metric_type": "deterministic",
       "missing_baseline": true,
       "reasons": [
@@ -161,7 +161,7 @@
       "verdict": "PASS",
       "warnings": []
     },
-    "binary_size_bytes.acos-netd": {
+    "binary_size_bytes.raydo-netd": {
       "baseline": {
         "ci95": null,
         "iqr": null,
@@ -198,7 +198,7 @@
       "deterministic": true,
       "direction": "lower",
       "hard_violations": [],
-      "metric_id": "binary_size_bytes.acos-netd",
+      "metric_id": "binary_size_bytes.raydo-netd",
       "metric_type": "deterministic",
       "missing_baseline": true,
       "reasons": [
@@ -208,7 +208,7 @@
       "verdict": "PASS",
       "warnings": []
     },
-    "binary_size_bytes.acos-webview": {
+    "binary_size_bytes.raydo-webview": {
       "baseline": {
         "ci95": null,
         "iqr": null,
@@ -245,7 +245,7 @@
       "deterministic": true,
       "direction": "lower",
       "hard_violations": [],
-      "metric_id": "binary_size_bytes.acos-webview",
+      "metric_id": "binary_size_bytes.raydo-webview",
       "metric_type": "deterministic",
       "missing_baseline": true,
       "reasons": [
@@ -5856,15 +5856,15 @@
   },
   "comparison_summary": {
     "baseline": {
-      "acos_version": null,
+      "raydo_version": null,
       "commit": null,
       "schema": null,
       "tier": null
     },
     "candidate": {
-      "acos_version": "0.8.1",
+      "raydo_version": "0.8.1",
       "commit": "17bf1f72dc08d46b99f5b4095335f7b6b6be94a8",
-      "schema": "acos-metrics-report/1",
+      "schema": "raydo-metrics-report/1",
       "tier": "release"
     },
     "counts": {
@@ -5894,7 +5894,7 @@
   "host_gate": {
     "art_lock_checked": false,
     "art_lock_held": null,
-    "last_art_run": "task=workability-smoke-system started_utc=2026-12-15T17:19:48Z finished_utc=2026-12-15T17:20:03Z elapsed_s=15 queue_wait_s=0 slot=0 rc=0 cmd=bash /home/user/acos/tools/guard/guarded.sh --mem 6G --time 360 -- bash tools/release/smoke-system-apps.sh --from-target /home/user/acos/.cache/target --profile release",
+    "last_art_run": "task=workability-smoke-system started_utc=2026-12-15T17:19:48Z finished_utc=2026-12-15T17:20:03Z elapsed_s=15 queue_wait_s=0 slot=0 rc=0 cmd=bash /home/user/raydo/tools/guard/guarded.sh --mem 6G --time 360 -- bash tools/release/smoke-system-apps.sh --from-target /home/user/raydo/.cache/target --profile release",
     "limits": {
       "loadavg1_max": 4.0,
       "min_avail_gib": 30.0
@@ -6005,7 +6005,7 @@
     "workload_sha256": "0972d15252b334612e3810813461025e8c494a332fa8abd2d793a38c4b1ea8ef"
   },
   "metrics": {
-    "binary_size_bytes.acos": {
+    "binary_size_bytes.raydo": {
       "category": "binary",
       "ci95": null,
       "ci95_high": null,
@@ -6016,7 +6016,7 @@
       "fail_abs": null,
       "fail_rel": null,
       "iqr": 0.0,
-      "label": "binary size: acos",
+      "label": "binary size: raydo",
       "lattice": null,
       "mad": 0.0,
       "max": 42079336.0,
@@ -6046,7 +6046,7 @@
       "warn_abs": 0.0,
       "warn_rel": 0.1
     },
-    "binary_size_bytes.acos-art": {
+    "binary_size_bytes.raydo-art": {
       "category": "binary",
       "ci95": null,
       "ci95_high": null,
@@ -6057,7 +6057,7 @@
       "fail_abs": null,
       "fail_rel": null,
       "iqr": 0.0,
-      "label": "binary size: acos-art",
+      "label": "binary size: raydo-art",
       "lattice": null,
       "mad": 0.0,
       "max": 15513776.0,
@@ -6087,7 +6087,7 @@
       "warn_abs": 0.0,
       "warn_rel": 0.1
     },
-    "binary_size_bytes.acos-mcp": {
+    "binary_size_bytes.raydo-mcp": {
       "category": "binary",
       "ci95": null,
       "ci95_high": null,
@@ -6098,7 +6098,7 @@
       "fail_abs": null,
       "fail_rel": null,
       "iqr": 0.0,
-      "label": "binary size: acos-mcp",
+      "label": "binary size: raydo-mcp",
       "lattice": null,
       "mad": 0.0,
       "max": 28793232.0,
@@ -6128,7 +6128,7 @@
       "warn_abs": 0.0,
       "warn_rel": 0.1
     },
-    "binary_size_bytes.acos-netd": {
+    "binary_size_bytes.raydo-netd": {
       "category": "binary",
       "ci95": null,
       "ci95_high": null,
@@ -6139,7 +6139,7 @@
       "fail_abs": null,
       "fail_rel": null,
       "iqr": 0.0,
-      "label": "binary size: acos-netd",
+      "label": "binary size: raydo-netd",
       "lattice": null,
       "mad": 0.0,
       "max": 1492320.0,
@@ -6169,7 +6169,7 @@
       "warn_abs": 0.0,
       "warn_rel": 0.1
     },
-    "binary_size_bytes.acos-webview": {
+    "binary_size_bytes.raydo-webview": {
       "category": "binary",
       "ci95": null,
       "ci95_high": null,
@@ -6180,7 +6180,7 @@
       "fail_abs": null,
       "fail_rel": null,
       "iqr": 0.0,
-      "label": "binary size: acos-webview",
+      "label": "binary size: raydo-webview",
       "lattice": null,
       "mad": 0.0,
       "max": 1771048.0,
@@ -6648,13 +6648,13 @@
       "cv": 0.022907028293472635,
       "direction": "lower",
       "iqr": 1.3519999999999968,
-      "label": "acos-netd + pasta anon+shmem",
+      "label": "raydo-netd + pasta anon+shmem",
       "lattice": null,
       "mad": 0.7669999999999959,
       "max": 61.992,
       "mean": 60.835,
       "median": 61.225,
-      "method": "steady acos-netd + pasta RssAnon+RssShmem while an N=1 net-check session with the network module at profile real is live",
+      "method": "steady raydo-netd + pasta RssAnon+RssShmem while an N=1 net-check session with the network module at profile real is live",
       "metric": "daemon",
       "metric_type": "RSS_ANON_SHMEM",
       "min": 59.288,
@@ -6703,13 +6703,13 @@
       "cv": 0.006675122101933722,
       "direction": "lower",
       "iqr": 0.6360000000000099,
-      "label": "acos-webview anon+shmem",
+      "label": "raydo-webview anon+shmem",
       "lattice": null,
       "mad": 0.27600000000001046,
       "max": 100.754,
       "mean": 100.238,
       "median": 100.478,
-      "method": "steady acos-webview + chrome-headless-shell RssAnon+RssShmem while an N=1 webview-probe session with the webview module at profile real is live",
+      "method": "steady raydo-webview + chrome-headless-shell RssAnon+RssShmem while an N=1 webview-probe session with the webview module at profile real is live",
       "metric": "daemon",
       "metric_type": "RSS_ANON_SHMEM",
       "min": 99.482,
@@ -8245,7 +8245,7 @@
       "max": 4160.888,
       "mean": 4024.2486333333336,
       "median": 4011.348,
-      "method": "nothing running, page cache evicted per rep (posix_fadvise, fincore-proved) -> spawn acos serve -> acos_launch -> reply tree is count=0 and a following strict tree still reads 0",
+      "method": "nothing running, page cache evicted per rep (posix_fadvise, fincore-proved) -> spawn raydo serve -> raydo_launch -> reply tree is count=0 and a following strict tree still reads 0",
       "metric": "M3",
       "metric_type": "latency",
       "min": 3959.082,
@@ -8532,7 +8532,7 @@
       "max": 170.987,
       "mean": 149.62463333333332,
       "median": 152.173,
-      "method": "acos_launch settle=fast (probe-fresh label recorded) -> reply tree count=0 + post-frame strict tree count=0",
+      "method": "raydo_launch settle=fast (probe-fresh label recorded) -> reply tree count=0 + post-frame strict tree count=0",
       "metric": "M4",
       "metric_type": "latency",
       "min": 134.365,
@@ -8704,7 +8704,7 @@
       "max": 320.641,
       "mean": 301.03139999999996,
       "median": 302.8135,
-      "method": "warm daemon, app not running -> acos_launch settle=strict -> reply tree count=0 + post-frame strict tree count=0; destroy between reps",
+      "method": "warm daemon, app not running -> raydo_launch settle=strict -> reply tree count=0 + post-frame strict tree count=0; destroy between reps",
       "metric": "M4",
       "metric_type": "latency",
       "min": 280.65,
@@ -8816,7 +8816,7 @@
       "max": 14.9,
       "mean": 12.37515,
       "median": 11.7975,
-      "method": "acos_observe {png:true} on a held session; PNG magic + newer frame_seq + meaningful frame required",
+      "method": "raydo_observe {png:true} on a held session; PNG magic + newer frame_seq + meaningful frame required",
       "metric": "M5",
       "metric_type": "latency",
       "min": 10.649,
@@ -9144,7 +9144,7 @@
       "max": 205.619,
       "mean": 189.52095833333334,
       "median": 190.5575,
-      "method": "acos_reset settle=fast; state_reset + data_cleared + count=0 in the reply and in a following strict tree",
+      "method": "raydo_reset settle=fast; state_reset + data_cleared + count=0 in the reply and in a following strict tree",
       "metric": "M6",
       "metric_type": "latency",
       "min": 156.154,
@@ -9316,7 +9316,7 @@
       "max": 351.108,
       "mean": 333.42764999999997,
       "median": 333.33500000000004,
-      "method": "count=1 strictly read -> acos_reset settle=strict -> reply tree count=0 + following strict tree count=0",
+      "method": "count=1 strictly read -> raydo_reset settle=strict -> reply tree count=0 + following strict tree count=0",
       "metric": "M6",
       "metric_type": "latency",
       "min": 297.951,
@@ -9428,7 +9428,7 @@
       "max": 1.131,
       "mean": 0.6872166666666666,
       "median": 0.652,
-      "method": "acos_observe_tree settle=fast; the fast tree must show the same count text as a strict read (no stale tree)",
+      "method": "raydo_observe_tree settle=fast; the fast tree must show the same count text as a strict read (no stale tree)",
       "metric": "M7",
       "metric_type": "latency",
       "min": 0.386,
@@ -9540,7 +9540,7 @@
       "max": 42.963,
       "mean": 41.69283333333333,
       "median": 41.632,
-      "method": "acos_observe_tree settle=strict on a held session; tree has nodes and text, not truncated",
+      "method": "raydo_observe_tree settle=strict on a held session; tree has nodes and text, not truncated",
       "metric": "M7",
       "metric_type": "latency",
       "min": 41.224,
@@ -9853,7 +9853,7 @@
       "max": 51.524,
       "mean": 48.58388333333333,
       "median": 49.858000000000004,
-      "method": "acos_tap settle=fast; same state_changed/final-count checks",
+      "method": "raydo_tap settle=fast; same state_changed/final-count checks",
       "metric": "M8",
       "metric_type": "latency",
       "min": 16.831,
@@ -10025,7 +10025,7 @@
       "max": 545.683,
       "mean": 484.59233333333333,
       "median": 484.015,
-      "method": "acos_tap {id:inc} settle=strict on counter, one session; every tap must report state_changed and the final strict count must equal the tap count",
+      "method": "raydo_tap {id:inc} settle=strict on counter, one session; every tap must report state_changed and the final strict count must equal the tap count",
       "metric": "M8",
       "metric_type": "latency",
       "min": 465.884,
@@ -10602,7 +10602,7 @@
       "max": 215.077,
       "mean": 148.63398333333333,
       "median": 151.1135,
-      "method": "form-validation, focus id=name then acos_text settle=strict with text 'Ada'; following strict tree must read name='Ada'; fast reset before each rep",
+      "method": "form-validation, focus id=name then raydo_text settle=strict with text 'Ada'; following strict tree must read name='Ada'; fast reset before each rep",
       "metric": "M8",
       "metric_type": "latency",
       "min": 121.537,
@@ -10769,7 +10769,7 @@
       "max": 10.0,
       "mean": 6.833333333333333,
       "median": 10.0,
-      "method": "the launcher's own stage ladder (ACOS_ART_STAGE_TIMING=1): `launch-entry` -> `guest-exec`, i.e. from the APK path to the moment the guest can start it. Inside that window: ingest (package facts, manifest, dex list), staging (APK copy into `<data>/app`, native-lib extraction) and the DEX/classpath preparation. The emulator's `adb install` row is the same question (decompress + write + dexopt), so the install row compares instead of NOT_MEASURED. This is the steady-state per-APK number (the launcher's shared caches exist, as they do in every other bench phase); the one-time cache build the first launch in a fresh scratch pays is `m9_apk_ready_cold_ms`, recorded separately and never mixed in. Rungs have 10 ms granularity (one jiffy).",
+      "method": "the launcher's own stage ladder (RAYDO_ART_STAGE_TIMING=1): `launch-entry` -> `guest-exec`, i.e. from the APK path to the moment the guest can start it. Inside that window: ingest (package facts, manifest, dex list), staging (APK copy into `<data>/app`, native-lib extraction) and the DEX/classpath preparation. The emulator's `adb install` row is the same question (decompress + write + dexopt), so the install row compares instead of NOT_MEASURED. This is the steady-state per-APK number (the launcher's shared caches exist, as they do in every other bench phase); the one-time cache build the first launch in a fresh scratch pays is `m9_apk_ready_cold_ms`, recorded separately and never mixed in. Rungs have 10 ms granularity (one jiffy).",
       "metric": "M9",
       "metric_type": "latency",
       "min": 0.0,
@@ -10879,7 +10879,7 @@
       "max": 4002.0,
       "mean": 4002.0,
       "median": 4002.0,
-      "method": "content[0].text UTF-8 bytes of the default acos-mcp reply",
+      "method": "content[0].text UTF-8 bytes of the default raydo-mcp reply",
       "metric_type": "deterministic",
       "min": 4002.0,
       "n": 1,
@@ -10918,7 +10918,7 @@
       "max": 1001.0,
       "mean": 1001.0,
       "median": 1001.0,
-      "method": "ceil(chars/4) of the acos_launch lean reply",
+      "method": "ceil(chars/4) of the raydo_launch lean reply",
       "metric_type": "deterministic",
       "min": 1001.0,
       "n": 1,
@@ -10957,7 +10957,7 @@
       "max": 880.0,
       "mean": 880.0,
       "median": 880.0,
-      "method": "content[0].text UTF-8 bytes of the default acos-mcp reply",
+      "method": "content[0].text UTF-8 bytes of the default raydo-mcp reply",
       "metric_type": "deterministic",
       "min": 880.0,
       "n": 1,
@@ -10996,7 +10996,7 @@
       "max": 2849.0,
       "mean": 2849.0,
       "median": 2849.0,
-      "method": "content[0].text UTF-8 bytes of the default acos-mcp reply",
+      "method": "content[0].text UTF-8 bytes of the default raydo-mcp reply",
       "metric_type": "deterministic",
       "min": 2849.0,
       "n": 1,
@@ -11035,7 +11035,7 @@
       "max": 3182.0,
       "mean": 3182.0,
       "median": 3182.0,
-      "method": "content[0].text UTF-8 bytes of the default acos-mcp reply",
+      "method": "content[0].text UTF-8 bytes of the default raydo-mcp reply",
       "metric_type": "deterministic",
       "min": 3182.0,
       "n": 1,
@@ -11074,7 +11074,7 @@
       "max": 12236.0,
       "mean": 12236.0,
       "median": 12236.0,
-      "method": "acos_help guide text UTF-8 bytes",
+      "method": "raydo_help guide text UTF-8 bytes",
       "metric_type": "deterministic",
       "min": 12236.0,
       "n": 1,
@@ -11123,7 +11123,7 @@
       "max": 3071.0,
       "mean": 3071.0,
       "median": 3071.0,
-      "method": "acos_help guide text UTF-8 bytes",
+      "method": "raydo_help guide text UTF-8 bytes",
       "metric_type": "deterministic",
       "min": 3071.0,
       "n": 1,
@@ -11206,7 +11206,7 @@
       ],
       "mean": -0.2496,
       "median": -0.2496,
-      "method": "median(acos-mcp acos_inspect) - median(bare acos inspect --json)",
+      "method": "median(raydo-mcp raydo_inspect) - median(bare raydo inspect --json)",
       "metric_type": "latency",
       "min": -0.2496,
       "n": 1,
@@ -11653,7 +11653,7 @@
       "cv": 0.0982796002425322,
       "direction": "lower",
       "iqr": 1.0,
-      "label": "acos_destroy teardown_ms (GL1)",
+      "label": "raydo_destroy teardown_ms (GL1)",
       "lattice": null,
       "mad": 1.0,
       "max": 33.0,
@@ -11939,13 +11939,13 @@
       "cv": 0.09623384548736538,
       "direction": "lower",
       "iqr": 1.8389999999999986,
-      "label": "acos_destroy wall",
+      "label": "raydo_destroy wall",
       "lattice": null,
       "mad": 0.9260000000000019,
       "max": 34.147,
       "mean": 20.785593073593073,
       "median": 20.58,
-      "method": "client wall of acos_destroy incl. teardown evidence",
+      "method": "client wall of raydo_destroy incl. teardown evidence",
       "metric": "teardown",
       "metric_type": "latency",
       "min": 16.957,
@@ -12231,7 +12231,7 @@
       "max": 5.0,
       "mean": 3.3,
       "median": 3.5,
-      "method": "input ack latency reported in the acos_text reply's settle block (form type, strict)",
+      "method": "input ack latency reported in the raydo_text reply's settle block (form type, strict)",
       "metric": "text ack",
       "metric_type": "latency",
       "min": 0.0,
@@ -12341,7 +12341,7 @@
       "max": 1.0,
       "mean": 1.0,
       "median": 1.0,
-      "method": "default acos_observe_tree reply <=20 KiB, page <=40, tree_path >100 raw nodes",
+      "method": "default raydo_observe_tree reply <=20 KiB, page <=40, tree_path >100 raw nodes",
       "metric_type": "deterministic",
       "min": 1.0,
       "n": 1,
@@ -12536,19 +12536,19 @@
   },
   "noisy_phases": [],
   "notes": [
-    "Measured by tools/bench/run-metrics.py; schema acos-metrics-report/1.",
+    "Measured by tools/bench/run-metrics.py; schema raydo-metrics-report/1.",
     "Raw phase logs and JSON stay under .cache/metrics/ and are never committed.",
     "Deterministic agent-efficiency budgets and correctness invariants override statistical tolerances."
   ],
   "overall_verdict": "PASS",
   "provenance": {
-    "artifacts": "/home/user/acos/.cache/metrics/v0.8.1-release",
+    "artifacts": "/home/user/raydo/.cache/metrics/v0.8.1-release",
     "binaries": [
       {
         "exists": true,
         "mtime_utc": "2026-12-15T17:17:04+00:00",
         "not_eligible_reason": null,
-        "path": "/home/user/acos/.cache/target/release/acos",
+        "path": "/home/user/raydo/.cache/target/release/raydo",
         "profile": "release",
         "profile_source": "path heuristic (release)",
         "sha256": "3f240fb973e5076726b875cda1f7ee6115b6db618f8324f5f71a0859824e006e",
@@ -12560,7 +12560,7 @@
         "exists": true,
         "mtime_utc": "2026-12-15T17:16:58+00:00",
         "not_eligible_reason": null,
-        "path": "/home/user/acos/.cache/target/release/acos-art",
+        "path": "/home/user/raydo/.cache/target/release/raydo-art",
         "profile": "release",
         "profile_source": "path heuristic (release)",
         "sha256": "d5d3c1d1de7d36bb8d362b98ccb25877dcdccbd84c44fccff35cf58a602a74a3",
@@ -12572,7 +12572,7 @@
         "exists": true,
         "mtime_utc": "2026-12-15T17:20:45+00:00",
         "not_eligible_reason": null,
-        "path": "/home/user/acos/.cache/target/release/acos-mcp",
+        "path": "/home/user/raydo/.cache/target/release/raydo-mcp",
         "profile": "release",
         "profile_source": "path heuristic (release)",
         "sha256": "2f838978a3939c4950606d05a73860dfa1808b9dbbe9497e7fc886757b4cfef2",
@@ -12584,7 +12584,7 @@
         "exists": true,
         "mtime_utc": "2026-12-15T17:16:58+00:00",
         "not_eligible_reason": null,
-        "path": "/home/user/acos/.cache/target/release/acos-netd",
+        "path": "/home/user/raydo/.cache/target/release/raydo-netd",
         "profile": "release",
         "profile_source": "path heuristic (release)",
         "sha256": "6d7b39fe60062282ee6a3ca94a5154bd4ab5196d0833c7169b2b67a583666395",
@@ -12596,7 +12596,7 @@
         "exists": true,
         "mtime_utc": "2026-12-15T17:16:05+00:00",
         "not_eligible_reason": null,
-        "path": "/home/user/acos/.cache/target/release/acos-webview",
+        "path": "/home/user/raydo/.cache/target/release/raydo-webview",
         "profile": "release",
         "profile_source": "path heuristic (release)",
         "sha256": "4533f1d55545fb0bfc6777162f006a0068ce9e4680c712c5d152087b10a2b2f9",
@@ -12627,7 +12627,7 @@
     "host_gate": {
       "art_lock_checked": false,
       "art_lock_held": null,
-      "last_art_run": "task=workability-smoke-system started_utc=2026-12-15T17:19:48Z finished_utc=2026-12-15T17:20:03Z elapsed_s=15 queue_wait_s=0 slot=0 rc=0 cmd=bash /home/user/acos/tools/guard/guarded.sh --mem 6G --time 360 -- bash tools/release/smoke-system-apps.sh --from-target /home/user/acos/.cache/target --profile release",
+      "last_art_run": "task=workability-smoke-system started_utc=2026-12-15T17:19:48Z finished_utc=2026-12-15T17:20:03Z elapsed_s=15 queue_wait_s=0 slot=0 rc=0 cmd=bash /home/user/raydo/tools/guard/guarded.sh --mem 6G --time 360 -- bash tools/release/smoke-system-apps.sh --from-target /home/user/raydo/.cache/target --profile release",
       "limits": {
         "loadavg1_max": 4.0,
         "min_avail_gib": 30.0
@@ -12648,14 +12648,14 @@
     "not_verdict_eligible_reason": null,
     "profile": "release",
     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
-    "schema": "acos-bench-provenance/1",
+    "schema": "raydo-bench-provenance/1",
     "tier": "release",
     "utc": "2026-12-15T17:21:08+00:00",
     "verdict_eligible": true,
     "wait_attempts": 1,
     "wait_host_s": 0.045
   },
-  "schema": "acos-metrics-report/1",
+  "schema": "raydo-metrics-report/1",
   "tier": "release",
   "utc": "2026-12-15T17:45:46+00:00",
   "workload_sha256": "0972d15252b334612e3810813461025e8c494a332fa8abd2d793a38c4b1ea8ef"

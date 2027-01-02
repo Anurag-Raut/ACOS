@@ -28,9 +28,9 @@ behaviour reference. Nothing in this plan changes an existing codec.
 
 ---
 
-## 1. AOSP's model, from the cache (the behaviour ACOS must reproduce)
+## 1. AOSP's model, from the cache (the behaviour Raydo must reproduce)
 
-Multi-window is **not a new window system**. It is three existing ACOS concepts
+Multi-window is **not a new window system**. It is three existing Raydo concepts
 put together: a task that has bounds, a `Configuration` that describes those
 bounds, and more than one resumed activity.
 
@@ -55,7 +55,7 @@ bounds, and more than one resumed activity.
    `Configuration.windowConfiguration.getWindowingMode()` and dispatches
    `Activity.dispatchMultiWindowModeChanged` only when the in/out-of-multi-window
    answer flips (`:6547-6570`). PiP's callback is dispatched before the MW one.
-   This is why ACOS does not need a new `ClientTransaction` item for
+   This is why Raydo does not need a new `ClientTransaction` item for
    `onMultiWindowModeChanged`: **the `Configuration` it already delivers is the
    trigger** (the same path ROT3/ROT4 use).
 4. **A `WindowConfiguration` change alone does not relaunch.**
@@ -99,30 +99,30 @@ bounds, and more than one resumed activity.
    .cache/boot/android-34/framework-res.apk`): `bool/config_supportsMultiWindow
    = true`, `bool/config_supportsSplitScreenMultiWindow = true` (watch: false),
    `integer/config_supportsNonResizableMultiWindow = 0`. So the app-side gate
-   already answers `true` in an ACOS guest (nothing sets `ro.config.low_ram`),
+   already answers `true` in an Raydo guest (nothing sets `ro.config.low_ram`),
    and a non-resizable activity must be refused — no module has to fake the
    feature flags.
 8. **Input and focus are per window.** AOSP has one focused window and one
    focused task; the other split activity is resumed but not focused. The
-   window stack already models this in ACOS (LAYER1): `focus_target()` is the
+   window stack already models this in Raydo (LAYER1): `focus_target()` is the
    topmost focusable window, and `InputHost::tap_window` routes a display tap to
    the topmost touchable window under the point.
 
 ---
 
-## 2. What app developers actually test (and therefore what ACOS must verify)
+## 2. What app developers actually test (and therefore what Raydo must verify)
 
 Ranked by what a real app's test suite asserts, and by what RefApp-class apps
-needed (the ACOS feedback log's "no second app / no multi-window" gap).
+needed (the Raydo feedback log's "no second app / no multi-window" gap).
 
-| # | behaviour | what the app observes | ACOS today |
+| # | behaviour | what the app observes | Raydo today |
 |---|---|---|---|
 | MW-1 | **Split screen, two activities side by side** (top/bottom on a phone, left/right on a tablet) | two tasks visible at once, each activity laid out in its half; both `RESUMED`; one focused | **no** — one display-global frame, one task stack, one resumed activity |
 | MW-2 | **Enter/leave split** | `onMultiWindowModeChanged(true/false, newConfig)` before `onConfigurationChanged`; `isInMultiWindowMode()` flips; a `screenSize`-handling activity keeps its instance, the others are recreated | **no** — the configuration never carries a windowing mode other than `FULLSCREEN` |
 | MW-3 | **Resize (divider drag)** | `onConfigurationChanged` with new `screenWidthDp`/`screenHeightDp`, new `windowConfiguration.bounds`/`appBounds`; `View.onSizeChanged`; `WindowMetrics.currentWindowMetrics.bounds`; insets recomputed per task | **no** |
 | MW-4 | **Relayout to the new bounds** | the window's surface/frame is the task rect (not the display), the tree's root bounds equal the task rect, the composited pixels are at the task origin | partly — a window's frame already comes from `relayout` (per window), but it is always the display's app bounds |
 | MW-5 | **Focus / top-resumed** | `onWindowFocusChanged(false)` for the unfocused half, `onTopResumedActivityChanged(false)`; keyboard/IME goes to the focused one | focus: yes (LAYER1); top-resumed: **no** |
-| MW-6 | **Input in both halves** | a tap in either half hits that activity; the divider drag is the system's gesture (host-side in ACOS) | tap routing: yes (LAYER1); a second task: no |
+| MW-6 | **Input in both halves** | a tap in either half hits that activity; the divider drag is the system's gesture (host-side in Raydo) | tap routing: yes (LAYER1); a second task: no |
 | MW-7 | **`isInMultiWindowMode()` in the tree/log** | an app prints it or gates behaviour on it | **no** |
 | MW-8 | **Picture-in-picture** (a later slice) | `enterPictureInPictureMode`, `onPictureInPictureModeChanged`, a small floating window above the full-screen one, `isInPictureInPictureMode` | **no** |
 | MW-9 | **Freeform** (optional) | arbitrary task bounds, `isInFreeform`, move/resize the task | **yes** (slice 4, §9) |
@@ -135,11 +135,11 @@ plan implements in.
 
 ---
 
-## 3. ACOS today: the exact seams that have to change
+## 3. Raydo today: the exact seams that have to change
 
 Everything below is measured on this tree (branch `multiwin1`, base `modules`).
 
-### 3.1 WMS (`crates/acos-wm`)
+### 3.1 WMS (`crates/raydo-wm`)
 
 * `DisplaySpec` (`src/display.rs:281-302`) is **display-global**: `frame`,
   `app_bounds`, bars, rotation, density. Rotation is the only "configuration
@@ -158,7 +158,7 @@ Everything below is measured on this tree (branch `multiwin1`, base `modules`).
 * `WmsState::rotate` (used by the live session) mutates the display; a
   per-window configuration push does not exist.
 
-### 3.2 AMS/ATMS (`crates/acos-services`)
+### 3.2 AMS/ATMS (`crates/raydo-services`)
 
 * `Task { id, activities }` (`src/ams.rs:935-942`) and `TaskStack`
   (`src/atms.rs:3374-3400`) are a back stack with **no bounds, windowing mode,
@@ -178,7 +178,7 @@ Everything below is measured on this tree (branch `multiwin1`, base `modules`).
 
 ### 3.3 Guest (ART launcher)
 
-* `LaunchMain.applyRotation` (`crates/acos-art/guest/java/dev/acos/art/LaunchMain.java:1610-1780`)
+* `LaunchMain.applyRotation` (`crates/raydo-art/guest/java/dev/acos/art/LaunchMain.java:1610-1780`)
   is the existing configuration-change driver: it builds a `Configuration` from
   the host's display, calls `ActivityThread.handleConfigurationChanged(cfg, 0)`,
   and lets the framework choose `ActivityRelaunchItem` vs
@@ -194,7 +194,7 @@ Everything below is measured on this tree (branch `multiwin1`, base `modules`).
 
 ### 3.4 Compositor (C1)
 
-* `Compositor` (`crates/acos-wm/src/compositor.rs`) composites a display-sized
+* `Compositor` (`crates/raydo-wm/src/compositor.rs`) composites a display-sized
   canvas from layers that each have a `position`, `z`, `crop`, `transform` and a
   buffer. Two windows at different positions already work (LAYER1's dialog and
   overlay gates). `capture_composite` (`surface_client.rs:1020`) blits each
@@ -248,7 +248,7 @@ Everything below is measured on this tree (branch `multiwin1`, base `modules`).
 
 ### 4.1 One geometry owner: a task stack in the WMS
 
-Add a **task stack to `acos-wm`**, because the WMS is the only place that
+Add a **task stack to `raydo-wm`**, because the WMS is the only place that
 already computes window frames and configuration, and because ADR-0029 item 8
 puts the window layer stack in C1:
 
@@ -326,7 +326,7 @@ windowing mode of the tasks in the session).
 | budget | 1 MiB, 5 ms |
 | controls | `enter_split`, `resize`, `enter_freeform`, `move_resize`, `exit`, `enter_pip`, `expand_pip`, `close_pip`, `pip_action`, `status` |
 
-Wire shape (`acos_service_ctl {module:"multiwindow", op:..., args:...}` and the
+Wire shape (`raydo_service_ctl {module:"multiwindow", op:..., args:...}` and the
 scenario `service_ctl:` step; both already exist):
 
 | op | args | effect |
@@ -335,7 +335,7 @@ scenario `service_ctl:` step; both already exist):
 | `resize` | `{ratio: 0.3..0.7}` | move the divider: both tasks get new bounds + `onConfigurationChanged`; reply carries both rects |
 | `enter_freeform` | `{bounds: [l, t, r, b], task_id?: 10, activity?: "<pkg>/.<Activity>"}` | put the current activity's task in `WINDOWING_MODE_FREEFORM` (5) at `bounds`; `appBounds` = `bounds`, `screenWidthDp`/`screenHeightDp` from the task rect, `smallestScreenWidthDp` = their minimum and `orientation` from the aspect (AOSP `TaskFragment.computeConfigResourceOverrides` for a floating task); reply `{mode: "freeform", task_id, bounds, app_bounds, width_dp, height_dp, smallest_width_dp}`. Refused while a split or freeform is active (`SERVICE_ILLEGAL_STATE`), for a `resizeableActivity=false` activity or alias (`UNSUPPORTED_ACTIVITY_NOT_RESIZABLE`), and for empty, inverted, off-display or smaller-than-220dp bounds (`SERVICE_BAD_REQUEST`) |
 | `move_resize` | `{bounds: [l, t, r, b], task_id?}` | move/resize the active freeform task; same validation and reply shape as `enter_freeform`; refused when no freeform task is active |
-| `exit` | none | restore full-screen: in Slice 2 `top` always keeps its activity and goes full-screen, and `bottom`'s activity is finished (`Pause(finished) → Stop → Destroy`) whichever pane had focus; if `bottom` was focused, `top` becomes the top-resumed activity again. This is ACOS's single-back-stack stand-in for AOSP `dismissSplitScreen`. The reply carries the restored rect, the kept `activity` and the `finished` one |
+| `exit` | none | restore full-screen: in Slice 2 `top` always keeps its activity and goes full-screen, and `bottom`'s activity is finished (`Pause(finished) → Stop → Destroy`) whichever pane had focus; if `bottom` was focused, `top` becomes the top-resumed activity again. This is Raydo's single-back-stack stand-in for AOSP `dismissSplitScreen`. The reply carries the restored rect, the kept `activity` and the `finished` one |
 | `enter_pip` | none | pin the foreground activity in `WINDOWING_MODE_PINNED` (2) at the stock PiP default bounds using its stored `PictureInPictureParams` (or stock defaults), pause it with `autoEnteringPip=true` and send the mode-2 `Window` command; reply carries the pinned snapshot with `entered: true`. Refused while a split or freeform is active (`SERVICE_ILLEGAL_STATE`), for an activity without manifest `supportsPictureInPicture` (stock `IllegalStateException` message), when the device feature is off, or when no activity is resumed |
 | `expand_pip` | none | clear the pinned task's bounds, raise and focus it, resume its activity (withdraw stale pause/stop, deliver `ResumeActivity` when needed) and send the mode-1 `Window` command; refused when nothing is pinned |
 | `close_pip` | none | clear the pinned task's bounds and menu, finish its activity and send `FinishActivity`; refused when nothing is pinned |
@@ -343,7 +343,7 @@ scenario `service_ctl:` step; both already exist):
 | `status` | none | `mode` is `fullscreen`, `single_task`, `two_activity`, `freeform` or `pinned` (freeform adds `bounds`, `app_bounds`, `width_dp`, `height_dp`, `smallest_width_dp`; pinned adds the `pip` snapshot `{mode, active, task_id, activity, process, windowing_mode, in_picture_in_picture_mode, bounds, app_bounds, menu_open, menu: {open, bounds, items}, source_rect_hint, params}` with item `kind`/`bounds`/`enabled`/`title` and action `index`); every task with `{id, activity, bounds, app_bounds, windowing_mode, resumed, focused, visible}`, plus the last transition and the probe sample it was bound to |
 
 While a task is pinned, the host draws the 48dp bottom menu strip (close,
-actions, expand) as C1 overlay layer `acos-pip-menu` above the top window.
+actions, expand) as C1 overlay layer `raydo-pip-menu` above the top window.
 A tap in the pinned window toggles the menu, outside closes it, and a menu
 item runs close (firing the enabled custom close action first), `pip_action`,
 or expand. A swipe starting on the pinned window drags it within the display
@@ -395,11 +395,11 @@ tree.
 
 | slice | content | size | acceptance |
 |---|---|---|---|
-| **1** | one task, smaller bounds: `multiwindow enter`/`exit`; WMS task rect + per-task `MergedConfiguration`; guest `WINDOW` command → `handleConfigurationChanged`; `onMultiWindowModeChanged(true)` + `onConfigurationChanged`; tree bounds = task rect; exit restores | **S–M** (1–1.5 d) | probe scenario asserts mode flag, config dp size, root bounds, restore; `cargo test -p acos-services -p acos-wm` green |
+| **1** | one task, smaller bounds: `multiwindow enter`/`exit`; WMS task rect + per-task `MergedConfiguration`; guest `WINDOW` command → `handleConfigurationChanged`; `onMultiWindowModeChanged(true)` + `onConfigurationChanged`; tree bounds = task rect; exit restores | **S–M** (1–1.5 d) | probe scenario asserts mode flag, config dp size, root bounds, restore; `cargo test -p raydo-services -p raydo-wm` green |
 | **2** | second task + second activity visible (same process, `two-activity` fixture); multi-resume (`TopResumedActivityChangedItem`); focus split; input in both halves; `enter_split {top, bottom}` | **M** (1.5–2 d) | `mproc3-two-process`-class scenario with two windows, both resumed, tap each; `onTopResumedActivityChanged` asserted from the app log |
 | **3** | divider resize: `resize {ratio}`; both tasks get new config; relaunch-vs-config-change decision from `ActivityInfo.configChanges`; `WindowMetrics` assertion | **S–M** (1 d) | scenario drags the ratio 0.5 → 0.3 → 0.7, asserts both trees' bounds and both apps' new dp size |
 | **4** | freeform: arbitrary rect, `isInFreeform`, move/resize — **built** | **S** (0.5–1 d, after 3) | `scenarios/multiwindow-freeform.yaml` enters a 600×800 freeform rect, asserts bounds, dp size, smallest width and a tap, moves it, exits |
-| **5** | PiP — **built**: `enterPictureInPictureMode`, `setPictureInPictureParams`, `onPictureInPictureModeChanged`, a pinned layer above the full-screen task, host menu/drag, and Home auto-enter | **M–L** (2–3 d) | `scenarios/pip-lifecycle.yaml`, `scenarios/pip-home-auto.yaml` and the negative twins `negative/negative-pip-non-pip-wrong.yaml` and `negative/negative-pip-bad-ratio-wrong.yaml`; unit tests in `crates/acos-services/tests/pip_lifecycle.rs` and `multiwindow_module.rs` |
+| **5** | PiP — **built**: `enterPictureInPictureMode`, `setPictureInPictureParams`, `onPictureInPictureModeChanged`, a pinned layer above the full-screen task, host menu/drag, and Home auto-enter | **M–L** (2–3 d) | `scenarios/pip-lifecycle.yaml`, `scenarios/pip-home-auto.yaml` and the negative twins `negative/negative-pip-non-pip-wrong.yaml` and `negative/negative-pip-bad-ratio-wrong.yaml`; unit tests in `crates/raydo-services/tests/pip_lifecycle.rs` and `multiwindow_module.rs` |
 
 Total for 1–4: **~4–5 days**, which matches CONFKIT's L estimate once the
 already-built layer stack is credited.
@@ -456,20 +456,20 @@ it without log scraping), and a `resizeableActivity="false"` variant. Extend
 * ADR-0026 item 7 / the 2026-11-12 compositor decision (C1 stays, B1 geometry
   kernel) — no stock SurfaceFlinger, no new compositor;
 * LAYER1's D3 ("multi-window pixels stay C1-only") — the split is composited by
-  C1 exactly like two layers today; ACOS still paints no host-side window;
+  C1 exactly like two layers today; Raydo still paints no host-side window;
 * the host-built launch transaction amendment — the task configuration becomes
   part of the same host-built `LaunchActivityItem`.
 
 **Decisions needed** (each is small, but they are architecture, not
 implementation detail):
 
-1. **Where the task stack lives**: `acos-wm` (recommended: it already owns
-   frames/configuration and the layer stack) vs `acos-services` (next to
-   AMS/ATMS). The plan assumes `acos-wm` with the AMS mirroring the ids. This is
+1. **Where the task stack lives**: `raydo-wm` (recommended: it already owns
+   frames/configuration and the layer stack) vs `raydo-services` (next to
+   AMS/ATMS). The plan assumes `raydo-wm` with the AMS mirroring the ids. This is
    the one structural choice that touches two crates; if the orchestrator
    prefers a services-owned stack, slice 1's seam moves but the slices stand.
 2. **`exit` semantics**: AOSP keeps both tasks in the back stack and the
-   dismissed one goes to full screen. ACOS has one back stack today, so Slice 2
+   dismissed one goes to full screen. Raydo has one back stack today, so Slice 2
    keeps `top` full-screen and finishes `bottom` on `exit`, whichever pane was
    focused (documented, asserted by `scenarios/multiwindow-two-activity.yaml`),
    until a recents/launcher app exists.
@@ -511,11 +511,11 @@ implementation detail):
 
 ## 8. What slice 1 changes (concrete)
 
-1. `crates/acos-wm/src/display.rs`: a `TaskRect`/`WindowingMode` pair (or
+1. `crates/raydo-wm/src/display.rs`: a `TaskRect`/`WindowingMode` pair (or
    `TaskRecord`) and `DisplaySpec::with_task_bounds(task) -> DisplaySpec` —
    the geometry half, reusing `custom_with_insets`-style bar math so a task
    rect keeps the display's density and rotation.
-2. `crates/acos-wm/src/wms.rs`:
+2. `crates/raydo-wm/src/wms.rs`:
    * `WmsState::{set_task_bounds, clear_task_bounds, task_bounds}`;
    * `compute_frame_for_requested` takes an optional task rect as the parent
      frame (full-screen = today's bytes);
@@ -524,11 +524,11 @@ implementation detail):
    * a test that a task rect yields the task frame and a `Configuration` whose
      `windowingMode` is the task's, and that clearing restores the exact
      full-screen bytes.
-3. `crates/acos-art/src/launch.rs`: a `WINDOW <mode> <l> <t> <r> <b>` guest
+3. `crates/raydo-art/src/launch.rs`: a `WINDOW <mode> <l> <t> <r> <b>` guest
    line next to `ROTATE`, written by the launcher after it drains the module's
    guest-command outbox (decision 5 A); the reply is bound to a fresh probe
    sample (the same rule as `rotate`: never answer with a stale tree).
-4. `crates/acos-art/guest/java/dev/acos/art/LaunchMain.java`:
+4. `crates/raydo-art/guest/java/dev/acos/art/LaunchMain.java`:
    `applyWindow(mode, l, t, r, b)` = build the **activity override**
    `Configuration` (not the process one, §3.5.1): `windowConfiguration.{bounds,
    appBounds, windowingMode}` + `screenWidthDp/HeightDp`, then
@@ -537,7 +537,7 @@ implementation detail):
    `ActivityRelaunchItem` path (extract the relaunch block of `applyRotation`
    into a shared helper) when it does not. `exit` passes the display-level
    override (mode 1, display bounds).
-5. `crates/acos-services/src/modules/multiwindow.rs` + registry row + generated
+5. `crates/raydo-services/src/modules/multiwindow.rs` + registry row + generated
    `docs/MODULES.md`: the module, its manifest and its controls (slice 1:
    `enter`, `exit`, `status`; `enter_split` refuses `bottom` by name until
    slice 2).
@@ -568,7 +568,7 @@ multi-resume, resize) are built and gated on real ART:
 
 How the pieces fit (slice 2):
 
-* **WMS** (`acos-wm`): `bind_task_activity(task, class)` binds a task to an
+* **WMS** (`raydo-wm`): `bind_task_activity(task, class)` binds a task to an
   activity class; an application window whose `LayoutParams.title` names the
   class (`<pkg>/<class>`, stock `Window.adjustLayoutParamsForSubWindow`) is
   bound to that task at `addToDisplay`, so its frame and `MergedConfiguration`
@@ -610,7 +610,7 @@ How the pieces fit (slice 2):
 
 How the pieces fit (slice 4):
 
-* **Geometry** (`acos-wm`): `DisplaySpec::validate_freeform_bounds` rejects
+* **Geometry** (`raydo-wm`): `DisplaySpec::validate_freeform_bounds` rejects
   empty, inverted, off-display and smaller-than-`MIN_FREEFORM_TASK_DP` (220dp,
   AOSP `default_minimal_size_resizable_task`) rects. A freeform
   `TaskRecord` keeps `appBounds == bounds` (AOSP intersects `appBounds` with

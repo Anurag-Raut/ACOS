@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# run-matrix.sh -- the ACOS scenario matrix on ONE result schema (W29).
+# run-matrix.sh -- the Raydo scenario matrix on ONE result schema (W29).
 #
 #   tools/verify/run-matrix.sh [options]
 #
@@ -22,10 +22,10 @@
 #                          MemAvailable < 30 GiB), for CORRECTNESS classification
 #                          only: every row and the provenance are labelled
 #                          verdict_eligible=false, so no timing numbers may be
-#                          claimed from it. Also ACOS_MATRIX_ALLOW_CONTAMINATED=1.
+#                          claimed from it. Also RAYDO_MATRIX_ALLOW_CONTAMINATED=1.
 #   --strict               strict release mode: require --profile release and
 #                          fail if any selected scenario is skipped (including
-#                          needs_env cases). Also ACOS_MATRIX_STRICT=1.
+#                          needs_env cases). Also RAYDO_MATRIX_STRICT=1.
 #   --no-build             reuse existing binaries (the fixture APKs a selected
 #                          scenario needs are still built on demand from
 #                          fixtures/apps via tools/build/build-apps.sh)
@@ -40,11 +40,11 @@
 #   --list                 print the selected scenarios and exit (no build, no ART)
 #
 # Release gate (owner direction 2026-11-18 §2): this matrix is the CORRECTNESS
-# half. The TIMING half must also show that ACOS beats the stock Android emulator
+# half. The TIMING half must also show that Raydo beats the stock Android emulator
 # on every tracked metric -- run
-#   tools/art-runtime/emubench/emu_gate.py --acos <gate timing JSON> \
+#   tools/art-runtime/emubench/emu_gate.py --raydo <gate timing JSON> \
 #       --suite <matching eligible suite JSON> --emu <emulator JSON>
-# and require 0 metrics worse for ACOS (BENCHMARKS.md section 13).
+# and require 0 metrics worse for Raydo (BENCHMARKS.md section 13).
 #
 # What each row carries: wall ms, cgroup memory.current peak + GiB-min integral
 # (sampled every 100 ms in the run's own systemd scope), PSS (secondary), the
@@ -68,11 +68,11 @@ cd "$ROOT" || exit 1
 usage() { sed -n '2,53p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
-PROFILE="${ACOS_BENCH_PROFILE:-release}"
+PROFILE="${RAYDO_BENCH_PROFILE:-release}"
 TARGET_DIR="${CARGO_TARGET_DIR:-target}"
 ALLOW_DEBUG=0
-ALLOW_CONTAMINATED="${ACOS_MATRIX_ALLOW_CONTAMINATED:-0}"
-STRICT="${ACOS_MATRIX_STRICT:-0}"
+ALLOW_CONTAMINATED="${RAYDO_MATRIX_ALLOW_CONTAMINATED:-0}"
+STRICT="${RAYDO_MATRIX_STRICT:-0}"
 NO_BUILD=0
 ENGINE="auto"
 REPS=1
@@ -117,14 +117,14 @@ done
 MODES="${MODES:-all}"
 
 case "$PROFILE" in release|debug) ;; *) echo "run-matrix: --profile must be release|debug" >&2; exit 2 ;; esac
-case "$STRICT" in 0|1) ;; *) echo "run-matrix: ACOS_MATRIX_STRICT must be 0 or 1" >&2; exit 2 ;; esac
+case "$STRICT" in 0|1) ;; *) echo "run-matrix: RAYDO_MATRIX_STRICT must be 0 or 1" >&2; exit 2 ;; esac
 case "$ENGINE" in auto|art|none) ;; *) echo "run-matrix: --engine must be auto|art|none" >&2; exit 2 ;; esac
 case "$REPS$SAMPLE_MS$SETTLE_S$TIMEOUT_S" in *[!0-9]*) echo "run-matrix: numeric options must be integers" >&2; exit 2 ;; esac
 [ "$REPS" -ge 1 ] || { echo "run-matrix: --reps must be >= 1" >&2; exit 2; }
 
 case "$TARGET_DIR" in /*) BIN_ROOT="$TARGET_DIR" ;; *) BIN_ROOT="$ROOT/$TARGET_DIR" ;; esac
-ACOS="$BIN_ROOT/$PROFILE/acos"
-ACOS_ART="$BIN_ROOT/$PROFILE/acos-art"
+Raydo="$BIN_ROOT/$PROFILE/raydo"
+RAYDO_ART="$BIN_ROOT/$PROFILE/raydo-art"
 
 if [ -n "$SUITE_MANIFEST" ]; then
     [ -f "$SUITE_MANIFEST" ] || { echo "run-matrix: suite manifest not found: $SUITE_MANIFEST" >&2; exit 2; }
@@ -327,7 +327,7 @@ if [ "${#missing_fixtures[@]}" -gt 0 ]; then
     done
     if [ "${#buildable[@]}" -gt 0 ]; then
         echo "run-matrix: building missing fixture APK(s): ${buildable[*]}" >&2
-        if ! ACOS_APP_ONLY="${buildable[*]}" "$ROOT/tools/build/build-apps.sh"; then
+        if ! RAYDO_APP_ONLY="${buildable[*]}" "$ROOT/tools/build/build-apps.sh"; then
             echo "run-matrix: fixture build failed; no run" >&2
             exit 7
         fi
@@ -363,7 +363,7 @@ if grep -qE 'fixtures/build/camera/test-frame\.(png|jpg)' "${SCENARIOS[@]}" && \
         }
     elif [ "$NO_BUILD" -eq 0 ]; then
         CARGO_TARGET_DIR="$TARGET_DIR" "$ROOT/tools/guard/guarded.sh" --mem 6G --time 300 -- \
-            cargo run --offline -q --manifest-path "$ROOT/Cargo.toml" -p acos-services --example gen_camera_frames -- "$ROOT/fixtures/build/camera" || {
+            cargo run --offline -q --manifest-path "$ROOT/Cargo.toml" -p raydo-services --example gen_camera_frames -- "$ROOT/fixtures/build/camera" || {
             echo "run-matrix: failed to generate scripted camera test frames" >&2
             exit 7
         }
@@ -399,7 +399,7 @@ then
 fi
 
 # ---- build (guarded, release unless --profile debug) ----
-BUILD_ARGS=(-p acos-cli -p acos-art -p acos-netd)
+BUILD_ARGS=(-p raydo-cli -p raydo-art -p raydo-netd)
 [ "$PROFILE" = release ] && BUILD_ARGS=(--release "${BUILD_ARGS[@]}")
 if [ "$NO_BUILD" -eq 0 ]; then
     if ! CARGO_TARGET_DIR="$TARGET_DIR" "$ROOT/tools/guard/guarded.sh" --mem 8G --time 900 -- \
@@ -408,7 +408,7 @@ if [ "$NO_BUILD" -eq 0 ]; then
         exit 3
     fi
 fi
-for b in "$ACOS" "$ACOS_ART"; do
+for b in "$Raydo" "$RAYDO_ART"; do
     [ -x "$b" ] || { echo "run-matrix: $b missing" >&2; exit 3; }
 done
 
@@ -428,7 +428,7 @@ import sys
 import time
 import uuid
 
-(ROOT, OUT, PROFILE, ACOS, ACOS_ART, ENGINE, REPS, SAMPLE_MS, SETTLE_S,
+(ROOT, OUT, PROFILE, Raydo, RAYDO_ART, ENGINE, REPS, SAMPLE_MS, SETTLE_S,
  TIMEOUT_S, ARTIFACTS, APK_OVERRIDE, CONTAMINATED,
  SUITE_MANIFEST) = sys.argv[1:15]
 SCENARIOS = sys.argv[15:]
@@ -438,7 +438,7 @@ import benchlib  # noqa: E402
 
 # A run on a host that failed the gate is a CORRECTNESS run, never a timing one.
 VERDICT_ELIGIBLE = PROFILE == "release" and CONTAMINATED != "1"
-STRICT = os.environ.get("ACOS_MATRIX_STRICT") == "1"
+STRICT = os.environ.get("RAYDO_MATRIX_STRICT") == "1"
 MIB = 1024.0 * 1024.0
 GIB = 1024.0 ** 3
 
@@ -537,11 +537,11 @@ def read_scenario(path):
             "variant": variant, "sha256": sha256(path if os.path.isabs(path) else os.path.join(ROOT, path))}
 
 
-# Host capabilities a scenario may name in `needs_env` (acos-protocol's
+# Host capabilities a scenario may name in `needs_env` (raydo-protocol's
 # KNOWN_NEEDS_ENV). Present == the scenario may run.
 #
-# The answer is the *product's* rule, not a second one: `acos doctor --json`
-# reports the `metro` check (node + a React Native node_modules, METRO3) and the `pasta` check from `crates/acos-netd-ctl/src/pasta.rs` (the same
+# The answer is the *product's* rule, not a second one: `raydo doctor --json`
+# reports the `metro` check (node + a React Native node_modules, METRO3) and the `pasta` check from `crates/raydo-netd-ctl/src/pasta.rs` (the same
 # lookup the relay supervisor and `tools/release/install.sh` use, which includes
 # `<runtime root>/libexec/pasta`). A row that is skipped therefore means "this
 # host cannot run the arm honestly", which is exactly what `needs_env` declares.
@@ -549,12 +549,12 @@ _NEEDS_ENV_CACHE = {}
 
 
 def doctor_capabilities():
-    """Capabilities `acos doctor` says are present, asked once per run."""
+    """Capabilities `raydo doctor` says are present, asked once per run."""
     if "caps" in _NEEDS_ENV_CACHE:
         return _NEEDS_ENV_CACHE["caps"]
     caps = {}
     try:
-        out = subprocess.run([ACOS, "doctor", "--json"], capture_output=True,
+        out = subprocess.run([Raydo, "doctor", "--json"], capture_output=True,
                              text=True, timeout=120)
         report = json.loads(out.stdout or "{}")
         for check in report.get("checks") or []:
@@ -611,7 +611,7 @@ def negative_is_correct(row, meta):
 
 def detect_engine_flag():
     try:
-        help_text = subprocess.run([ACOS, "verify", "--help"], capture_output=True,
+        help_text = subprocess.run([Raydo, "verify", "--help"], capture_output=True,
                                    text=True, timeout=60).stdout
     except Exception:
         help_text = ""
@@ -719,9 +719,9 @@ def first_frame_from_steps(steps):
 def run_one(scenario, rep, index):
     meta = read_scenario(scenario)
     rid = "%02d-%s-r%d" % (index, meta["name"].replace("/", "-"), rep)
-    unit = "acos-bench-%s" % uuid.uuid4().hex[:12]
+    unit = "raydo-bench-%s" % uuid.uuid4().hex[:12]
     adir = os.path.join(ARTIFACTS, rid)
-    # Do NOT create `adir` here. `acos verify --artifacts` owns its artifacts
+    # Do NOT create `adir` here. `raydo verify --artifacts` owns its artifacts
     # directory (ADR-0026, "one run owns one artifacts directory"): a directory
     # that already holds files is another run's evidence and is refused with
     # INVALID_ARGUMENT, so creating it and writing our own stdout/stderr into it
@@ -732,7 +732,7 @@ def run_one(scenario, rep, index):
     os.makedirs(logdir, exist_ok=True)
     stdout_path = os.path.join(logdir, rid + ".stdout.json")
     stderr_path = os.path.join(logdir, rid + ".stderr.txt")
-    cmd = [ACOS, "verify", scenario, "--json", "--artifacts", adir]
+    cmd = [Raydo, "verify", scenario, "--json", "--artifacts", adir]
     if APK_OVERRIDE:
         cmd += ["--apk", APK_OVERRIDE]
     if ENGINE_FLAG:
@@ -859,9 +859,9 @@ def run_one(scenario, rep, index):
                        key=lambda s: abs(s["t"] - target), default=None)
             if best is not None:
                 anon_settled = best["anon_shmem_bytes"] / MIB
-    acos_mem = {"value_mib": anon_settled, "metric_type": "CGROUP_ANON_SHMEM",
+    raydo_mem = {"value_mib": anon_settled, "metric_type": "CGROUP_ANON_SHMEM",
                 "state": "cold-process", "settle_s": SETTLE_S if anon_settled is not None else None}
-    legacy_cmp = benchlib.compare_memory(acos_mem, benchlib.legacy_memory_reference())
+    legacy_cmp = benchlib.compare_memory(raydo_mem, benchlib.legacy_memory_reference())
     extra_apk_shas = []
     for raw in meta.get("extra_apks") or []:
         resolved = resolve_app(scenario, raw)
@@ -904,7 +904,7 @@ def run_one(scenario, rep, index):
             "cgroup_gib_min": round(cg_gib_min, 6) if cg_gib_min is not None else None,
             "anon_shmem_settled_mib": round(anon_settled, 2) if anon_settled is not None else None,
             "pss_mib": round(pss_peak, 2) if pss_peak is not None else None,
-            "settle_s": acos_mem["settle_s"],
+            "settle_s": raydo_mem["settle_s"],
             "metric_type": "CGROUP_ANON_SHMEM",
             "peak_type": "CGROUP_MEMORY_CURRENT",
             "pss_type": "PSS",
@@ -960,7 +960,7 @@ def main():
         # scenario's fault (net-check/network:real need the pinned pasta).
         missing = [name for name in meta["needs_env"] if not needs_env_present(name)]
         if missing:
-            # Say what the product said, not just "not present": `acos doctor`'s
+            # Say what the product said, not just "not present": `raydo doctor`'s
             # own line for the capability is the reason (e.g. `pasta: missing
             # (searched: …)`), so the next action is in the report.
             said = {name: doctor_capabilities().get(name, (False, ""))[1]
@@ -1043,7 +1043,7 @@ def main():
         "schema": benchlib.MATRIX_SCHEMA,
         "utc": utc(),
         "provenance": benchlib.provenance(
-            ROOT, [ACOS, ACOS_ART], profile=PROFILE,
+            ROOT, [Raydo, RAYDO_ART], profile=PROFILE,
             gate=benchlib.host_gate(ROOT, check_lock=False),
             engine=ENGINE_LABEL,
             extra={"artifacts_dir": os.path.relpath(ARTIFACTS, ROOT),
@@ -1105,9 +1105,9 @@ def main():
 sys.exit(main())
 PY
 
-export ACOS_MATRIX_STRICT="$STRICT"
+export RAYDO_MATRIX_STRICT="$STRICT"
 exec "$ROOT/tools/art-runtime/run-exclusive.sh" --task "W29-matrix" -- \
     "$ROOT/tools/guard/guarded.sh" --mem 8G --time 900 -- \
-    python3 -I "$ARTIFACTS/driver.py" "$ROOT" "$OUT" "$PROFILE" "$ACOS" "$ACOS_ART" \
+    python3 -I "$ARTIFACTS/driver.py" "$ROOT" "$OUT" "$PROFILE" "$Raydo" "$RAYDO_ART" \
     "$ENGINE" "$REPS" "$SAMPLE_MS" "$SETTLE_S" "$TIMEOUT_S" "$ARTIFACTS" \
     "$APK_OVERRIDE" "$CONTAMINATED" "$SUITE_MANIFEST" "${SCENARIOS[@]}"

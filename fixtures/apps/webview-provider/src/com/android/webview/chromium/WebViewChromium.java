@@ -72,7 +72,7 @@ public class WebViewChromium implements android.webkit.WebViewProvider {
     }
     @Override
     public void clearSslPreferences() {
-
+        mCore.clearSslPreferences();
     }
     @Override
     public void clearView() {
@@ -84,8 +84,7 @@ public class WebViewChromium implements android.webkit.WebViewProvider {
     }
     @Override
     public android.print.PrintDocumentAdapter createPrintDocumentAdapter(java.lang.String p0) {
-        throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.createPrintDocumentAdapter(Ljava/lang/String;)Landroid/print/PrintDocumentAdapter;");
+        return mCore.createPrintDocumentAdapter(p0);
     }
     @Override
     public android.webkit.WebMessagePort[] createWebMessageChannel() {
@@ -146,7 +145,7 @@ public class WebViewChromium implements android.webkit.WebViewProvider {
     }
     @Override
     public android.graphics.Bitmap getFavicon() {
-        return null;
+        return mCore.favicon();
     }
     @Override
     public android.webkit.WebView.HitTestResult getHitTestResult() {
@@ -198,7 +197,7 @@ public class WebViewChromium implements android.webkit.WebViewProvider {
     }
     @Override
     public java.lang.String getTouchIconUrl() {
-        return null;
+        return mCore.touchIconUrl();
     }
     @Override
     public java.lang.String getUrl() {
@@ -218,24 +217,19 @@ public class WebViewChromium implements android.webkit.WebViewProvider {
     }
     @Override
     public android.webkit.WebViewClient getWebViewClient() {
-        return mCore.client();
+        return mCore.visibleClient();
     }
     @Override
     public android.webkit.WebViewRenderProcess getWebViewRenderProcess() {
-        return new WebViewRenderProcess() {
-            @Override
-            public boolean terminate() {
-                return false;
-            }
-        };
+        return mCore.renderProcess();
     }
     @Override
     public android.webkit.WebViewRenderProcessClient getWebViewRenderProcessClient() {
-        return mRenderProcessClient;
+        return mCore.renderProcessClient();
     }
     @Override
     public android.view.View getZoomControls() {
-        return null;
+        return mCore.zoomControls();
     }
     @Override
     public void goBack() {
@@ -315,8 +309,7 @@ public class WebViewChromium implements android.webkit.WebViewProvider {
     }
     @Override
     public void pauseTimers() {
-        android.util.Log.w(WebViewChromiumCore.TAG,
-                "pauseTimers: ACOS keeps the page timers running");
+        mCore.pauseTimers();
     }
     @Override
     public void postMessageToMainFrame(android.webkit.WebMessage p0, android.net.Uri p1) {
@@ -356,7 +349,7 @@ public class WebViewChromium implements android.webkit.WebViewProvider {
     }
     @Override
     public void resumeTimers() {
-        // `pauseTimers` stops nothing, so there is nothing to start.
+        mCore.resumeTimers();
     }
     @Override
     public void savePassword(java.lang.String p0, java.lang.String p1, java.lang.String p2) {
@@ -438,12 +431,12 @@ public class WebViewChromium implements android.webkit.WebViewProvider {
     }
     @Override
     public void setWebViewRenderProcessClient(java.util.concurrent.Executor p0, android.webkit.WebViewRenderProcessClient p1) {
-        mRenderProcessClient = p1;
+        mCore.setRenderProcessClient(p0, p1);
     }
     @Override
     public boolean showFindDialog(java.lang.String p0, boolean p1) {
         throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.showFindDialog(Ljava/lang/String;Z)Z");
+                "Raydo WebView provider: unsupported method WebViewProvider.showFindDialog(Ljava/lang/String;Z)Z");
     }
     @Override
     public void stopLoading() {

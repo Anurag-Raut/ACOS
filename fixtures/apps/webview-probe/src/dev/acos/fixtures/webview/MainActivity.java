@@ -28,7 +28,14 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.security.MessageDigest;
 
 /**
  * WV6 end-to-end probe: two real WebViews, two real pages, one engine.
@@ -158,6 +165,7 @@ public class MainActivity extends Activity {
         private final String url;
         private final String label;
         private boolean loaded;
+        private boolean deferLoad;
 
         ProbeWebView(android.content.Context context, String label, String url) {
             super(context);
@@ -173,6 +181,9 @@ public class MainActivity extends Activity {
             }
             loaded = true;
             append(label + " laid out " + w + "x" + h);
+            if (deferLoad) {
+                return;
+            }
             // Post the navigation: `loadUrl` waits for the engine's load event,
             // and the launcher's first-traversal readiness must not be blocked
             // by a page (or its asset interception) on the UI thread.
@@ -185,6 +196,258 @@ public class MainActivity extends Activity {
                 }
             });
         }
+    }
+
+    private static final class LiveBridge {
+        private final MainActivity activity;
+
+        LiveBridge(MainActivity activity) {
+            this.activity = activity;
+        }
+
+        @JavascriptInterface
+        public void report(String what) {
+            activity.append("live report " + what);
+        }
+    }
+
+    private void runLiveReload() {
+        String url = getIntent() == null ? null : getIntent().getStringExtra("url");
+        if (url == null || url.isEmpty()) {
+            url = "http://127.0.0.1:18081/";
+        }
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        status = new TextView(this);
+        status.setId(R.id.status);
+        status.setTextSize(11f);
+        status.setGravity(Gravity.START);
+        status.setText("uid=" + Process.myUid() + " pid=" + Process.myPid() + "\n");
+        root.addView(status, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 420));
+        final String pageUrl = url;
+        ProbeWebView wv = new ProbeWebView(this, "L", pageUrl);
+        wv.setId(R.id.webview);
+        if (getIntent() != null && getIntent().getBooleanExtra("defer", false)) {
+            wv.deferLoad = true;
+            android.widget.Button go = new android.widget.Button(this);
+            go.setId(R.id.go);
+            go.setText("go");
+            go.setOnClickListener(v -> {
+                append("live load requested");
+                wv.loadUrl(pageUrl);
+            });
+            root.addView(go, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
+        WebSettings settings = wv.getSettings();
+        settings.setJavaScriptEnabled(true);
+        settings.setDomStorageEnabled(true);
+        wv.addJavascriptInterface(new LiveBridge(this), "acosLive");
+        wv.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onPageFinished(WebView view, String loadedUrl) {
+                append("live finished url=" + loadedUrl);
+            }
+
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest request,
+                    android.webkit.WebResourceError error) {
+                append("live error url=" + request.getUrl() + " code=" + error.getErrorCode()
+                        + " message=" + error.getDescription());
+            }
+        });
+        wv.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public boolean onConsoleMessage(android.webkit.ConsoleMessage message) {
+                append("live console " + message.message());
+                return true;
+            }
+        });
+        root.addView(wv, new LinearLayout.LayoutParams(900, 760));
+        setContentView(root);
+    }
+
+    private static String readHeaderLine(InputStream in) throws java.io.IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        while (true) {
+            int b = in.read();
+            if (b < 0) {
+                return out.size() == 0 ? null : out.toString("UTF-8");
+            }
+            if (b == '\n') {
+                String s = out.toString("UTF-8");
+                return s.endsWith("\r") ? s.substring(0, s.length() - 1) : s;
+            }
+            out.write(b);
+        }
+    }
+
+    private static void handleLoopConnection(Socket socket, String tag, MainActivity activity)
+            throws Exception {
+        socket.setSoTimeout(3000);
+        InputStream in = socket.getInputStream();
+        OutputStream out = socket.getOutputStream();
+        String request = readHeaderLine(in);
+        if (request == null) {
+            socket.close();
+            return;
+        }
+        String[] parts = request.split(" ");
+        String path = parts.length > 1 ? parts[1] : "/";
+        String key = null;
+        while (true) {
+            String line = readHeaderLine(in);
+            if (line == null || line.isEmpty()) {
+                break;
+            }
+            int colon = line.indexOf(':');
+            if (colon > 0 && line.substring(0, colon).trim().equalsIgnoreCase("Sec-WebSocket-Key")) {
+                key = line.substring(colon + 1).trim();
+            }
+        }
+        if (path.startsWith("/ws")) {
+            if (key == null) {
+                out.write("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n".getBytes("UTF-8"));
+                out.flush();
+                socket.close();
+                return;
+            }
+            MessageDigest sha1 = MessageDigest.getInstance("SHA-1");
+            String accept = android.util.Base64.encodeToString(
+                    sha1.digest((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").getBytes("UTF-8")),
+                    android.util.Base64.NO_WRAP);
+            String response = "HTTP/1.1 101 Switching Protocols\r\n"
+                    + "Upgrade: websocket\r\n"
+                    + "Connection: Upgrade\r\n"
+                    + "Sec-WebSocket-Accept: " + accept + "\r\n\r\n";
+            out.write(response.getBytes("UTF-8"));
+            String message = "hello:" + tag;
+            byte[] payload = message.getBytes("UTF-8");
+            byte[] frame = new byte[2 + payload.length];
+            frame[0] = (byte) 0x81;
+            frame[1] = (byte) payload.length;
+            System.arraycopy(payload, 0, frame, 2, payload.length);
+            out.write(frame);
+            out.flush();
+            activity.append("loop ws sent=" + message);
+            try {
+                byte[] discard = new byte[256];
+                while (in.read(discard) >= 0) {
+                }
+            } catch (Throwable ignored) {
+            }
+            socket.close();
+            return;
+        }
+        if (path.equals("/") || path.startsWith("/?")) {
+            String page = "<!doctype html><html><head><meta charset='utf-8'><title>loop page "
+                    + tag + "</title></head><body><h1>loop page " + tag + "</h1><script>\n"
+                    + "var ws = new WebSocket('ws://127.0.0.1:' + location.port + '/ws');\n"
+                    + "ws.onopen = function() { acosLive.report('ws open tag=" + tag + "'); };\n"
+                    + "ws.onmessage = function(e) { acosLive.report('ws message ' + e.data); };\n"
+                    + "ws.onerror = function() { acosLive.report('ws error tag=" + tag + "'); };\n"
+                    + "</script></body></html>";
+            byte[] body = page.getBytes("UTF-8");
+            String head = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
+                    + "Content-Length: " + body.length + "\r\nCache-Control: no-store\r\n"
+                    + "Connection: close\r\n\r\n";
+            out.write(head.getBytes("UTF-8"));
+            out.write(body);
+            out.flush();
+            activity.append("loop http path=" + path + " tag=" + tag);
+            socket.close();
+            return;
+        }
+        out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .getBytes("UTF-8"));
+        out.flush();
+        socket.close();
+    }
+
+    private void runGuestLoopback() {
+        int port = 18091;
+        String tag = "local";
+        if (getIntent() != null) {
+            int extraPort = getIntent().getIntExtra("port", 0);
+            if (extraPort > 0) {
+                port = extraPort;
+            }
+            String extraTag = getIntent().getStringExtra("tag");
+            if (extraTag != null && !extraTag.isEmpty()) {
+                tag = extraTag;
+            }
+        }
+        final int listenPort = port;
+        final String listenTag = tag;
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        status = new TextView(this);
+        status.setId(R.id.status);
+        status.setTextSize(11f);
+        status.setGravity(Gravity.START);
+        status.setText("uid=" + Process.myUid() + " pid=" + Process.myPid() + "\n");
+        root.addView(status, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 420));
+        setContentView(root);
+        new Thread(() -> {
+            ServerSocket server = null;
+            try {
+                server = new ServerSocket();
+                server.setReuseAddress(true);
+                server.bind(new InetSocketAddress(
+                        InetAddress.getByName("127.0.0.1"), listenPort), 16);
+                append("loop server listening port=" + listenPort + " tag=" + listenTag);
+                final ServerSocket accepting = server;
+                runOnUiThread(() -> {
+                    ProbeWebView wv = new ProbeWebView(this, "L",
+                            "http://127.0.0.1:" + listenPort + "/");
+                    wv.setId(R.id.webview);
+                    WebSettings settings = wv.getSettings();
+                    settings.setJavaScriptEnabled(true);
+                    settings.setDomStorageEnabled(true);
+                    wv.addJavascriptInterface(new LiveBridge(this), "acosLive");
+                    wv.setWebViewClient(new WebViewClient() {
+                        @Override
+                        public void onPageFinished(WebView view, String loadedUrl) {
+                            append("live finished url=" + loadedUrl);
+                        }
+
+                        @Override
+                        public void onReceivedError(WebView view, WebResourceRequest request,
+                                android.webkit.WebResourceError error) {
+                            append("live error url=" + request.getUrl() + " code="
+                                    + error.getErrorCode() + " message="
+                                    + error.getDescription());
+                        }
+                    });
+                    root.addView(wv, new LinearLayout.LayoutParams(900, 760));
+                });
+                while (true) {
+                    final Socket socket = accepting.accept();
+                    new Thread(() -> {
+                        try {
+                            handleLoopConnection(socket, listenTag, this);
+                        } catch (Throwable t) {
+                            append("loop conn error=" + t);
+                            try {
+                                socket.close();
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    }).start();
+                }
+            } catch (Throwable t) {
+                append("loop server FAILED=" + t);
+                if (server != null) {
+                    try {
+                        server.close();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        }).start();
     }
 
     private static final class Bridge {
@@ -1433,6 +1696,14 @@ public class MainActivity extends Activity {
         }
         if (getIntent() != null && "cache-pair".equals(getIntent().getStringExtra("arm"))) {
             runCachePair();
+            return;
+        }
+        if (getIntent() != null && "live-reload".equals(getIntent().getStringExtra("arm"))) {
+            runLiveReload();
+            return;
+        }
+        if (getIntent() != null && "guest-ws".equals(getIntent().getStringExtra("arm"))) {
+            runGuestLoopback();
             return;
         }
         if (getIntent() != null && getIntent().getBooleanExtra("pinch", false)) {

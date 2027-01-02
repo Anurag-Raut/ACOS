@@ -198,7 +198,7 @@ public class PipActivity extends Activity {
 
     private RemoteAction remoteAction(String title, String action, int requestCode,
             boolean enabled) {
-        Intent intent = new Intent(action);
+        Intent intent = new Intent(action).setPackage(getPackageName());
         PendingIntent sender = PendingIntent.getBroadcast(this, requestCode, intent,
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         RemoteAction remote = new RemoteAction(

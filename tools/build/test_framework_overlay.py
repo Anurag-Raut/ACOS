@@ -8,7 +8,11 @@ import zipfile
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().with_name("build-framework-overlay.sh")
-MARKER = b"acos-framework-overlay/v3"
+MARKER = b"raydo-framework-overlay/v7"
+KINDS = (
+    "bitmap viewroot textureview surface canvas rendernode rendereffect view surfaceview insets "
+    "animatedvector animatedvector-rt animatedvector-ui edgeeffect"
+).split()
 OLD_MARKER = b"Landroid/graphics/HardwareBitmapOverlay;"
 
 
@@ -120,7 +124,7 @@ class FrameworkOverlayTest(unittest.TestCase):
         executable(fake_bin / "javac", "exit 0\n")
         body = (
             'for last; do :; done; printf patched > "$last"; '
-            'echo patched:bitmap; echo patched:viewroot; echo patched:textureview\n'
+            + "".join(f"echo patched:{kind};" for kind in KINDS) + "\n"
         )
         if fail_patch:
             body = "exit 7\n"
@@ -187,14 +191,14 @@ class FrameworkOverlayTest(unittest.TestCase):
         repo = Path(__file__).resolve().parents[2]
         stock = Path(
             os.environ.get(
-                "ACOS_STOCK_FRAMEWORK_JAR",
+                "RAYDO_STOCK_FRAMEWORK_JAR",
                 str(repo / ".cache/v090/framework.jar.pre-w6-backup"),
             )
         )
         if not stock.is_file():
             reason = (
                 f"real stock framework.jar not found at {stock} "
-                "(set ACOS_STOCK_FRAMEWORK_JAR); skipping real-jar overlay test"
+                "(set RAYDO_STOCK_FRAMEWORK_JAR); skipping real-jar overlay test"
             )
             print("SKIPPED: " + reason, file=sys.stderr, flush=True)
             self.skipTest(reason)
@@ -234,9 +238,8 @@ class FrameworkOverlayTest(unittest.TestCase):
                 capture_output=True,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("patched:bitmap", result.stdout)
-            self.assertIn("patched:viewroot", result.stdout)
-            self.assertIn("patched:textureview", result.stdout)
+            for kind in KINDS:
+                self.assertIn(f"patched:{kind} ", result.stdout + " ")
 
             with zipfile.ZipFile(stock, "r") as original:
                 stored = [
@@ -301,6 +304,10 @@ public class VerifyOverlay {
         boolean helper = false;
         boolean viewRoot = false;
         boolean follows = false;
+        boolean surface = false;
+        boolean invalidateNoCheckThread = false;
+        boolean requestLayoutKeepsCheckThread = false;
+        boolean frameCommitFollowsPost = false;
         for (String path : args) {
             DexBackedDexFile dex = new DexBackedDexFile(
                     Opcodes.forApi(34), Files.readAllBytes(Paths.get(path)));
@@ -308,11 +315,69 @@ public class VerifyOverlay {
                 if (c.getType().equals("Landroid/graphics/HardwareBitmapOverlay;")) {
                     helper = true;
                 }
+                if (c.getType().equals("Landroid/view/Surface;")) {
+                    for (Method m : c.getMethods()) {
+                        if (!m.getName().equals("lockHardwareCanvas")) continue;
+                        MethodImplementation im = m.getImplementation();
+                        if (im == null) continue;
+                        boolean lock = false;
+                        for (Instruction ins : im.getInstructions()) {
+                            if (ins instanceof ReferenceInstruction) {
+                                Reference ref = ((ReferenceInstruction) ins).getReference();
+                                if (ref instanceof MethodReference) {
+                                    MethodReference mr = (MethodReference) ref;
+                                    if (mr.getDefiningClass().equals("Landroid/view/Surface;")
+                                            && mr.getName().equals("lockCanvas")) {
+                                        lock = true;
+                                    }
+                                }
+                            }
+                        }
+                        if (lock) surface = true;
+                    }
+                    continue;
+                }
                 if (!c.getType().equals("Landroid/view/ViewRootImpl;")) {
                     continue;
                 }
                 viewRoot = true;
                 for (Method m : c.getMethods()) {
+                    if (m.getName().equals("invalidateChildInParent")) {
+                        MethodImplementation im = m.getImplementation();
+                        if (im == null) continue;
+                        boolean callsCheckThread = false;
+                        for (Instruction ins : im.getInstructions()) {
+                            if (ins instanceof ReferenceInstruction) {
+                                Reference ref = ((ReferenceInstruction) ins).getReference();
+                                if (ref instanceof MethodReference) {
+                                    MethodReference mr = (MethodReference) ref;
+                                    if (mr.getDefiningClass().equals("Landroid/view/ViewRootImpl;")
+                                            && mr.getName().equals("checkThread")) {
+                                        callsCheckThread = true;
+                                    }
+                                }
+                            }
+                        }
+                        if (!callsCheckThread) invalidateNoCheckThread = true;
+                        continue;
+                    }
+                    if (m.getName().equals("requestLayout") && m.getParameterTypes().isEmpty()) {
+                        MethodImplementation im = m.getImplementation();
+                        if (im == null) continue;
+                        for (Instruction ins : im.getInstructions()) {
+                            if (ins instanceof ReferenceInstruction) {
+                                Reference ref = ((ReferenceInstruction) ins).getReference();
+                                if (ref instanceof MethodReference) {
+                                    MethodReference mr = (MethodReference) ref;
+                                    if (mr.getDefiningClass().equals("Landroid/view/ViewRootImpl;")
+                                            && mr.getName().equals("checkThread")) {
+                                        requestLayoutKeepsCheckThread = true;
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     if (!m.getName().equals("drawSoftware")) {
                         continue;
                     }
@@ -321,8 +386,10 @@ public class VerifyOverlay {
                         continue;
                     }
                     boolean prevDensity = false;
+                    boolean prevUnlockPost = false;
                     for (Instruction ins : im.getInstructions()) {
                         boolean density = false;
+                        boolean unlockPost = false;
                         if (ins instanceof ReferenceInstruction) {
                             Reference ref = ((ReferenceInstruction) ins).getReference();
                             if (ref instanceof MethodReference) {
@@ -336,16 +403,32 @@ public class VerifyOverlay {
                                         && prevDensity) {
                                     follows = true;
                                 }
+                                if (mr.getDefiningClass().equals("Landroid/view/Surface;")
+                                        && mr.getName().equals("unlockCanvasAndPost")) {
+                                    unlockPost = true;
+                                }
+                                if (mr.getDefiningClass().equals("Landroid/view/RenderNodeOverlay;")
+                                        && mr.getName().equals("onSoftwareFrameCommitted")
+                                        && prevUnlockPost) {
+                                    frameCommitFollowsPost = true;
+                                }
                             }
                         }
                         prevDensity = density;
+                        prevUnlockPost = unlockPost;
                     }
                 }
             }
         }
         System.out.println(
-                "helper=" + helper + " viewRoot=" + viewRoot + " follows=" + follows);
-        if (!helper || !viewRoot || !follows) {
+                "helper=" + helper + " viewRoot=" + viewRoot + " follows=" + follows
+                + " surface=" + surface
+                + " invalidateNoCheckThread=" + invalidateNoCheckThread
+                + " requestLayoutKeepsCheckThread=" + requestLayoutKeepsCheckThread
+                + " frameCommitFollowsPost=" + frameCommitFollowsPost);
+        if (!helper || !viewRoot || !follows || !surface
+                || !invalidateNoCheckThread || !requestLayoutKeepsCheckThread
+                || !frameCommitFollowsPost) {
             System.exit(1);
         }
     }
@@ -376,7 +459,12 @@ public class VerifyOverlay {
                 capture_output=True,
             )
             self.assertEqual(verify.returncode, 0, verify.stdout + verify.stderr)
-            self.assertIn("helper=true viewRoot=true follows=true", verify.stdout)
+            self.assertIn(
+                "helper=true viewRoot=true follows=true surface=true"
+                " invalidateNoCheckThread=true requestLayoutKeepsCheckThread=true"
+                " frameCommitFollowsPost=true",
+                verify.stdout,
+            )
 
 
 if __name__ == "__main__":

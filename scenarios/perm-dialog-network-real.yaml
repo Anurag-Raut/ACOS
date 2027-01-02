@@ -3,7 +3,8 @@ name: perm-dialog-network-real
 description: >-
   requestPermissions under network:real with system.permissions:real: the
   com.android.permissioncontroller secondary process joins the primary relay
-  network namespace, draws the dialog, and returns the granted result.
+  network namespace, draws the API 34 CAMERA and LOCATION pages, and returns the
+  granted result.
 app: fixtures/build/apps/perm-probe.apk
 engine: art
 fallback: report-and-escalate
@@ -57,7 +58,7 @@ steps:
 
   - assert_text:
       selector: {id: title}
-      text: {exact: "Allow dev.acos.fixtures.permprobe to access?"}
+      text: {exact: "Allow Permission probe to take pictures and record video?"}
 
   - assert_text:
       selector: {id: permission_0}
@@ -65,9 +66,16 @@ steps:
       timeout_ms: 10000
 
   - assert_text:
-      selector: {id: permission_1}
-      text: {exact: "access precise location only in the foreground"}
-      timeout_ms: 10000
+      selector: {id: allow_button}
+      text: {exact: "While using the app"}
+
+  - assert_text:
+      selector: {id: allow_one_time_button}
+      text: {exact: "Only this time"}
+
+  - assert_text:
+      selector: {id: deny_button}
+      text: {exact: "Don’t allow"}
 
   - assert_region:
       x: 63
@@ -75,6 +83,18 @@ steps:
       w: 954
       h: 537
       min_distinct_colors: 3
+
+  - tap:
+      selector: {id: allow_button}
+
+  - wait_for:
+      selector: {id: title, text: {exact: "Allow Permission probe to access this device’s location?"}}
+      timeout_ms: 10000
+
+  - assert_text:
+      selector: {id: permission_0}
+      text: {exact: "access precise location only in the foreground"}
+      timeout_ms: 10000
 
   - tap:
       selector: {id: allow_button}

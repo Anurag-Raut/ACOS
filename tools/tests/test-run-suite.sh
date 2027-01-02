@@ -2,7 +2,7 @@
 # test-run-suite.sh -- integration tests for tools/verify/run-suite.sh (W45).
 #
 # Runs the real runner (real guarded.sh scope, real benchlib sample-scope
-# sampler) against a fake `acos` binary that writes suit-shaped artifacts, so the
+# sampler) against a fake `raydo` binary that writes suit-shaped artifacts, so the
 # measurement/gating logic is exercised without starting an ART guest.
 #
 # What is asserted (teeth in both directions):
@@ -49,9 +49,9 @@ py() { # count the inner PASS/FAIL lines so the suite totals are honest
 }
 
 # --------------------------------------------------------------------------- #
-# fake acos: writes verdict.json / engine.json / a 1 MiB frame, holds ~32 MiB
+# fake raydo: writes verdict.json / engine.json / a 1 MiB frame, holds ~32 MiB
 # --------------------------------------------------------------------------- #
-cat >"$TMP/bin/acos" <<'EOS'
+cat >"$TMP/bin/raydo" <<'EOS'
 #!/usr/bin/env python3
 import json, os, subprocess, sys, time
 args = sys.argv[1:]
@@ -67,14 +67,14 @@ while i < len(args):
         i += 1; continue
     scen = a; i += 1
 if not art:
-    print("fake acos: no --artifacts", file=sys.stderr); sys.exit(2)
+    print("fake raydo: no --artifacts", file=sys.stderr); sys.exit(2)
 os.makedirs(os.path.join(art, "art-frames"), exist_ok=True)
 buf = bytearray(32 << 20)           # touch 32 MiB so the sampler sees anon
 for off in range(0, len(buf), 4096):
     buf[off] = 1
 wrong = "wrong" in os.path.basename(scen or "")
-pass_wrong = os.environ.get("FAKE_ACOS_PASS_WRONG") == os.path.basename(art)
-wrong_code = os.environ.get("FAKE_ACOS_WRONG_CODE") == os.path.basename(art)
+pass_wrong = os.environ.get("FAKE_RAYDO_PASS_WRONG") == os.path.basename(art)
+wrong_code = os.environ.get("FAKE_RAYDO_WRONG_CODE") == os.path.basename(art)
 verdict = "fail" if (wrong and not pass_wrong) else "pass"
 steps = [{"step": "launch", "status": "pass", "duration_ms": 20, "index": 0}]
 if verdict == "pass":
@@ -94,9 +94,9 @@ with open(os.path.join(art, "tree.json"), "w") as f:
     json.dump({"nodes": [{"text": "0"}]}, f)
 with open(os.path.join(art, "frame0.png"), "wb") as f:
     f.write(b"p" * (1 << 20))
-sleep_s = float(os.environ.get("FAKE_ACOS_SLEEP", "0.2"))
+sleep_s = float(os.environ.get("FAKE_RAYDO_SLEEP", "0.2"))
 guest = None
-if os.environ.get("FAKE_ACOS_GUEST") == "1":
+if os.environ.get("FAKE_RAYDO_GUEST") == "1":
     # A real sibling cgroup scope, so the host monitor and the per-run sampler
     # both have an independent guest to find (the concurrency cross-check).
     code = ("import time\nb=bytearray(48<<20)\n"
@@ -111,7 +111,7 @@ if guest is not None:
 del buf
 sys.exit(0 if verdict == "pass" else 1)
 EOS
-chmod +x "$TMP/bin/acos"
+chmod +x "$TMP/bin/raydo"
 
 # --------------------------------------------------------------------------- #
 # fake sampler: always reports ONE job cgroup (scope-reuse defect, case D)
@@ -154,7 +154,7 @@ den = {
               "guest_cgroups": ["/sys/fs/cgroup/fake/guest.scope"],
               "scope_count": 2, "closing_sample": True},
 }
-data = {"schema": "acos-scope-sample/1", "rc": rc, "wall_s": dur,
+data = {"schema": "raydo-scope-sample/1", "rc": rc, "wall_s": dur,
         "scope_available": True, "scope_limit": True,
         "job_cgroup": "/sys/fs/cgroup/fake/reused.scope", "sampler_pid": 4242,
         "samples": {"ticks": 3, "job": 2, "misses": 0, "pss_ticks": 1,
@@ -203,7 +203,7 @@ EOS
 run_suite() { # run_suite OUT [extra args...]
     local out="$1"; shift
     bash "$ROOT/tools/verify/run-suite.sh" --only "${ONLY:-T01}" --rounds 1 \
-        --acos "$TMP/bin/acos" --acos-art /bin/true \
+        --raydo "$TMP/bin/raydo" --raydo-art /bin/true \
         --artifacts "$TMP/art" --out "$out" --no-host-gate --mem 2G \
         --timeout 120 "$@"
 }
@@ -287,7 +287,7 @@ PY
 # C. false pass (wrong twin passes) -> exit 1, M11 := 0
 # --------------------------------------------------------------------------- #
 echo "--- case C: false pass"
-FAKE_ACOS_PASS_WRONG=r2 run_suite "$TMP/c.json" --rounds 3 >"$TMP/c.log" 2>&1
+FAKE_RAYDO_PASS_WRONG=r2 run_suite "$TMP/c.json" --rounds 3 >"$TMP/c.log" 2>&1
 RC_C=$?
 check "C exit 1 (not accepted)" "$([ "$RC_C" = "1" ] && echo 1 || echo 0)" "rc=$RC_C"
 py "$TMP/c.json" <<'PY'
@@ -305,7 +305,7 @@ ck("C false pass verdict FAIL", m["verdict_vs_bar"] == "FAIL", m["verdict_vs_bar
 PY
 
 # --------------------------------------------------------------------------- #
-FAKE_ACOS_WRONG_CODE=r2 run_suite "$TMP/code.json" --rounds 2 >"$TMP/code.log" 2>&1
+FAKE_RAYDO_WRONG_CODE=r2 run_suite "$TMP/code.json" --rounds 2 >"$TMP/code.log" 2>&1
 rc=$?
 check "C wrong error rejected" "$([ "$rc" = "1" ] && echo 1 || echo 0)" "rc=$rc"
 py "$TMP/code.json" <<'PYCODE'
@@ -347,7 +347,7 @@ grep -q "SCOPE DEFECT" "$TMP/d.log" && echo "PASS D stderr names the scope defec
 # --------------------------------------------------------------------------- #
 echo "--- case E: --concurrency 2, clean, host-level cross-check"
 mkdir -p "$TMP/artdata"
-ACOS_ART_DATA="$TMP/artdata" FAKE_ACOS_SLEEP=0.8 FAKE_ACOS_GUEST=1 \
+RAYDO_ART_DATA="$TMP/artdata" FAKE_RAYDO_SLEEP=0.8 FAKE_RAYDO_GUEST=1 \
     ONLY="T01,T02" run_suite "$TMP/e.json" --concurrency 2 --interval 0.02 \
     >"$TMP/e.log" 2>&1
 RC_E=$?
@@ -385,7 +385,7 @@ PY
 # F. mutant: drop ONE concurrent run's guest scope -> host cross-check catches it
 # --------------------------------------------------------------------------- #
 echo "--- case F: mutant drops concurrent guest scopes"
-ACOS_ART_DATA="$TMP/artdata" FAKE_ACOS_SLEEP=0.8 FAKE_ACOS_GUEST=1 \
+RAYDO_ART_DATA="$TMP/artdata" FAKE_RAYDO_SLEEP=0.8 FAKE_RAYDO_GUEST=1 \
     DROP_GUEST_LABEL_PREFIX=T01 ONLY="T01,T02" run_suite "$TMP/f.json" \
     --concurrency 2 --interval 0.02 --sampler "$TMP/bin/drop-guest-sampler.py" \
     >"$TMP/f.log" 2>&1

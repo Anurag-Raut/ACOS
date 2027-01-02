@@ -1,6 +1,6 @@
 # Accepted metrics baselines
 
-Accepted `acos-metrics-report/1` JSON reports belong here, named `vX.Y.Z.json`
+Accepted `raydo-metrics-report/1` JSON reports belong here, named `vX.Y.Z.json`
 for the release they describe. Generate one with:
 
 ```bash

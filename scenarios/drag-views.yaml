@@ -1,0 +1,52 @@
+version: 1
+name: drag-views
+description: >-
+  A long press on Drag source starts a local drag in the Views fixture. Holding
+  and moving the touch stream drags the cyan shadow onto Drop accept; the view
+  gets STARTED, ENTERED, LOCATION, DROP and ENDED with the clip text only at the
+  drop, updateDragShadow redraws the shadow, and reportDropResult returns true.
+app: fixtures/build/apps/drag-views.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+animations: off
+expectation: pass
+budgets: {memory_mib: 1536, wall_ms: 120000}
+steps:
+  - launch: {activity: dev.acos.fixtures.dragviews/.MainActivity, clear_state: true}
+  - assert_text:
+      selector: {id: status}
+      text: {exact: idle}
+  - record: {action: start, format: frames, max_fps: 10}
+  - swipe:
+      from: {x: 540, y: 611}
+      to: {x: 540, y: 1163}
+      hold_ms: 900
+      duration_ms: 320
+      settle: content
+      settle_timeout_ms: 15000
+  - record: {action: stop}
+  - assert_text:
+      selector: {id: status}
+      text: {exact: "accepted: drag-payload"}
+      timeout_ms: 10000
+  - assert_log:
+      tag: AcosDrag
+      patterns:
+        - '^start result=true$'
+        - '^source touch_cancel$'
+        - '^accept started label=drag-label has_clip=false local=local-token$'
+        - '^root started label=drag-label has_clip=false local=local-token$'
+        - '^shadow_updated$'
+        - '^accept entered$'
+        - '^accept location x=\d+ y=\d+$'
+        - '^accept drop text=drag-payload local=local-token$'
+      timeout_ms: 10000
+  - assert_log:
+      tag: AcosDrag
+      patterns:
+        - '^root ended result=true status=accepted: drag-payload$'
+      timeout_ms: 10000
+  - assert_no_crash: {}

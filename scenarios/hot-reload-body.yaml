@@ -1,0 +1,25 @@
+version: 1
+name: hot-reload-body
+description: >-
+  A changed method body is swapped into the running process. The text changes,
+  the static field, the saved state and the typed text stay.
+app: fixtures/build/apps/hot-reload-base.apk
+engine: art
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: pass
+budgets: {memory_mib: 1024, wall_ms: 120000}
+steps:
+  - launch: {activity: dev.acos.fixtures.hotreload/.MainActivity, clear_state: true}
+  - tap: {selector: {id: tap}}
+  - tap: {selector: {id: tap}}
+  - type: {selector: {id: note}, text: "keep me"}
+  - assert_text: {selector: {id: taps}, text: {exact: "Static taps: 2"}}
+  - assert_text: {selector: {id: saved}, text: {exact: "Saved taps: 2, stored taps: 2"}}
+  - assert_text: {selector: {id: greeting}, text: {exact: "Hello one, reader"}}
+  - service_ctl: {module: app, op: reload, args: {apk: fixtures/build/apps/hot-reload-body.apk}, expect: {mode: swapped, classes_changed: 1, classes_added: 0, resources_changed: 0}}
+  - assert_text: {selector: {id: greeting}, text: {exact: "Hello two, reader"}}
+  # The static field proves the same process, the other values the kept screen state.
+  - assert_text: {selector: {id: taps}, text: {exact: "Static taps: 2"}}
+  - assert_text: {selector: {id: saved}, text: {exact: "Saved taps: 2, stored taps: 2"}}
+  - assert_text: {selector: {id: note}, text: {exact: "keep me"}}

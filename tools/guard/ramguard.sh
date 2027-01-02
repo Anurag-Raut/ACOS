@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 #
-# ramguard.sh -- host RAM watchdog for runaway ACOS processes.
+# ramguard.sh -- host RAM watchdog for runaway Raydo processes.
 #
 # ADR-0018: host RAM must never exceed 90% (internal target 85%). This loop
-# samples `/proc/meminfo:MemAvailable` and the RSS of every `target/*/acos*`
+# samples `/proc/meminfo:MemAvailable` and the RSS of every `target/*/raydo*`
 # process, and kills a process when either:
 #
 #   * MemAvailable drops below --min-avail-gib (default 9 GiB, i.e. ~85% used
-#     on a 62 GiB host) -- kills the largest ACOS processes first, or
+#     on a 62 GiB host) -- kills the largest Raydo processes first, or
 #   * its RSS exceeds --max-rss-gib (default 8 GiB).
 #
 # Kills send SIGTERM to the process and its children, wait briefly, then
@@ -23,7 +23,7 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-LOG="${ACOS_RAMGUARD_LOG:-$ROOT/results/tmp/ramguard.log}"
+LOG="${RAYDO_RAMGUARD_LOG:-$ROOT/results/tmp/ramguard.log}"
 INTERVAL=5
 MIN_AVAIL_KIB=$((9 * 1024 * 1024))   # ~85% used on a 62 GiB host
 MAX_RSS_KB=$((8 * 1024 * 1024))      # 8 GiB RSS
@@ -67,16 +67,16 @@ kill_tree() {
     kill -KILL "$pid" 2>/dev/null || true
 }
 
-# ACOS processes under this repo. Match the executable name (`acos`) *and* a
-# repo-relative or absolute `target/.../acos` path in the cmdline, so shell
+# Raydo processes under this repo. Match the executable name (`raydo`) *and* a
+# repo-relative or absolute `target/.../raydo` path in the cmdline, so shell
 # wrappers that merely mention the binary are not killed.
-acos_pids() {
+raydo_pids() {
     local pid cmd
-    for pid in $(pgrep -x acos 2>/dev/null); do
+    for pid in $(pgrep -x raydo 2>/dev/null); do
         [ "$pid" = "$$" ] && continue
         cmd="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)"
         case "$cmd" in
-            *"$ROOT/target/"*|*"target/debug/acos"*|*"target/release/acos"*)
+            *"$ROOT/target/"*|*"target/debug/raydo"*|*"target/release/raydo"*)
                 echo "$pid" ;;
         esac
     done
@@ -90,10 +90,10 @@ tick() {
         log "MemAvailable ${avail}KiB < ${MIN_AVAIL_KIB}KiB (host RAM >= ~85%)"
     fi
 
-    # Collect (rss, pid) for every ACOS process, largest first.
+    # Collect (rss, pid) for every Raydo process, largest first.
     local rows=""
     local pid rss
-    for pid in $(acos_pids); do
+    for pid in $(raydo_pids); do
         [ "$pid" = "$$" ] && continue
         rss="$(rss_kb "$pid")"
         [ -n "$rss" ] || continue

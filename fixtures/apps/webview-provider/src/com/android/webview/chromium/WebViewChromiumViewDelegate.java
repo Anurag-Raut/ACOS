@@ -21,7 +21,7 @@ public class WebViewChromiumViewDelegate implements WebViewProvider.ViewDelegate
     @Override
     public void dispatchCreateViewTranslationRequest(java.util.Map p0, int[] p1, android.view.translation.TranslationCapability p2, java.util.List p3) {
         throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method ViewDelegate.dispatchCreateViewTranslationRequest(Ljava/util/Map;[ILandroid/view/translation/TranslationCapability;Ljava/util/List;)V");
+                "Raydo WebView provider: unsupported method ViewDelegate.dispatchCreateViewTranslationRequest(Ljava/util/Map;[ILandroid/view/translation/TranslationCapability;Ljava/util/List;)V");
     }
     @Override
     public boolean dispatchKeyEvent(android.view.KeyEvent p0) {
@@ -70,7 +70,7 @@ public class WebViewChromiumViewDelegate implements WebViewProvider.ViewDelegate
     @Override
     public void onCreateVirtualViewTranslationRequests(long[] p0, int[] p1, java.util.function.Consumer p2) {
         throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method ViewDelegate.onCreateVirtualViewTranslationRequests([J[ILjava/util/function/Consumer;)V");
+                "Raydo WebView provider: unsupported method ViewDelegate.onCreateVirtualViewTranslationRequests([J[ILjava/util/function/Consumer;)V");
     }
     @Override
     public void onDetachedFromWindow() {
@@ -171,7 +171,7 @@ public class WebViewChromiumViewDelegate implements WebViewProvider.ViewDelegate
     @Override
     public void onVirtualViewTranslationResponses(android.util.LongSparseArray p0) {
         throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method ViewDelegate.onVirtualViewTranslationResponses(Landroid/util/LongSparseArray;)V");
+                "Raydo WebView provider: unsupported method ViewDelegate.onVirtualViewTranslationResponses(Landroid/util/LongSparseArray;)V");
     }
     @Override
     public void onVisibilityChanged(android.view.View p0, int p1) {
@@ -199,7 +199,7 @@ public class WebViewChromiumViewDelegate implements WebViewProvider.ViewDelegate
     }
     @Override
     public boolean requestChildRectangleOnScreen(android.view.View p0, android.graphics.Rect p1, boolean p2) {
-        return false;
+        return mProvider.core().requestChildRectangleOnScreen(p0, p1, p2);
     }
     @Override
     public boolean requestFocus(int p0, android.graphics.Rect p1) {

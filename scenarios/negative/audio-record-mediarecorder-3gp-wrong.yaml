@@ -1,0 +1,44 @@
+version: 1
+name: audio-record-mediarecorder-3gp-wrong
+description: "NEGATIVE: claiming the 440 Hz MediaRecorder 3GP recording decodes to 880 Hz must fail with ASSERTION_FAILED."
+app: fixtures/build/apps/audio-record-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+services:
+  - id: system.permissions
+    profile: real
+  - id: media.playback
+    profile: real
+expectation: fail
+expect_error: {code: ASSERTION_FAILED}
+budgets: {memory_mib: 1024, wall_ms: 120000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.audiorecordprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: status, text: {exact: "READY audiorecordprobe"}}
+      timeout_ms: 20000
+  - service_ctl:
+      module: media.playback
+      op: set_microphone
+      args:
+        source: wav
+        path: fixtures/build/media/media-playback-probe/sample.wav
+        loop: true
+      expect: {ok: true}
+  - service_ctl:
+      module: system.permissions
+      op: grant
+      args: {permission: "android.permission.RECORD_AUDIO"}
+      expect: {ok: true}
+  - tap: {selector: {text: {exact: "MediaRecorder"}}}
+  - wait_for:
+      selector: {id: status, text: {contains: "MEDIARECORDER ok"}}
+      timeout_ms: 30000
+  - assert_text:
+      selector: {id: status}
+      text: {regex: "MEDIARECORDER ok bytes=[1-9][0-9]+ amp=[1-9][0-9]+ mime=audio/3gpp codec=c2.android.amrnb.decoder rate=8000 ch=1 frames=[1-9][0-9]+ durMs=(9[0-9][0-9]|10[0-9][0-9]) freq=880"}

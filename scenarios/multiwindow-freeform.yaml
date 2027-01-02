@@ -65,7 +65,7 @@ steps:
 
   - assert_text:
       selector: {id: main_split}
-      text: {exact: "top=false topcb=0 focus=true taps=0"}
+      text: {exact: "top=true topcb=1 focus=true taps=0"}
       bounds: [273, 472, 1038, 523]
 
   - assert_text:
@@ -303,7 +303,7 @@ steps:
 
   - assert_text:
       selector: {id: main_split}
-      text: {exact: "top=false topcb=0 focus=true taps=2"}
+      text: {exact: "top=true topcb=1 focus=true taps=2"}
       bounds: [273, 472, 1038, 523]
 
   - assert_region:
@@ -339,7 +339,7 @@ steps:
       expect_handled: true
 
   - wait_for:
-      selector: {id: main_split, text: {exact: "top=false topcb=0 focus=true taps=3"}}
+      selector: {id: main_split, text: {exact: "top=true topcb=1 focus=true taps=3"}}
       timeout_ms: 10000
 
   - assert_log:

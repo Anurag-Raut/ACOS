@@ -19,19 +19,19 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
-CACHE="${ACOS_CACHE:-$ROOT/.cache}"
-AVD_NAME="${ACOS_ORACLE_AVD:-acos-oracle-34}"
+CACHE="${RAYDO_CACHE:-$ROOT/.cache}"
+AVD_NAME="${RAYDO_ORACLE_AVD:-raydo-oracle-34}"
 AVD_HOME="$CACHE/avd"
 EMU_HOME="$CACHE/emulator-home"
 ORACLE_DIR="$CACHE/oracle"
 LOG="$ORACLE_DIR/emulator.log"
 PIDFILE="$ORACLE_DIR/emulator.pid"
-PORT="${ACOS_ORACLE_PORT:-5554}"
+PORT="${RAYDO_ORACLE_PORT:-5554}"
 SERIAL="emulator-$PORT"
 SYSTEM_IMAGE="system-images;android-34;google_apis;x86_64"
 RAM_MB=2048
 CORES=4
-BOOT_TIMEOUT="${ACOS_BOOT_TIMEOUT:-600}"
+BOOT_TIMEOUT="${RAYDO_BOOT_TIMEOUT:-600}"
 MIN_AVAIL_MB=16384
 
 EMULATOR="$SDK/emulator/emulator"
@@ -50,7 +50,7 @@ mkdir -p "$AVD_HOME" "$EMU_HOME" "$ORACLE_DIR"
 log() { printf '[oracle-emulator] %s\n' "$*"; }
 die() { printf '[oracle-emulator] error: %s\n' "$*" >&2; exit 1; }
 
-qemu_pids() { pgrep -f 'qemu-system-x86_64.*acos-oracle-[3]4' 2>/dev/null || true; }
+qemu_pids() { pgrep -f 'qemu-system-x86_64.*raydo-oracle-[3]4' 2>/dev/null || true; }
 emulator_serial_present() { "$ADB" devices 2>/dev/null | awk 'NR>1 {print $1}' | grep -qx "$SERIAL"; }
 
 avd_exists() {
@@ -206,7 +206,7 @@ stop() {
         n=$((n + 1))
         if [ "$n" -eq 15 ]; then
             log "qemu still alive after 30s, sending SIGKILL"
-            pkill -f 'qemu-system-x86_64.*acos-oracle-[3]4' 2>/dev/null || true
+            pkill -f 'qemu-system-x86_64.*raydo-oracle-[3]4' 2>/dev/null || true
         fi
         [ "$n" -gt 30 ] && die "could not stop the emulator"
         sleep 1

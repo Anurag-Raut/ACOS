@@ -26,7 +26,7 @@ it; every "missing" claim cites the code that proves the gap. The first slice (O
      `docs/AGENT_GUIDE.md` has no accessibility section.
 - Recommendation: **keep the module model and finish the loop in five small steps**: real second
   package for the inspected app (Q1-A), real event relay with host-side filtering (Q2-A), keep one
-  service (Q3-A), reuse `acos_service_ctl` (Q4-A). No new crate, no new MCP tool, no new default
+  service (Q3-A), reuse `raydo_service_ctl` (Q4-A). No new crate, no new MCP tool, no new default
   cost. Size: **M** (about 12 slices of at most 60 minutes), **L** if cross-process callback
   forwarding needs binder-peer changes (the one real risk, section 12).
 - Cost when unused is **zero by construction**: `accessibility` is `off`, `hot`, in-process
@@ -38,13 +38,13 @@ it; every "missing" claim cites the code that proves the gap. The first slice (O
 
 | Capability | State | Evidence |
 |---|---|---|
-| Module, `real` profile, hot attach, `enable`/`disable`/`list_events`/`status` ops | done | `crates/acos-services/src/modules/accessibility.rs`; `docs/MODULES.md` row |
+| Module, `real` profile, hot attach, `enable`/`disable`/`list_events`/`status` ops | done | `crates/raydo-services/src/modules/accessibility.rs`; `docs/MODULES.md` row |
 | Enable by settings write; bind/unbind follows the **enable set** (AOSP `SettingsObserver` -> `bindServices`) | done | `a11y_bind.rs` `sync_enabled_services` (:1845), `plan_unbind` (:1763); `tests/refappboot2_a11y_settings.rs`; an internal record |
 | System-initiated bind: `scheduleCreateService` + `scheduleBindService` -> `publishService` -> `IAccessibilityServiceClient.init(connection, id, windowToken)` | done | `a11y_bind.rs` `plan_bind` (:219), `init_delivery` (:369); `tests/moda11y2_bind.rs` |
 | Capabilities and flags read from the service's own `<accessibility-service>` XML (resource table -> zip entry -> binary XML) | done | `a11y_config.rs`; `tests/moda11y6_gate.rs` |
-| Overlay window token registered at bind, released at unbind | done | `misc.rs` (:508 overlay-token comment), `acos-wm/src/wms.rs` `overlay_tokens` (:258) |
-| `addWindow` accepts type 2032 **only** on that token, else `ADD_BAD_APP_TOKEN` (`BadTokenException` in the app) | done | `acos-wm/src/wms.rs:358-375`; `tests/moda11y5_overlay.rs`; unit test `accessibility_overlay_needs_the_accessibility_overlay_token` |
-| Layer 31, above apps/IME/status bar/shade, below magnification (32), secure overlay (33), boot (34), pointer (35) | done | `acos-wm/src/layers.rs:294`; `docs/WINDOW_LAYERS.md`; test `policy_layers_match_the_aosp_table` |
+| Overlay window token registered at bind, released at unbind | done | `misc.rs` (:508 overlay-token comment), `raydo-wm/src/wms.rs` `overlay_tokens` (:258) |
+| `addWindow` accepts type 2032 **only** on that token, else `ADD_BAD_APP_TOKEN` (`BadTokenException` in the app) | done | `raydo-wm/src/wms.rs:358-375`; `tests/moda11y5_overlay.rs`; unit test `accessibility_overlay_needs_the_accessibility_overlay_token` |
+| Layer 31, above apps/IME/status bar/shade, below magnification (32), secure overlay (33), boot (34), pointer (35) | done | `raydo-wm/src/layers.rs:294`; `docs/WINDOW_LAYERS.md`; test `policy_layers_match_the_aosp_table` |
 | Touch routing: topmost **touchable** window containing the point (`FLAG_NOT_TOUCHABLE` skipped), keys by focus (`FLAG_NOT_FOCUSABLE` overlay never steals focus) | done | `input_dispatch.rs` `touch_target` (:985), `publish_on_focused`; unit tests `focus_target_tests`, `touch_target_tests` |
 | `getWindows`/`getWindow`, window ids, `TYPE_WINDOWS_CHANGED` on stack changes (so the guest cache invalidates) | done | `misc.rs` `window_snapshot` (:829); `a11y_bind.rs` `windows_changed_deliveries` (:442); `tests/moda11y3_windows.rs`, `tests/moda11y6_windows_changed.rs` |
 | `getRootInActiveWindow`, `findAccessibilityNodeInfo*`, `performAccessibilityAction` relayed to the window's own `IAccessibilityInteractionConnection`, gated by `canRetrieveWindowContent` / `FLAG_RETRIEVE_INTERACTIVE_WINDOWS` | done, **same process only** | `a11y_bind.rs` `relay_find` (:760), `relay_action` (:1178); `tests/moda11y3_windows.rs`, `tests/moda11y6_gate.rs` |
@@ -61,7 +61,7 @@ it; every "missing" claim cites the code that proves the gap. The first slice (O
 | # | Gap | Proof in code | Why it matters |
 |---|---|---|---|
 | G1 | **App accessibility events are recorded, never delivered.** `IAccessibilityManager.sendAccessibilityEvent` keeps only `(type, time)` and drops the parcel; the only event a service ever receives is the host-built `TYPE_WINDOWS_CHANGED`. | `codec.rs:89-99` (reads `isSealed`, `eventType`, skips the rest); `misc.rs:1431` (`record_event`); `a11y_bind.rs:398-480` (the only `onAccessibilityEvent` producer) | An overlay service that does anything beyond "draw a button" is event driven. RefApp subscribes to `typeWindowStateChanged` and `typeNotificationStateChanged` (section 5): foreground package, "another app took the screen", call/alarm interruptions. None of that can fire today, so it is not verified, and a scenario cannot honestly claim it. |
-| G2 | **Service-in-A reading windows of B is untested, and the bind cannot start B's process.** `plan_bind` needs an existing `IApplicationThread` for the service's package and fails with "no IApplicationThread yet" otherwise; app `bindService` already spawns on demand (MPROC8). Callbacks from B to A's `IAccessibilityInteractionConnectionCallback` rely on the peer's foreign-node forwarding, never exercised by an a11y test. | `a11y_bind.rs:219-262`; `service_bind.rs:204`; `acos-binder-peer/src/peer.rs:1360-1400` | "Floating button over **other apps**" is the feature. Today the inspected app is always the service's own app. RefApp's collector even treats its own windows specially (section 5). |
+| G2 | **Service-in-A reading windows of B is untested, and the bind cannot start B's process.** `plan_bind` needs an existing `IApplicationThread` for the service's package and fails with "no IApplicationThread yet" otherwise; app `bindService` already spawns on demand (MPROC8). Callbacks from B to A's `IAccessibilityInteractionConnectionCallback` rely on the peer's foreign-node forwarding, never exercised by an a11y test. | `a11y_bind.rs:219-262`; `service_bind.rs:204`; `raydo-binder-peer/src/peer.rs:1360-1400` | "Floating button over **other apps**" is the feature. Today the inspected app is always the service's own app. RefApp's collector even treats its own windows specially (section 5). |
 | G3 | **One bound service.** `bound_service: Option<_>`; `plan_bind` binds `enabled_services[0]` and returns; a second enabled service stays in `status.enabled_services` with no bind and no explanation. | `a11y_bind.rs:219-236`, `misc.rs:191` | Silent half-truth. At minimum it must be reported; real devices bind several. |
 | G4 | **No delivery diagnostics.** `list_events` shows events the apps sent, not whether a service received them or why not (`eventTypes` mask, `packageNames`, no capability, not bound). | `modules/accessibility.rs` ops; `A11yState::event_counts` | Agents debugging "my overlay never reacted" cannot tell app-side from system-side. |
 | G5 | **Stale docs.** Manifest summary and module header say "service binding not yet"; `global_action` op text says "performed through the session's input path" but always refuses; `docs/AGENT_GUIDE.md` has no accessibility section. | `modules/accessibility.rs:84`, `:294-321`; `docs/MODULES.md:13` | Agents read these. Wrong docs make a working feature look absent (AGENTS: rewrite in place). |
@@ -73,8 +73,8 @@ feature and token model; magnification overlays (32); `TYPE_ACCESSIBILITY_MAGNIF
 ## 4. How AOSP does it (reference for the design)
 
 Paths under `.cache/aosp/base` (r75 sparse checkout, see `docs/AOSP_REFERENCE.md`).
-`native/services/inputflinger` (InputDispatcher) is **not** in the checkout; ACOS's touch rule is
-transcribed from `acos-wm`'s own notes, so touch semantics beyond hit-testing must be confirmed
+`native/services/inputflinger` (InputDispatcher) is **not** in the checkout; Raydo's touch rule is
+transcribed from `raydo-wm`'s own notes, so touch semantics beyond hit-testing must be confirmed
 against the image or by adding that directory.
 
 | Step | AOSP | Source |
@@ -89,8 +89,8 @@ against the image or by adding that directory.
 | Events | App: `AccessibilityManager.sendAccessibilityEvent` -> `IAccessibilityManager.sendAccessibilityEvent(event, userId)` -> `AccessibilityManagerService` -> each connection's `notifyAccessibilityEvent`, which filters on `eventTypes`/`packageNames`/capability (cache-critical events pass regardless) and calls `IAccessibilityServiceClient.onAccessibilityEvent(event, serviceWantsEvent)`. `system_server` originates some itself (notifications). | `core/java/android/view/accessibility/AccessibilityManager.java:726-778`; `.../AccessibilityManagerService.java:1254`; `.../AbstractAccessibilityServiceConnection.java:1724-1860` |
 | Window list | `AccessibilityController`/`AccessibilityWindowsPopulator` build the list, with the overlay marked `TYPE_ACCESSIBILITY_OVERLAY` and excluded from "windows that can obscure" checks | `services/core/java/com/android/server/wm/AccessibilityController.java:1775-1785` |
 
-ACOS follows the **behaviour** of this chain inside one Session Controller instead of a
-`system_server`: `acos-wm::WmsState` is WMS, `A11yState` + `a11y_bind.rs` is AMS-a11y, deliveries
+Raydo follows the **behaviour** of this chain inside one Session Controller instead of a
+`system_server`: `raydo-wm::WmsState` is WMS, `A11yState` + `a11y_bind.rs` is AMS-a11y, deliveries
 travel on the existing `system -> app` queue.
 
 ## 5. What RefApp actually uses (summary)
@@ -172,7 +172,7 @@ every enabled service beyond the first. No state refactor in this plan.
 "no_capability"|"not_bound"|"queue_full"`; `status` adds per-type delivered/dropped counters.
 `windows[]` rows gain `touchable`, `focusable`, `flags` (so an agent can see why a tap went through
 an overlay) and `process`. These are the only new controls; the surface stays
-`acos_service_ctl` and `assert_windows` (Q4-A).
+`raydo_service_ctl` and `assert_windows` (Q4-A).
 
 ### 6.5 G5: docs
 
@@ -184,14 +184,14 @@ screenshots, what is refused), update `docs/explorer/explorer.html` and the ADR-
 
 ### 6.6 Layering and input: what changes
 
-Nothing in `acos-wm` unless OV6 finds a bug. Layer 31 and the token rule are pinned by tests.
+Nothing in `raydo-wm` unless OV6 finds a bug. Layer 31 and the token rule are pinned by tests.
 `FLAG_WATCH_OUTSIDE_TOUCH` stays out unless a fixture or RefApp needs it (then it is a separate,
 documented addition to the touch rule).
 
 ## 7. Agent controls and honest failures
 
-Agent flow (scenario syntax; the same ops work through `acos_service_ctl {"module":
-"accessibility", "op": "status"}` and `acos_services` attach/detach):
+Agent flow (scenario syntax; the same ops work through `raydo_service_ctl {"module":
+"accessibility", "op": "status"}` and `raydo_services` attach/detach):
 
 ```
 services: [{id: accessibility, profile: real, config: {enable: []}}]     # attached, nothing enabled
@@ -226,7 +226,7 @@ or synthesised piece is labelled in the verdict (Q2-C if ever chosen).
 | Guest process | none | the service runs in its app's **existing** process (RefApp: same process); a service with `android:process` or in another package costs one lazy guest process (~23-37 MiB, see overview) only in that session |
 | Per event | none: `isEnabled()` false, apps send nothing | one binder oneway per app event, filtered on the host first; coalesced by `notificationTimeout`; bounded queue |
 | CPU idle | none | no timers except the existing gesture pacing deadline while a stroke runs |
-| `acos-wm` | layer table already compiled in; no per-session work | overlay windows are ordinary layer-stack entries |
+| `raydo-wm` | layer table already compiled in; no per-session work | overlay windows are ordinary layer-stack entries |
 
 Acceptance: `module_kit` conformance (detach leaves no registrations, threads, fds), a before/after
 launch bench with the module `off` equal to main (pooled trimmed mean per ADR-0028), and a release
@@ -240,10 +240,10 @@ metrics line in `results/metrics/` with the attach cost measured, not assumed.
 - New **`a11y-bubble`**: an `AccessibilityService` (capabilities: window content, interactive
   windows, screenshot; events window-state + notification-state + content-changed) that adds a
   small draggable **bubble** (`TYPE_ACCESSIBILITY_OVERLAY`, not focusable, not touch-modal) and a
-  full-screen **sheet**. A bubble tap logs `ACOSOVL read pkg=<p> texts=[...] windows=N` using
+  full-screen **sheet**. A bubble tap logs `RAYDOOVL read pkg=<p> texts=[...] windows=N` using
   `getWindows` -> `root` -> text, skipping its own package, and requests a screenshot. A hidden
   "add from activity context" button tries the add **without** the token (negative).
-  `onAccessibilityEvent` logs `ACOSOVL event type=.. pkg=.. cls=..`.
+  `onAccessibilityEvent` logs `RAYDOOVL event type=.. pkg=.. cls=..`.
 - New **`a11y-target`**: the inspected app, own package and process. Activities: labelled text
   (`texts: hello-target`), a password field, a `FLAG_SECURE` activity, a button that posts a
   notification (with `system.notifications` attached), a second activity to trigger window-state
@@ -296,7 +296,7 @@ non-primary package; if it cannot, the foreground scenario is blocked, not faked
 
 ## 10. Open questions for the owner (architecture only)
 
-**Owner decisions (2026-12-07):** Q1 A (real second app process; the OV3 spike decides, fallback B with a documented limit), Q2 A (relay real app events plus module-built notification events; no scripted emit), Q3 A (one bound service, extras reported `not_bound`), Q4 A (reuse `acos_service_ctl` and `assert_windows`, extend `status`/`list_events`).
+**Owner decisions (2026-12-07):** Q1 A (real second app process; the OV3 spike decides, fallback B with a documented limit), Q2 A (relay real app events plus module-built notification events; no scripted emit), Q3 A (one bound service, extras reported `not_bound`), Q4 A (reuse `raydo_service_ctl` and `assert_windows`, extend `status`/`list_events`).
 
 **Q1. How is "the other app being inspected" modelled?**
 - A) **A real second package/process in the session** (`extra_apks`, service spawned by the bind).
@@ -305,7 +305,7 @@ non-primary package; if it cannot, the foreground scenario is blocked, not faked
   exercised; one extra guest process (~23-37 MiB) in those sessions only.
 - B) Same package only (today). Pros: nothing to build. Cons: "reads text from the foreground app"
   is never really exercised; RefApp treats own windows as non-obscuring.
-- C) Host-synthesised node trees from ACOS's own UI tree for foreign windows. Pros: no second
+- C) Host-synthesised node trees from Raydo's own UI tree for foreign windows. Pros: no second
   process. Cons: not what an app's accessibility stack returns (known parity gaps,
   `docs/PARITY.md`); a fake. Rejected.
 - **Recommendation: A**, with the OV3 spike deciding; fall back to B + a documented limit if the
@@ -317,7 +317,7 @@ non-primary package; if it cannot, the foreground scenario is blocked, not faked
   `Notification`), nothing invented. Cons: needs `connectionId` patching on an opaque parcel.
 - B) Host-synthesised events only (from window changes and notifications). Pros: deterministic,
   small. Cons: misses everything the app emits; fabricated payloads.
-- C) A plus a labelled scripted `emit_event` control op for events ACOS cannot originate (a "call
+- C) A plus a labelled scripted `emit_event` control op for events Raydo cannot originate (a "call
   window", an alarm). Pros: lets agents test interruption handling. Cons: a scripted pass; needs a
   verdict label; easy to abuse.
 - **Recommendation: A now; C only if the owner wants interruption flows tested.**
@@ -331,9 +331,9 @@ non-primary package; if it cannot, the foreground scenario is blocked, not faked
 - **Recommendation: A**, revisit when a real flow needs two.
 
 **Q4. Agent control surface.**
-- A) Reuse `acos_service_ctl` and `assert_windows`; extend `status`/`list_events` fields.
+- A) Reuse `raydo_service_ctl` and `assert_windows`; extend `status`/`list_events` fields.
   Pros: no schema change, no new docs test surface. Cons: overlay listing is a view of `status`.
-- B) A first-class `acos_overlays` tool / `acos overlays` CLI. Pros: discoverable. Cons: closed
+- B) A first-class `raydo_overlays` tool / `raydo overlays` CLI. Pros: discoverable. Cons: closed
   schema, MCP docs regeneration, a second way to read the same state.
 - C) New scenario steps (`assert_overlay`). Pros: terse scenarios. Cons: protocol schema growth
   for what `assert_windows` + `assert_visible` already say.
@@ -343,7 +343,7 @@ non-primary package; if it cannot, the foreground scenario is blocked, not faked
 
 | Slice | Content | Done when |
 |---|---|---|
-| OV0 | Docs (G5): module header/summary, `global_action` text, regenerate `MODULES.md`, `AGENT_GUIDE` section, ADR line | `cargo test -p acos-mcp --test docs --test guide --test documentation_args`, `cargo test -p acos-services --test modules_doc` |
+| OV0 | Docs (G5): module header/summary, `global_action` text, regenerate `MODULES.md`, `AGENT_GUIDE` section, ADR line | `cargo test -p raydo-mcp --test docs --test guide --test documentation_args`, `cargo test -p raydo-services --test modules_doc` |
 | OV1 | Re-measure on main: run `refapp-bubble-overlay`, `a11y-probe`; confirm whether a `launch` step can start a non-primary package's activity; measure the 2.5 s input wait; record in `results/handoff/OV1/REPORT.md` | numbers recorded; G6 items classified |
 | OV2 | Fixtures `a11y-bubble`, `a11y-target`, `build-apps.sh` entries | both APKs build; fixtures run standalone |
 | OV3 | Spike then fix: service spawn on bind (`plan_bind` reuses the lazy-spawn path) and cross-process node relay incl. a large tree | scenario 2 passes; negative `no-capability` fails |
@@ -380,11 +380,11 @@ slices, OV3 the only uncertain one); **L** if OV3 requires binder-peer changes.
 7. **IME vs overlay layering.** Layer 13 (IME) is below 31, yet RefApp's focusable lookup sheet needs
    the keyboard. `tests/ime_wire.rs` pins the focus rule; the visual stacking of keyboard over the
    sheet is not verified.
-8. **No obscured-touch policy** in `acos-wm`. AOSP exempts accessibility overlays, so behaviour
+8. **No obscured-touch policy** in `raydo-wm`. AOSP exempts accessibility overlays, so behaviour
    matches for them; other overlay types are out of scope.
 9. **Roadmap prevalence is a judgement**: "~3-5% of apps" is the roadmap's estimate, not measured;
    the value here is RefApp plus any screen-reading or assistive-overlay app.
-10. **Doc/test coupling**: this file is scanned by `documentation_args.rs`; any `acos_*` call
+10. **Doc/test coupling**: this file is scanned by `documentation_args.rs`; any `raydo_*` call
     example must use accepted top-level arguments.
 
 ## 13. Repro and verification (local only)
@@ -392,7 +392,7 @@ slices, OV3 the only uncertain one); **L** if OV3 requires binder-peer changes.
 - Existing evidence: `scenarios/private/refapp-bubble-overlay.yaml`, `scenarios/a11y-probe.yaml` under
   `tools/art-runtime/run-exclusive.sh` + `tools/guarded.sh --mem 10G --time 700` (see
   an internal record §6 for the exact command).
-- After editing this doc: `cargo test -p acos-mcp --test documentation_args`,
+- After editing this doc: `cargo test -p raydo-mcp --test documentation_args`,
   `tools/verify/check-layout.sh`.
 
 ## 14. As built (deviations from this plan, measured)

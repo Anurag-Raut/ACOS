@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Build the ACOS WebView provider APK (`com.android.webview`, ADR-0031).
+# Build the Raydo WebView provider APK (`com.android.webview`, ADR-0031).
 #
 # This is the one implementation of "how the provider APK is made". Two callers:
 #
@@ -64,9 +64,9 @@ while [ $# -gt 0 ]; do
 done
 
 # Run the whole build under the host memory/time guard (ADR-0018).
-if [ -z "${ACOS_GUARDED:-}" ]; then
+if [ -z "${RAYDO_GUARDED:-}" ]; then
     exec "$ROOT/tools/guard/guarded.sh" --mem 6G --time 1200 -- \
-        env ACOS_GUARDED=1 "$0" "${ORIGINAL_ARGS[@]}"
+        env RAYDO_GUARDED=1 "$0" "${ORIGINAL_ARGS[@]}"
 fi
 
 command -v javac >/dev/null 2>&1 || die "javac not found on PATH (need OpenJDK 17)"
@@ -91,10 +91,10 @@ mkdir -p "$WORK/stub-classes" "$WORK/classes" "$WORK/dex" "$(dirname -- "$OUT")"
 # session's `PackageInfo` signature is stable across rebuilds.
 KEY_ALIAS="androiddebugkey"
 KEY_PASS="android"
-if [ -n "${ACOS_DEBUG_KEYSTORE:-}" ] && [ -f "$ACOS_DEBUG_KEYSTORE" ]; then
-    KEYSTORE="$ACOS_DEBUG_KEYSTORE"
+if [ -n "${RAYDO_DEBUG_KEYSTORE:-}" ] && [ -f "$RAYDO_DEBUG_KEYSTORE" ]; then
+    KEYSTORE="$RAYDO_DEBUG_KEYSTORE"
 else
-    KEYSTORE="${ACOS_DEBUG_KEYSTORE:-$(dirname -- "$OUT")/debug.p12}"
+    KEYSTORE="${RAYDO_DEBUG_KEYSTORE:-$(dirname -- "$OUT")/debug.p12}"
     python3 "$KEYSTORE_PY" "$KEYSTORE" "$KEY_ALIAS" "$KEY_PASS" ||
         die "failed to create $KEYSTORE"
 fi
@@ -146,7 +146,7 @@ log "signing"
 
 log "verifying"
 "$APKSIGNER" verify --verbose "$OUT" >/dev/null
-"$AAPT2" dump badging "$OUT" | sed 's/^/    /' | head -n 8
+"$AAPT2" dump badging "$OUT" | sed -n '1,8s/^/    /p'
 log "-> $OUT ($(stat -c '%s' "$OUT") bytes)"
 
 rm -rf "$WORK"

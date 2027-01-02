@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Out-of-process breakpoint driver for the raw-loaded Flutter engine (W119-A).
 
-The engine is mapped by `acos-native-loader` with `MAP_ANONYMOUS`, so
+The engine is mapped by `raydo-native-loader` with `MAP_ANONYMOUS`, so
 `/proc/<pid>/maps` carries no path to match on and gdb cannot find
 `libflutter.so` by name.  The harness child therefore publishes its load bias
 (`W119A_BASE` line + `<scratch>/base.txt`), and this driver derives the base
@@ -11,18 +11,18 @@ from the *running* engine instead:
 
 `0x559bf3` is the instruction after `call timerfd_settime@plt` in
 `fml::MessageLoopAndroid::WakeUp`, so the first hit of our
-`acos_timerfd_settime` shim identifies the engine copy that really executes.
+`raydo_timerfd_settime` shim identifies the engine copy that really executes.
 
 That matters: **two copies of libflutter.so are mapped** (the harness's
 `Loader::load` and the JNI `System.loadLibrary` path).  Breakpoints installed on
 the first copy never fire; see `results/flutter/FIRST_FRAME.md` (W119-A §1).
 
-Usage (child of `cargo test -p acos-jni --test flutter_hello`, run directly):
+Usage (child of `cargo test -p raydo-jni --test flutter_hello`, run directly):
 
-    ACOS_FLUTTER_W93A_CHILD=1 \
-    ACOS_FLUTTER_W93A_LIBDIR=$PWD/.cache/flutter-1/lib-x86_64 \
-    ACOS_FLUTTER_W93A_OUT=/tmp/acos-w119a-gdb \
-    ACOS_FLUTTER_W93A_APK=$PWD/fixtures/build/apps/flutter-hello.apk \
+    RAYDO_FLUTTER_W93A_CHILD=1 \
+    RAYDO_FLUTTER_W93A_LIBDIR=$PWD/.cache/flutter-1/lib-x86_64 \
+    RAYDO_FLUTTER_W93A_OUT=/tmp/raydo-w119a-gdb \
+    RAYDO_FLUTTER_W93A_APK=$PWD/fixtures/build/apps/flutter-hello.apk \
     gdb --batch -x tools/probes/flutter-engine-gdb.py -ex run --args \
         $CARGO_TARGET_DIR/debug/deps/flutter_hello-* \
         --exact flutter_child_worker --nocapture
@@ -42,7 +42,7 @@ import gdb
 LOG_PATH = os.environ.get(
     "W119A_GDB_LOG", "/tmp/w119a-engine.log"
 )
-BIAS_FILE = os.environ.get("W119A_BIAS_FILE", "/tmp/acos-w119a-gdb/base.txt")
+BIAS_FILE = os.environ.get("W119A_BIAS_FILE", "/tmp/raydo-w119a-gdb/base.txt")
 
 # (symbol offset, tag, cap) -- offsets from `nm`/objdump of the pinned engine.
 SITES = [
@@ -265,7 +265,7 @@ class DetectBase(gdb.Breakpoint):
 
     def __init__(self):
         super().__init__(
-            "acos_native_loader::bionic::engine_gaps::acos_timerfd_settime"
+            "raydo_native_loader::bionic::engine_gaps::raydo_timerfd_settime"
         )
 
     def stop(self):

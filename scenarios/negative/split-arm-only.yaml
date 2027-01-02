@@ -1,0 +1,22 @@
+version: 1
+name: negative-split-arm-only
+description: >-
+  A split set whose only native split is 32-bit armeabi-v7a (no x86_64 or
+  arm64-v8a native libs) must be rejected with UNSUPPORTED_ABI.
+app: fixtures/build/apps/split-lab/base.apk
+splits:
+  - fixtures/build/apps/split-lab/split_config.res.apk
+  - fixtures/build/apps/split-lab/split_config.armeabi_v7a.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display: {mode: offscreen, width: 1080, height: 2400, density_dpi: 420}
+expectation: non_pass
+expectation_reason: 32-bit ARM-only native split must fail with UNSUPPORTED_ABI.
+expect_error: {code: UNSUPPORTED_ABI}
+budgets: {memory_mib: 1536, wall_ms: 60000}
+steps:
+  - launch:
+      activity: dev.acos.fixtures.splitlab/.MainActivity
+      clear_state: true

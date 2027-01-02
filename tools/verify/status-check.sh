@@ -8,21 +8,21 @@
 #
 # Docs drift: a status file can claim a state that is no longer true. This
 # checker makes the claim falsifiable: the recorded short-sha must name an
-# ancestor of the current `git HEAD`, within `ACOS_STATUS_MAX_LAG` commits
+# ancestor of the current `git HEAD`, within `RAYDO_STATUS_MAX_LAG` commits
 # (default 3). A missing/unknown/non-ancestor/too-far-behind hash exits 1.
 #
 # Usage:
 #   tools/verify/status-check.sh [STATUS.md]
 #
 # Env:
-#   ACOS_STATUS_MAX_LAG   allowed commits behind (default 3)
+#   RAYDO_STATUS_MAX_LAG   allowed commits behind (default 3)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
 
 STATUS="${1:-STATUS.md}"
-MAX_LAG="${ACOS_STATUS_MAX_LAG:-3}"
+MAX_LAG="${RAYDO_STATUS_MAX_LAG:-3}"
 
 if [ ! -f "$STATUS" ]; then
     echo "status-check: FAIL: $STATUS not found" >&2

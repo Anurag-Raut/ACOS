@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare one `acos-art render-app` window against the ART oracle.
+"""Compare one `raydo-art render-app` window against the ART oracle.
 
 `render-app` now builds the APK's real window chrome (`PhoneWindow` ->
 DecorView -> ActionBarOverlayLayout -> id/content) and draws the **full window
@@ -65,7 +65,7 @@ def xml_nodes(cmp_mod, xml_path):
 
 
 def json_nodes(doc):
-    """An ACOS/agent-device tree JSON -> flat node dicts (same field names)."""
+    """An Raydo/agent-device tree JSON -> flat node dicts (same field names)."""
     tree = doc.get("result", {}).get("tree", doc)
     roots = tree.get("nodes", []) if isinstance(tree, dict) else []
     out = []

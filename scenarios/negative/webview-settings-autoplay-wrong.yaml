@@ -1,0 +1,38 @@
+version: 1
+name: webview-settings-autoplay-wrong
+description: >-
+  Negative twin of webview-settings-autoplay: asserting that the sibling
+  WebView with mediaPlaybackRequiresUserGesture=true also autoplays must fail.
+app: fixtures/build/apps/webview-settings-probe.apk
+engine: native-preferred
+fallback: report-and-escalate
+api_level: 34
+isolation: process
+services:
+  - id: webview
+    profile: real
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - lifecycle
+  - ui.offscreen
+expectation: fail
+budgets:
+  memory_mib: 768
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.webviewsettings/.MainActivity
+      extras:
+        arm: autoplay
+      clear_state: true
+  - wait_for:
+      selector: {id: status}
+      timeout_ms: 10000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "autoplay v2=running:true"}
+      timeout_ms: 4000

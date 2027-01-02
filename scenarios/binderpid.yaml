@@ -84,7 +84,7 @@ steps:
   #    session's runtime grant makes INTERNET granted for *its* uid (0).
   #    BINDERPID: the placeholder pid (4242) or a uid of 0 fails this pattern.
   #    PROCUID: this process's own `getDataDir()` (`ApplicationInfo.dataDir`,
-  #    ACOS's `/data/app-data/<pkg>` for the framework's `/data/user/0/<pkg>`)
+  #    `/data/user/0/<pkg>`)
   #    exists and the kernel reports it owned by the uid **this process runs
   #    as** (10192; B below sees the same dir under its own uid, 10193).
   - assert_log:
@@ -92,7 +92,8 @@ steps:
       timeout_ms: 20000
       ordered: true
       patterns:
-        - '^ACOSPROBE a identity pkg=dev\.acos\.fixtures\.proca uid=10192 pid=[1-9][0-9]* calling-uid=10192 calling-pid=[1-9][0-9]* uid-pkg=dev\.acos\.fixtures\.proca internet=-?[0-9]+ self=0 by-name=0 data=/data/app-data/dev\.acos\.fixtures\.proca data-exists=1 data-owner=10192$'
+        - '^ACOSPROBE a identity pkg=dev\.acos\.fixtures\.proca uid=10192 pid=[1-9][0-9]* calling-uid=10192 calling-pid=[1-9][0-9]* uid-pkg=dev\.acos\.fixtures\.proca internet=-?[0-9]+ self=0 by-name=0 data=/data/user/0/dev\.acos\.fixtures\.proca data-exists=1 data-owner=10192$'
+        - '^ACOSPROBE a pid-view main-tid=true cmdline=dev\.acos\.fixtures\.proca listed=dev\.acos\.fixtures\.proca$'
 
   # 2. Spawn proc-b with the **bind alone** — no activity: `bindService` is the
   #    only thing that asks for proc-b's process, exactly like MPROC8
@@ -125,7 +126,8 @@ steps:
       timeout_ms: 30000
       ordered: true
       patterns:
-        - '^ACOSPROBE b identity pkg=dev\.acos\.fixtures\.procb uid=10193 pid=[1-9][0-9]* calling-uid=10193 calling-pid=[1-9][0-9]* uid-pkg=dev\.acos\.fixtures\.procb internet=-?[0-9]+ self=-1 data=/data/app-data/dev\.acos\.fixtures\.procb data-exists=1 data-owner=10193$'
-        - '^ACOSPROBE b transact code=1 in=ping -> out=echo:ping pid=[1-9][0-9]* caller-uid=10192 caller-pid=[1-9][0-9]*$'
+        - '^ACOSPROBE b identity pkg=dev\.acos\.fixtures\.procb uid=10193 pid=[1-9][0-9]* calling-uid=10193 calling-pid=[1-9][0-9]* uid-pkg=dev\.acos\.fixtures\.procb internet=-?[0-9]+ self=-1 data=/data/user/0/dev\.acos\.fixtures\.procb data-exists=1 data-owner=10193$'
+        - '^ACOSPROBE b pid-view main-tid=true cmdline=dev\.acos\.fixtures\.procb listed=dev\.acos\.fixtures\.procb$'
+        - '^ACOSPROBE b transact code=1 in=ping -> out=echo:ping pid=[1-9][0-9]* caller-uid=10192 caller-pid=[1-9][0-9]* caller-is-self=false$'
 
   - assert_no_crash: {}

@@ -1,10 +1,10 @@
-# W-STORAGE negative twin: the directory tree picker is refused by the system,
-# so asserting that it started must fail with ASSERTION_FAILED.
+# W-STORAGE negative twin: the directory tree picker is accepted by the system,
+# so asserting that it was refused must fail with ASSERTION_FAILED.
 version: 1
 name: storage-picker-family-wrong
 description: >-
-  NEGATIVE: ACTION_OPEN_DOCUMENT_TREE is refused with ActivityNotFoundException;
-  asserting tree-started must fail with ASSERTION_FAILED.
+  NEGATIVE: ACTION_OPEN_DOCUMENT_TREE is accepted; asserting tree-refused must
+  fail with ASSERTION_FAILED.
 app: fixtures/build/apps/picker-probe.apk
 engine: art
 fallback: report-and-escalate
@@ -33,8 +33,8 @@ steps:
   - tap:
       selector: {id: btn_tree}
   - wait_for:
-      selector: {id: status, text: {exact: "tree-refused=ActivityNotFoundException"}}
+      selector: {id: status, text: {exact: "tree-started"}}
       timeout_ms: 20000
   - assert_text:
       selector: {id: status}
-      text: {exact: "tree-started"}
+      text: {exact: "tree-refused=ActivityNotFoundException"}

@@ -1,6 +1,6 @@
-# METRO — the React Native dev loop on ACOS (v0.5.0)
+# METRO — the React Native dev loop on Raydo (v0.5.0)
 
-**Status: METRO1 landed the network leg; METRO2c root-caused the reload leg (RN legacy-arch race + one ACOS pool-leak bug, fixed) and proved Fast Refresh as the deterministic path — `results/handoff/METRO2/REPORT.md`. METRO3 wired the scenario dev loop; METRO4 (redbox as data), METRO5 (dev menu / reload without a shake, `debug_http_host`, `adb reverse` equivalent) and METRO6 (symbolication) are wired with unit + mock-Metro tests; `scenarios/metro-redbox.yaml` passes on live ART with RN 0.81.4 (outcomes below).**
+**Status: METRO1 landed the network leg; METRO2c root-caused the reload leg (RN legacy-arch race + one Raydo pool-leak bug, fixed) and proved Fast Refresh as the deterministic path — `results/handoff/METRO2/REPORT.md`. METRO3 wired the scenario dev loop; METRO4 (redbox as data), METRO5 (dev menu / reload without a shake, `debug_http_host`, `adb reverse` equivalent) and METRO6 (symbolication) are wired with unit + mock-Metro tests; `scenarios/metro-redbox.yaml` passes on live ART with RN 0.81.4 (outcomes below).**
 Owner context: `docs/PLAN_2026-11-16.md` §3.3 (network module, host-port opt-in),
 ADR-0030 (+ amendments 1–3) and `docs/OWNER_DIRECTION_2026-11-18.md`
 (~100 % compatibility, beat the stock emulator, attachable building blocks,
@@ -24,7 +24,7 @@ cache. Every claim below is from that source, not from memory.
 | what | where it comes from |
 |---|---|
 | where Metro is | `PackagerConnectionSettings.debugServerHost`: the `debug_http_host` key of the app's **default SharedPreferences**; else `AndroidInfoHelpers.getServerHost()` → `metro.host` system property → Genymotion (`Build.FINGERPRINT` contains `vbox`) → **stock emulator** (`Build.FINGERPRINT` starts with `google/sdk_gphone`) = `10.0.2.2:8081` → else `localhost:8081` |
-| ACOS's answer | `crates/acos-vm/src/natives/os_props.rs` derives `ro.build.fingerprint` = `google/sdk_gphone64_x86_64/emu64xa:14/…`, so RN's default is **10.0.2.2:8081** — an address no ACOS session routes to (the session network is `10.163.N.0/30`, gateway `10.163.N.1`) |
+| Raydo's answer | `crates/raydo-vm/src/natives/os_props.rs` derives `ro.build.fingerprint` = `google/sdk_gphone64_x86_64/emu64xa:14/…`, so RN's default is **10.0.2.2:8081** — an address no Raydo session routes to (the session network is `10.163.N.0/30`, gateway `10.163.N.1`) |
 | bundle URL | `DevServerHelper.getDevServerBundleURL`: `http://<host>/index.bundle?platform=android&dev=true&minify=false&app=<name>&modulesOnly=false&runModule=true` |
 | readiness check | `PackagerStatusCheck` → `GET /status` (expects `packager-status:running`) |
 | reload / dev menu | `DevSupportManagerBase.reload()` opens a `JSPackagerClient` websocket to `ws://<host>/message` (protocol 2) and registers a dynamic receiver for `<package>.RELOAD_APP_ACTION`. The CLI's `r` key is `POST /reload` on the dev server, which broadcasts `{"version":2,"method":"reload"}` to every `/message` client (`cli-server-api/build/index.js`, `websocket/createMessageSocketEndpoint.js`) |
@@ -36,18 +36,18 @@ cache. Every claim below is from that source, not from memory.
 ## The eight steps
 
 ### METRO1 — bundle fetch over the network module (**this step**)
-A debug RN 0.81 app in an ACOS session fetches its bundle from a Metro dev
+A debug RN 0.81 app in an Raydo session fetches its bundle from a Metro dev
 server on the host and renders it.
 
 - **Network**: `network:real` (ADR-0030 relay), host loopback port 8081 opted in
   **before the guest exists** — a debug app fetches during `Application.onCreate`,
-  so a post-launch opt-in is always too late. `acos-netd hostport add 8081`
+  so a post-launch opt-in is always too late. `raydo-netd hostport add 8081`
   (relay-level) is now applied to every session at attach
   (`apply_relay_host_ports`), which also keeps NET3's per-session form
-  (`hostport add 8081 --session acos-<id>`).
+  (`raydo session net hostport`).
 - **App**: `tools/build/build-rn-hello.sh debug` → `fixtures/build/apps/rn-debug.apk`:
   no embedded `assets/index.android.bundle`, `getUseDeveloperSupport() == true`,
-  and `debug_http_host = localhost:8081` (the `adb reverse` shape: `acos-netd`'s
+  and `debug_http_host = localhost:8081` (the `adb reverse` shape: `raydo-netd`'s
   per-session forwarder binds `127.0.0.1:8081` inside the session netns).
 - **Acceptance**: `scenarios`-style driver `tools/metro/metro1-dev-loop.sh` —
   launch, assert the bundle's text; edit a JS file; reload; assert the new text.
@@ -80,12 +80,12 @@ still show the pre-edit text.
 
 #### METRO2c outcome (2026-11-18)
 
-The "stale tree" had three causes, only one of them in ACOS: (a) the driver reloaded
+The "stale tree" had three causes, only one of them in Raydo: (a) the driver reloaded
 before Metro had rebuilt (fixed: wait until the dev server serves the new text);
 (b) RN 0.81's **legacy-architecture** reload races the old tree's JS unmount against
 the new context's `addRootView` on the same `ReactRootView` — lost by a few ms on
-ACOS because context creation is fast (measured, §2 of the report), so the tree
-doubles; (c) a real ACOS bug, the 16-entry layer-handle pool was never refilled, so
+Raydo because context creation is fast (measured, §2 of the report), so the tree
+doubles; (c) a real Raydo bug, the 16-entry layer-handle pool was never refilled, so
 the guest aborted on the 4th reload (fixed, `surface_client.rs`). RN's recommended
 path for a component edit, **Fast Refresh over `/hot`**, needs no context restart and
 passes 5/5 (`tools/metro/metro2-verdict.py`). An explicit full reload stays
@@ -111,10 +111,10 @@ Evidence: `results/handoff/METRO3/README.md`.
 
 - Scenario step `dev_server` (`start` / `edit` / `wait_serves` / `fast_refresh`
   / `reload` / `stop`) and `assert_tree` (`record` / `not_grown_since`) are
-  wired in `acos-protocol`, `acos-verify`, `acos-cli`, and documented in
-  `crates/acos-protocol/schema/scenario.json` + `docs/AGENT_GUIDE.md`.
+  wired in `raydo-protocol`, `raydo-verify`, `raydo-cli`, and documented in
+  `crates/raydo-protocol/schema/scenario.json` + `docs/AGENT_GUIDE.md`.
 - `DeferredArtSession` defers ART guest spawn until `launch` when a scenario
-  starts `dev_server` first, so `acos-netd`'s host-port forwarder and Metro are
+  starts `dev_server` first, so `raydo-netd`'s host-port forwarder and Metro are
   live before `Application.onCreate` fetches the initial bundle.
 - `scenarios/metro-reload.yaml` (Fast Refresh default) passes **5/5** on real
   ART (`29 → 18` nodes, single root, zero orphan `node` processes);
@@ -129,7 +129,7 @@ An error overlay an agent can assert on, not a picture of a red screen.
 
 - Scope: `DevSupportManagerBase.showNewJSError`'s payload is already a JSON
   object (`message`, `stack` with `file`/`line`/`column`, `componentStack`,
-  `id`). ACOS should surface it in the verdict as
+  `id`). Raydo should surface it in the verdict as
   `{js_error: {name, message, frames: [{file, line, column, fn}],
   component_stack, log_tail}}`, and `assert_log`/a new `assert_js_error` step
   should be able to say "a SyntaxError at index.js:26 is on screen".
@@ -142,7 +142,7 @@ An error overlay an agent can assert on, not a picture of a red screen.
 
 #### METRO4 outcome (2026-11-28)
 
-- Parser: `crates/acos-verify/src/rn_errors.rs` reads React Native's own report
+- Parser: `crates/raydo-verify/src/rn_errors.rs` reads React Native's own report
   shapes (pinned to `react-native@0.81.4` sources): `JSStackTrace.format`
   (`<message>, stack:\n<fn>@<line>:<col>`) from `ExceptionsManagerModule` /
   `DevSupportManagerBase.logJSException`, `Error.stack` text with React's
@@ -156,13 +156,13 @@ An error overlay an agent can assert on, not a picture of a red screen.
   server`, `Unable to load script`, `catalyst_reload_error`, `ECONNREFUSED`,
   with the bundle URL and the low-level errno. A JS-error assertion on an
   unreachable bundle is `BUNDLE_UNREACHABLE`, never `ASSERTION_FAILED`.
-- `assert_js_error` (`acos-protocol` + `schema/scenario.json`, `acos-verify`):
+- `assert_js_error` (`raydo-protocol` + `schema/scenario.json`, `raydo-verify`):
   `name`/`message`/`file`+`line`/`symbolicated`, `none: true`,
   `bundle_unreachable: true`, `since_previous_step`, `since_last_js_assert`,
   `timeout_ms` (waits until the whole assertion holds, ends early with
   `BUNDLE_UNREACHABLE` if a bundle-fetch failure occurs before a match on a
   JS-error assertion, or fails/blocks at deadline expiry). `verdict.json`
-  carries `rn: {js_error, bundle_unreachable}`; the live `acos_logs` reply
+  carries `rn: {js_error, bundle_unreachable}`; the live `raydo_logs` reply
   carries the same `rn` block. New codes: `JS_ERROR`, `BUNDLE_UNREACHABLE`.
 
 - Live (RN 0.81.4, dev build): `__DEV__` `ExceptionsManager.reportException`
@@ -176,15 +176,15 @@ An error overlay an agent can assert on, not a picture of a red screen.
 
 ### METRO5 — the dev menu without a shake, and the adb-reverse equivalent
 A phone gets the dev menu from a shake/`Ctrl+M` and its debug server from
-`adb reverse`. ACOS has neither, so it needs first-class equivalents.
+`adb reverse`. Raydo has neither, so it needs first-class equivalents.
 
-- Scope: (a) a documented ACOS verb that opens the dev menu
+- Scope: (a) a documented Raydo verb that opens the dev menu
   (`DevSettings`/`DevSupportManagerBase.showDevOptionsDialog`) — the receiver RN
-  already registers (`<package>.RELOAD_APP_ACTION`) plus an ACOS-side intent
-  broadcast path, so `r`/`d` have the same effect as on a device; (b) `acos net
+  already registers (`<package>.RELOAD_APP_ACTION`) plus an Raydo-side intent
+  broadcast path, so `r`/`d` have the same effect as on a device; (b) `raydo net
   hostport` is the `adb reverse` equivalent — name it as such in the guide, with
-  `localhost:PORT` as the shape an app must use (ACOS is not `10.0.2.2`);
-  (c) the "Where is Metro?" affordance: an ACOS-side way to set
+  `localhost:PORT` as the shape an app must use (Raydo is not `10.0.2.2`);
+  (c) the "Where is Metro?" affordance: an Raydo-side way to set
   `debug_http_host` (today: the app writes its own default in the debug build).
 - Acceptance: from a verdict, an agent can open the dev menu, trigger a reload,
   and read the menu's own items (`reload`, `toggle inspector`, `dev settings`).
@@ -195,7 +195,7 @@ A phone gets the dev menu from a shake/`Ctrl+M` and its debug server from
   the CLI's `d`; the connected React Native apps are counted first, so "no app
   connected" is a failure, and other `/message` peers never count) next to
   the existing `{op: reload}` (`POST /reload`).
-- Live session / scenario `service_ctl`: `acos_service_ctl {module:
+- Live session / scenario `service_ctl`: `raydo_service_ctl {module:
   "react_native", op: "reload" | "dev_menu", args: {metro_port?}}`. `reload` is a
   host-originated `<package>.RELOAD_APP_ACTION` broadcast through the session's
   activity manager (the launcher's `rn_reload` peer op); zero receivers is
@@ -204,17 +204,17 @@ A phone gets the dev menu from a shake/`Ctrl+M` and its debug server from
 - `scenarios/metro-dev-menu.yaml` opens the menu by each route alone (the key
   step passes no `metro_port`) and checks that "Reload" is visible after each.
 - `debug_http_host`: `dev_server: {op: start, debug_http_host: true}` (before
-  `launch`) or `ACOS_RN_DEBUG_HTTP_HOST=localhost:PORT` makes the launcher write
+  `launch`) or `RAYDO_RN_DEBUG_HTTP_HOST=localhost:PORT` makes the launcher write
   `<string name="debug_http_host">localhost:PORT</string>` into
   `/data/app-data/<pkg>/shared_prefs/<pkg>_preferences.xml` before the guest
-  boots (merging with existing prefs, XML-escaped; `crates/acos-art/src/rn_prefs.rs`).
+  boots (merging with existing prefs, XML-escaped; `crates/raydo-art/src/rn_prefs.rs`).
   Unset is the default and does no work. No `10.0.2.2` emulation exists.
-- The `adb reverse` equivalent is the relay host-port opt-in, `acos_net
-  {action: "hostport", port: PORT}` (or `acos-netd hostport add PORT`), with the
+- The `adb reverse` equivalent is the relay host-port opt-in, `raydo_net
+  {action: "hostport", port: PORT}` (or `raydo-netd hostport add PORT`), with the
   app dialling `localhost:PORT` (`docs/AGENT_GUIDE.md`, Metro dev loop).
 
 ### METRO6 — source maps in stack traces
-Every JS stack ACOS reports should point at the *source* line an agent can edit,
+Every JS stack Raydo reports should point at the *source* line an agent can edit,
 not at `index.bundle:1:483920`.
 
 - Scope: fetch/consume `index.map` (or `POST /symbolicate`) for the dev bundle,
@@ -227,17 +227,17 @@ not at `index.bundle:1:483920`.
 
 #### METRO6 outcome (2026-11-28)
 
-- `crates/acos-verify/src/symbolicate.rs`: Metro's `POST /symbolicate` first
+- `crates/raydo-verify/src/symbolicate.rs`: Metro's `POST /symbolicate` first
   (0-based columns, Metro's convention), then `GET /index.map?...` decoded here
   (source map v3, base64 VLQ) and cached per map SHA-256 in
   `<artifacts>/source-maps/` (`index.json` maps bundle revision + map path to
   the hash), so an error of the same revision still maps after Metro stopped. A
   refresh keeps the URL, so the scenario runner renews the revision on every
   `start` and `edit`, and never maps an older error with a newer bundle. The live
-  `acos_logs` path does not know the revision: it uses no disk cache, remembers
+  `raydo_logs` path does not know the revision: it uses no disk cache, remembers
   results per logged error, and contacts Metro after releasing the session lock
   (4 s budget per call). Every request has a
-  strict timeout (5 s while Metro runs, 2 s on the live `acos_logs` path); a
+  strict timeout (5 s while Metro runs, 2 s on the live `raydo_logs` path); a
   dead Metro answers within the connect timeout. After `dev_server: stop` the
   runner makes no Metro request at all: only a remembered answer or the
   revision's cached maps can still place the frames.
@@ -245,7 +245,7 @@ not at `index.bundle:1:483920`.
   (`no metro configured`, `symbolicate_unreachable: HTTP 404`, `no map: ...`).
   Mapped paths are made relative to the project copy (`App.js`).
 - Applied to `assert_js_error`, to `verdict.json`'s `rn.js_error` (before Metro is
-  stopped) and to the live `acos_logs` reply (the error's own bundle URL,
+  stopped) and to the live `raydo_logs` reply (the error's own bundle URL,
   authorized against the session's configured `debug_http_host` or opened
   `hostport` opt-ins; nothing guessed). A live frame that names no server is
   mapped only against the configured `debug_http_host`, never against a port the
@@ -286,7 +286,7 @@ host_bundle http=200 bytes=4937649                         # Metro serves the de
 netd_up rc=0 pasta_version=2026_10_02.cba3570              # ADR-0030 relay
 hostport_add rc=0 host_ports=[8081]                        # relay-level opt-in, before launch
 launch rc=0 stage=pass                                     # ART + network:real
-text_found 'Hello ACOS' after 0s                           # the bundle's text, from Metro
+text_found 'Hello Raydo' after 0s                           # the bundle's text, from Metro
 reload http=200 body=OK                                    # POST /reload (the CLI's `r`)
 host_bundle_after_edit served=NEW_TEXT                     # Metro rebuilt; server is right
 TIMEOUT 'Hello Metro' after 90s                            # the guest did not re-render it
@@ -305,13 +305,13 @@ W ReactNativeJS The app is running using the Legacy Architecture. …      ← n
 
 before → after trees: 8 nodes → 16 nodes, the two halves identical (same bounds,
 same text), both showing the **pre-edit** string — while the host's own copy of
-the same bundle URL (`bundle-probes.json`: `has_hello_acos: 0, has_hello_metro: 1`)
+the same bundle URL (`bundle-probes.json`: `has_hello_raydo: 0, has_hello_metro: 1`)
 proves Metro served the new text. So: network ✓, bundle fetch ✓, reload command
 ✓, new JS context ✓, **view-tree replacement ✗** (METRO2, with the dropped
 `js`-thread runnable as the first suspect).
 
 The `debug_http_host` decision is worth calling out because it is the shape every
-future dev-loop scenario will use: ACOS does **not** report itself as a stock
+future dev-loop scenario will use: Raydo does **not** report itself as a stock
 emulator to React Native (that would make RN dial the unreachable `10.0.2.2`), so
 the debug variant writes RN's own documented preference to `localhost:8081` and
 the relay's per-session forwarder provides the `adb reverse` equivalent. No
@@ -321,12 +321,12 @@ Native uses would be a fake.
 ## Rebuild / reproduce
 
 ```sh
-export ACOS_FONT_DIR=$PWD/.cache/boot/android-34/fonts
+export RAYDO_FONT_DIR=$PWD/.cache/boot/android-34/fonts
 tools/build/build-rn-hello.sh debug                  # fixtures/build/apps/rn-debug.apk
 # pinned pasta (one file, GPL-2, sha256 in research/spike-net/artifacts/passt-build.txt):
 git clone --depth 1 -b 2026_10_02.cba3570 https://passt.top/passt .cache/metro1/build/passt-src
 make -C .cache/metro1/build/passt-src static -j8 VERSION=2026_10_02.cba3570
-cargo build --release -p acos-cli -p acos-netd -p acos-art
+cargo build --release -p raydo-cli -p raydo-netd -p raydo-art
 cp -al .cache/rn-0.81.4/jsproject .cache/metro1/app2     # Metro project (JS from the fixture)
 tools/art-runtime/run-exclusive.sh --task METRO1 -- tools/guard/guarded.sh --mem 10G --time 700 -- \
   bash tools/metro/metro1-dev-loop.sh "$PWD/results/handoff/METRO1/run"

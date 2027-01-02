@@ -9,7 +9,7 @@
 # A site is an `eprintln!`/`println!`/`print!` whose text says skip/skipping/
 # SKIP (not a comment), with a `return`, `continue` or `Ok(())` within the next
 # three lines, or any `SKIP` literal that is printed. Sites converted to
-# `acos_test_support::require_prereq` do not match: they panic by default.
+# `raydo_test_support::require_prereq` do not match: they panic by default.
 set -uo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$root" || exit 2
@@ -40,7 +40,7 @@ while IFS= read -r file; do
         }
       }
     }' "$file"
-done < <(find crates -name '*.rs' -not -path '*/target/*' | grep -v '/acos-test-support/' | sort) > .cache/hyg3-audit.txt 2>/dev/null
+done < <(find crates -name '*.rs' -not -path '*/target/*' | grep -v '/raydo-test-support/' | sort) > .cache/hyg3-audit.txt 2>/dev/null
 # Drop the reviewed non-test sites listed in silent-skip-allowlist.txt.
 allow="tools/verify/silent-skip-allowlist.txt"
 if [ -f "$allow" ]; then

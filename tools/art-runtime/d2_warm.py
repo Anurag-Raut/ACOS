@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""d2_warm.py -- W57: the WARM half of the D2 table, on a held `acos serve` ART session.
+"""d2_warm.py -- W57: the WARM half of the D2 table, on a held `raydo serve` ART session.
 
-W39/W52 could only measure `acos verify --engine art` (one cold process per task),
+W39/W52 could only measure `raydo verify --engine art` (one cold process per task),
 so M1/M2/M5/M6/M7 were NOT_MEASURED or NOT_COMPARABLE purely because of STATE:
-legacy measured a warm, held session and ACOS measured a cold-process one-shot.
-`acos serve` now holds a real ART session (W50), so this harness measures the
+legacy measured a warm, held session and Raydo measured a cold-process one-shot.
+`raydo serve` now holds a real ART session (W50), so this harness measures the
 same metrics in the same state, through the daemon's real socket.
 
 Two phases, each driven inside its own `run-exclusive.sh` + `guarded.sh`
@@ -25,7 +25,7 @@ acquisition (the host-wide ART lock is never held across reps):
 Every verdict comes from ``benchlib.verdict()`` (§11.2: spread gate, tie is not a
 pass, same metric type AND state or NOT_COMPARABLE); nothing is decided by hand.
 Memory is cgroup ``memory.stat`` anon+shmem of the job cgroup (the guarded scope
-`acos serve` runs in) plus any guest cgroup outside it, sampled every 100 ms, with
+`raydo serve` runs in) plus any guest cgroup outside it, sampled every 100 ms, with
 the sampler process's own RssAnon+RssShmem subtracted (W45/W52 rule).
 
 The serve client is `tools/art-runtime/agent_loop.py`'s ``Daemon`` (W55 owns that
@@ -134,10 +134,10 @@ def comm_of(pid):
 
 
 def _record_daemon(pid):
-    """SERVELEAK2/F2: append `<pid> <starttime>` to `ACOS_BENCH_PIDFILE`.
+    """SERVELEAK2/F2: append `<pid> <starttime>` to `RAYDO_BENCH_PIDFILE`.
 
-    `acos-bench.sh` exports the pidfile per run and its reaper signals only the
-    pids recorded here, after re-verifying `ACOS_BENCH_RUN_ID` in
+    `raydo-bench.sh` exports the pidfile per run and its reaper signals only the
+    pids recorded here, after re-verifying `RAYDO_BENCH_RUN_ID` in
     `/proc/<pid>/environ` and the start time (a recycled pid fails). Without the
     file (a bare `d2_warm` run) recording is a no-op, not an error.
 
@@ -145,7 +145,7 @@ def _record_daemon(pid):
     the whole latency phase at the first daemon spawn. The implementation is
     SERVELEAK2/F2's (same contract, field 22 read after the last `)`).
     """
-    path = os.environ.get("ACOS_BENCH_PIDFILE")
+    path = os.environ.get("RAYDO_BENCH_PIDFILE")
     if not path:
         return
     try:
@@ -238,7 +238,7 @@ class WarmSampler(threading.Thread):
     """100 ms anon+shmem sampler for the job cgroup (+ guests outside it).
 
     `sampler_pid` is this harness process: it lives in the same guarded scope as
-    `acos serve`, so its own RssAnon+RssShmem is charged back out of every sample
+    `raydo serve`, so its own RssAnon+RssShmem is charged back out of every sample
     (benchlib's W45/W52 rule). The process-level per-session attribution is taken
     at settle time by the caller from the pid sets it recorded at launch.
     """
@@ -264,7 +264,7 @@ class WarmSampler(threading.Thread):
             return set()
         return descendants(self.exclude_root, self.proc_root)
 
-    PRODUCT_EXE_PREFIXES = ("acos", "dalvikvm", "bwrap", "pasta", "chrome", "app_process")
+    PRODUCT_EXE_PREFIXES = ("raydo", "dalvikvm", "bwrap", "pasta", "chrome", "app_process")
 
     def _process_exe(self, pid):
         try:
@@ -388,18 +388,18 @@ class WarmSampler(threading.Thread):
 
 # ---------------------------------------------------------------- serve control
 class Serve:
-    def __init__(self, acos, scratch, engine="art", max_sessions=8, idle=900,
+    def __init__(self, raydo, scratch, engine="art", max_sessions=8, idle=900,
                  extra_env=None, drop_env=(), poll=0.05):
         self.scratch = Path(scratch)
         self.socket_path = str(self.scratch / "serve.sock")
         self.stdout = open(self.scratch / "serve.stdout", "w")
         self.stderr = open(self.scratch / "serve.log", "w")
         env = dict(os.environ,
-                   ACOS_RUNTIME_DIR=str(self.scratch / "runtime"),
-                   ACOS_CACHE_DIR=str(self.scratch / "cache"),
-                   ACOS_SERVE_ARTIFACTS=str(self.scratch / "sessions"),
+                   RAYDO_RUNTIME_DIR=str(self.scratch / "runtime"),
+                   RAYDO_CACHE_DIR=str(self.scratch / "cache"),
+                   RAYDO_SERVE_ARTIFACTS=str(self.scratch / "sessions"),
                    # A harness may need the product's own instrumentation (the
-                   # APK-ready stage ladder, ACOS_ART_STAGE_TIMING). It inherits
+                   # APK-ready stage ladder, RAYDO_ART_STAGE_TIMING). It inherits
                    # to the launcher children, never set globally.
                    **(extra_env or {}))
         for key in drop_env:
@@ -409,7 +409,7 @@ class Serve:
         # guest sessions and exits instead of holding live ART guests for
         # `idle` seconds. The daemon is nobody else's: it is spawned here, with
         # this rep's socket under this rep's scratch.
-        self.argv = [acos, "serve", "--socket", self.socket_path,
+        self.argv = [raydo, "serve", "--socket", self.socket_path,
                      "--engine", engine, "--idle-timeout", str(idle),
                      "--max-sessions", str(max_sessions),
                      "--owner-pid", str(os.getpid())]
@@ -418,8 +418,8 @@ class Serve:
                                      stdout=self.stdout, stderr=self.stderr,
                                      start_new_session=True)
         # SERVELEAK2/F2: record this daemon (pid + start time) for the run's
-        # reaper. `acos-bench.sh` sets ACOS_BENCH_PIDFILE per run and exports
-        # ACOS_BENCH_RUN_ID, which this daemon inherits through `env`; the reaper
+        # reaper. `raydo-bench.sh` sets RAYDO_BENCH_PIDFILE per run and exports
+        # RAYDO_BENCH_RUN_ID, which this daemon inherits through `env`; the reaper
         # re-verifies both before it signals anything, so a concurrent bench run
         # sharing the scratch root can never reap this daemon (or be reaped by
         # it).
@@ -429,10 +429,10 @@ class Serve:
             if Path(self.socket_path).exists():
                 return
             if self.proc.poll() is not None:
-                raise RuntimeError("acos serve died before binding (rc=%s); see %s"
+                raise RuntimeError("raydo serve died before binding (rc=%s); see %s"
                                    % (self.proc.returncode, self.stderr.name))
             time.sleep(poll)
-        raise RuntimeError("acos serve never bound %s" % self.socket_path)
+        raise RuntimeError("raydo serve never bound %s" % self.socket_path)
 
     def client(self):
         return agent_loop.Daemon(self.socket_path, timeout=180.0)
@@ -440,7 +440,7 @@ class Serve:
     def close(self):
         """Stop the daemon and prove it is gone (SERVELEAK).
 
-        `acos serve` destroys its guest sessions on SIGTERM before it exits, so a
+        `raydo serve` destroys its guest sessions on SIGTERM before it exits, so a
         terminated daemon cannot leave a bwrap/dalvikvm64 behind. The daemon is
         started with `start_new_session=True`, so the group kill below can only
         reach processes this rep created — never another agent's.
@@ -487,10 +487,10 @@ def survivors(scratch):
             # SERVELEAK2/F2/F1: a name match is not ownership. Two runs sharing
             # the default scratch root name the same paths, so a report must be
             # filtered by the run id every process this run started inherits
-            # (`acos-bench.sh` exports it; the daemon passes it on). A process
+            # (`raydo-bench.sh` exports it; the daemon passes it on). A process
             # without our run id belongs to another run: not a leak of ours.
-            run_id = os.environ.get("ACOS_BENCH_RUN_ID")
-            if run_id and not _environ_has(int(name), "ACOS_BENCH_RUN_ID=" + run_id):
+            run_id = os.environ.get("RAYDO_BENCH_RUN_ID")
+            if run_id and not _environ_has(int(name), "RAYDO_BENCH_RUN_ID=" + run_id):
                 continue
             out.append({"pid": int(name), "comm": comm_of(int(name)), "cmd": cmd[:240]})
     return out
@@ -513,7 +513,7 @@ def measure_screenshot(daemon, base, count, warmup=0):
     rows = []
     for i in range(warmup + count):
         where = "m5-%03d" % i
-        r = daemon.call("acos_observe", {"base": base, "tree": False, "text": False,
+        r = daemon.call("raydo_observe", {"base": base, "tree": False, "text": False,
                                          "screenshot": True})
         env = r["envelope"]
         value = env.get("result") or {}
@@ -575,7 +575,7 @@ def measure_tree(daemon, base, count, warmup=0):
     """M7: one tree dump with text on the already-held session."""
     rows = []
     for i in range(warmup + count):
-        r = daemon.call("acos_observe_tree", {"base": base, "max_nodes": 2000})
+        r = daemon.call("raydo_observe_tree", {"base": base, "max_nodes": 2000})
         env = r["envelope"]
         value = env.get("result") or {}
         tree = value.get("tree") if isinstance(value.get("tree"), dict) else {}
@@ -596,7 +596,7 @@ def measure_tree(daemon, base, count, warmup=0):
 
 
 def measure_reset(daemon, base, count, warmup=0):
-    """M6: `acos_reset` -> the next correct frame.
+    """M6: `raydo_reset` -> the next correct frame.
 
     The reset reply is only sent after the guest was stopped, the same APK
     relaunched with empty app-data and a fresh frame bound (serve.rs `reset`),
@@ -609,15 +609,15 @@ def measure_reset(daemon, base, count, warmup=0):
     for i in range(warmup + count):
         setup = {"tap_ok": None, "before_text": None, "verify_ms": None,
                  "after_text": None, "verify_frame_seq": None}
-        tap = daemon.call("acos_tap", {"base": base, "id": "inc"})
+        tap = daemon.call("raydo_tap", {"base": base, "id": "inc"})
         setup["tap_ok"] = bool(tap["envelope"].get("ok"))
-        before = daemon.call("acos_observe_tree", {"base": base, "max_nodes": 2000})
+        before = daemon.call("raydo_observe_tree", {"base": base, "max_nodes": 2000})
         setup["before_text"] = count_text((before["envelope"].get("result") or {})
                                           .get("tree"))
-        r = daemon.call("acos_reset", {"base": base})
+        r = daemon.call("raydo_reset", {"base": base})
         env = r["envelope"]
         value = env.get("result") or {}
-        verify = daemon.call("acos_observe_tree", {"base": base, "max_nodes": 2000})
+        verify = daemon.call("raydo_observe_tree", {"base": base, "max_nodes": 2000})
         vtree = (verify["envelope"].get("result") or {}).get("tree")
         setup["verify_ms"] = round(verify["wall_ms"], 3)
         setup["after_text"] = count_text(vtree)
@@ -657,9 +657,9 @@ def run_mem_phase(args, outdir):
     if scratch.exists():
         shutil.rmtree(scratch)
     (scratch / "screens").mkdir(parents=True)
-    doc = {"schema": "acos-bench-d2-warm-rep/1", "utc": utc(), "phase": "mem",
+    doc = {"schema": "raydo-bench-d2-warm-rep/1", "utc": utc(), "phase": "mem",
            "n": args.n, "rep": args.rep, "settle_s": args.settle,
-           "binary": args.acos, "apk": str(APK),
+           "binary": args.raydo, "apk": str(APK),
            "apk_sha256": benchlib.sha256_file(APK),
            "host_before": host_now(), "sessions": [], "ok": False}
     serve = None
@@ -667,17 +667,17 @@ def run_mem_phase(args, outdir):
     sampler = None
     t0 = time.time()
     try:
-        probe = benchlib.binary_provenance(args.acos)
+        probe = benchlib.binary_provenance(args.raydo)
         doc["profile"] = probe.get("profile")
         doc["binary_sha256"] = probe.get("sha256")
         doc["verdict_eligible_binary"] = probe.get("verdict_eligible")
         if not probe.get("verdict_eligible"):
             raise RuntimeError("refusing a non-release binary: %s"
                                % probe.get("not_eligible_reason"))
-        serve = Serve(args.acos, scratch, max_sessions=max(8, args.n))
+        serve = Serve(args.raydo, scratch, max_sessions=max(8, args.n))
         job = benchlib.cgroup_path(serve.proc.pid)
         if job is None:
-            raise RuntimeError("cannot resolve the job cgroup of acos serve pid %d"
+            raise RuntimeError("cannot resolve the job cgroup of raydo serve pid %d"
                                % serve.proc.pid)
         doc["job_cgroup"] = str(job)
         daemon = serve.client()
@@ -702,7 +702,7 @@ def run_mem_phase(args, outdir):
         for i in range(args.n):
             before_pids = descendants(serve.proc.pid)
             session_id, base = launch_session(daemon, i, tag)
-            r = daemon.call("acos_launch", {"base": base, "apk": str(APK)})
+            r = daemon.call("raydo_launch", {"base": base, "apk": str(APK)})
             env = r["envelope"]
             value = env.get("result") or {}
             new_pids = sorted(descendants(serve.proc.pid) - before_pids)
@@ -790,7 +790,7 @@ def run_mem_phase(args, outdir):
         if daemon is not None:
             try:
                 for s in doc.get("sessions") or []:
-                    daemon.call("acos_destroy", {"base": {
+                    daemon.call("raydo_destroy", {"base": {
                         "request_id": "w57-destroy-%s" % s["session_id"],
                         "session_id": s["session_id"]}})
             except Exception:  # noqa: BLE001
@@ -825,18 +825,18 @@ def run_latency_phase(args, outdir):
     if scratch.exists():
         shutil.rmtree(scratch)
     (scratch / "screens").mkdir(parents=True)
-    doc = {"schema": "acos-bench-d2-warm-rep/1", "utc": utc(), "phase": "latency",
-           "n": args.n, "rep": args.rep, "binary": args.acos,
+    doc = {"schema": "raydo-bench-d2-warm-rep/1", "utc": utc(), "phase": "latency",
+           "n": args.n, "rep": args.rep, "binary": args.raydo,
            "apk_sha256": benchlib.sha256_file(APK), "host_before": host_now(),
            "ok": False}
     serve = None
     daemon = None
     try:
-        serve = Serve(args.acos, scratch)
+        serve = Serve(args.raydo, scratch)
         daemon = serve.client()
         daemon.call("ping", {})
         base = {"request_id": "w57-lat", "session_id": "s_w57_lat"}
-        launch = daemon.call("acos_launch", {"base": base, "apk": str(APK)})
+        launch = daemon.call("raydo_launch", {"base": base, "apk": str(APK)})
         if not launch["envelope"].get("ok"):
             raise RuntimeError("launch failed: %s" % (launch["envelope"].get("error"),))
         time.sleep(args.settle_short)
@@ -850,7 +850,7 @@ def run_latency_phase(args, outdir):
     finally:
         if daemon is not None:
             try:
-                daemon.call("acos_destroy", {"base": {
+                daemon.call("raydo_destroy", {"base": {
                     "request_id": "w57-destroy-lat", "session_id": "s_w57_lat"}})
             except Exception:  # noqa: BLE001
                 pass
@@ -885,9 +885,9 @@ def legacy_stats(mid, spread=None):
             "spread_known": spread is not None}
 
 
-def decide(mid, acos_stats, *, state, extra_reasons=(), contaminated=0):
+def decide(mid, raydo_stats, *, state, extra_reasons=(), contaminated=0):
     lg = LEGACY[mid]
-    v = benchlib.verdict(acos_stats, legacy_stats(mid), metric_type=lg["type"],
+    v = benchlib.verdict(raydo_stats, legacy_stats(mid), metric_type=lg["type"],
                          legacy_type=lg["type"], state=state,
                          legacy_state=lg["state"], min_samples=3)
     for r in extra_reasons:
@@ -909,7 +909,7 @@ def make_row(mid, name, unit, state, verdict, value, stats, detail, n,
     lg = LEGACY[mid]
     r = {
         "id": mid, "metric": name, "unit": unit,
-        "acos": {"value": value, "metric_type": benchlib.canonical_metric_type(lg["type"]),
+        "raydo": {"value": value, "metric_type": benchlib.canonical_metric_type(lg["type"]),
                  "state": state, "n": n, "stats": stats, "detail": detail,
                  "settle_s": settle_s},
         "legacy": {"value": lg["value"], "unit": lg["unit"],
@@ -981,10 +981,10 @@ def build_rows(mem_docs, lat_docs):
     m1_verdict = decide(
         "M1", m1_st, state=m1_state, contaminated=m1_cont,
         extra_reasons=(
-            "Measured on the ACOS analogue of an idle core: `acos serve` plus one "
+            "Measured on the Raydo analogue of an idle core: `raydo serve` plus one "
             "launched, untouched counter session, settled 60 s after its first "
             "frame (reads only). Legacy 206.0 MiB is a bare core with NO app "
-            "session, so this row charges ACOS for one idle session the legacy "
+            "session, so this row charges Raydo for one idle session the legacy "
             "number does not carry (see daemon_only and per-session components). "
             "Type checked: the inventory defines legacy 'workset' as the core "
             "cgroup's anon+shmem, the same CGROUP_ANON_SHMEM column measured here.",
@@ -1027,7 +1027,7 @@ def build_rows(mem_docs, lat_docs):
         "M2", m2_st, state="warm", contaminated=m2_cont,
         extra_reasons=(
             "Value is the legacy formula (loaded - bare)/5 with `bare` = the "
-            "`acos serve` daemon alone, settled 10 s before any launch (ACOS has "
+            "`raydo serve` daemon alone, settled 10 s before any launch (Raydo has "
             "no booted framework without a session, so the bare baseline is the "
             "daemon, not a booted core -- stated, not hidden). Marginal "
             "((N=5 - N=1)/4) is reported beside it. %d clean N=5 rep(s) remain "
@@ -1064,7 +1064,7 @@ def build_rows(mem_docs, lat_docs):
         "M5", "Fresh screenshot retrieval (warm, held session)", "ms", "warm",
         decide("M5", m5_st, state="warm", contaminated=lat_cont,
                extra_reasons=(
-                   "One `acos_observe {png:true, screenshot:path}` request on the "
+                   "One `raydo_observe {png:true, screenshot:path}` request on the "
                    "already-held session, timed from request write to reply: host "
                    "capture + PNG write to the requested path (the shipped verb). "
                    "Freshness is part of the sample: frame_seq > previous_seq, PNG "
@@ -1080,7 +1080,7 @@ def build_rows(mem_docs, lat_docs):
         "M6", "Reset -> ready (warm, held session)", "ms", "warm",
         decide("M6", m6_st, state="warm", contaminated=lat_cont,
                extra_reasons=(
-                   "serve's `acos_reset` (kill the guest, relaunch the same APK "
+                   "serve's `raydo_reset` (kill the guest, relaunch the same APK "
                    "with empty app-data, bind a fresh frame) timed request-write to "
                    "reply; the reply is only sent once the fresh frame is bound, so "
                    "this IS reset -> ready. Readiness + correctness bound per "
@@ -1098,7 +1098,7 @@ def build_rows(mem_docs, lat_docs):
         "M7", "UI tree with text (warm, held session)", "ms", "warm",
         decide("M7", m7_st, state="warm", contaminated=lat_cont,
                extra_reasons=(
-                   "One `acos_observe_tree` request on the already-held session: "
+                   "One `raydo_observe_tree` request on the already-held session: "
                    "guest traversal + serialization, text included in every node. "
                    "Legacy's comparable row is the SHIPPED one-shot `ui --text` "
                    "tree (538 ms p50 warm); the 4.1 ms persistent-observe number is "
@@ -1146,22 +1146,22 @@ def analyze(outdir, out_json=None, markdown=None):
     for d in mem_docs + lat_docs:
         if d.get("binary") and d["binary"] not in binaries:
             binaries.append(d["binary"])
-    acos_art = str(Path(binaries[0]).with_name("acos-art")) if binaries else None
+    raydo_art = str(Path(binaries[0]).with_name("raydo-art")) if binaries else None
     prov = None
-    if binaries and os.path.exists(binaries[0]) and acos_art and os.path.exists(acos_art):
+    if binaries and os.path.exists(binaries[0]) and raydo_art and os.path.exists(raydo_art):
         prov = benchlib.provenance(
-            REPO, [binaries[0], acos_art], profile="release", engine="art",
+            REPO, [binaries[0], raydo_art], profile="release", engine="art",
             gate=benchlib.host_gate(str(REPO), check_lock=False),
-            extra={"method": "BENCHMARKS.md 11/12; warm rows on a held `acos serve` "
+            extra={"method": "BENCHMARKS.md 11/12; warm rows on a held `raydo serve` "
                              "ART session; one ART run per run-exclusive.sh acquisition",
                    "harness": "tools/art-runtime/d2_warm.py"})
     doc = {
-        "schema": "acos-bench-d2-warm/1",
+        "schema": "raydo-bench-d2-warm/1",
         "utc": utc(),
         "profile": "release",
         "verdict_eligible": bool(prov and prov.get("verdict_eligible")),
         "engine": "art",
-        "transport": "acos serve unix socket, newline JSON (agent_loop.Daemon)",
+        "transport": "raydo serve unix socket, newline JSON (agent_loop.Daemon)",
         "settings": {"settle_s": (mem_docs[0].get("settle_s") if mem_docs else None),
                      "m1_reps": len([d for d in mem_docs if d.get("n") == 1]),
                      "m2_reps": len([d for d in mem_docs if d.get("n") == 5]),
@@ -1187,10 +1187,10 @@ def analyze(outdir, out_json=None, markdown=None):
     print("d2_warm: verdict counts %s" % json.dumps(counts, sort_keys=True))
     for r in rows:
         print("  %-3s %-8s n=%-3s p50=%-9s spread=%-8s %s"
-              % (r["id"], r["verdict"], r["acos"]["n"],
-                 _fmt(r["acos"]["value"]),
-                 ("%.1f%%" % r["acos"]["stats"]["spread_pct"])
-                 if (r["acos"]["stats"] or {}).get("spread_pct") is not None else "n/a",
+              % (r["id"], r["verdict"], r["raydo"]["n"],
+                 _fmt(r["raydo"]["value"]),
+                 ("%.1f%%" % r["raydo"]["stats"]["spread_pct"])
+                 if (r["raydo"]["stats"] or {}).get("spread_pct") is not None else "n/a",
                  (r["reasons"] or [""])[-1][:110]))
     return doc
 
@@ -1200,24 +1200,24 @@ def _fmt(v):
 
 
 def render_markdown(doc):
-    lines = ["# D2 warm rows (held `acos serve` ART session) — %s" % doc["utc"], ""]
-    lines.append("| # | Metric | ACOS-ART value | n | 95% CI (p50) | spread | state / type "
+    lines = ["# D2 warm rows (held `raydo serve` ART session) — %s" % doc["utc"], ""]
+    lines.append("| # | Metric | Raydo-ART value | n | 95% CI (p50) | spread | state / type "
                  "| Legacy ACVM | Same type+state | Verdict |")
     lines.append("|---|---|---|---|---|---|---|---|---|---|")
     for r in doc["rows"]:
-        st = r["acos"]["stats"] or {}
+        st = r["raydo"]["stats"] or {}
         ci = ("%.3g..%.3g" % (st["ci95_low"], st["ci95_high"])
               if st.get("ci95_low") is not None else "n/a")
         spread = ("%.1f%%" % st["spread_pct"]
                   if st.get("spread_pct") is not None else "n/a")
-        same = "yes" if (benchlib.canonical_metric_type(r["acos"]["metric_type"])
+        same = "yes" if (benchlib.canonical_metric_type(r["raydo"]["metric_type"])
                          == benchlib.canonical_metric_type(r["legacy"]["metric_type"])
-                         and benchlib.canonical_state(r["acos"]["state"])
+                         and benchlib.canonical_state(r["raydo"]["state"])
                          == benchlib.canonical_state(r["legacy"]["state"])) else "no"
         lines.append("| %s | %s | %s | %s | %s | %s | %s / %s | %s %s | %s | **%s** |"
-                     % (r["id"], r["metric"], _fmt(r["acos"]["value"]),
-                        r["acos"]["n"], ci, spread, r["acos"]["state"],
-                        r["acos"]["metric_type"], r["legacy"]["value"],
+                     % (r["id"], r["metric"], _fmt(r["raydo"]["value"]),
+                        r["raydo"]["n"], ci, spread, r["raydo"]["state"],
+                        r["raydo"]["metric_type"], r["legacy"]["value"],
                         r["legacy"]["unit"], same, r["verdict"]))
     lines.append("")
     lines.append("**Verdict counts:** " + ", ".join(
@@ -1290,7 +1290,7 @@ def self_test():
     check("no good sample => NOT_MEASURED", rows["M7"]["verdict"] == "NOT_MEASURED",
           rows["M7"]["verdict"])
 
-    # The state rule: a cold-state ACOS row can never be compared with warm legacy.
+    # The state rule: a cold-state Raydo row can never be compared with warm legacy.
     v = benchlib.verdict(benchlib.stats([200.0] * 5), legacy_stats("M7"),
                          metric_type="WALL_MS", state="cold-process",
                          legacy_state="warm")
@@ -1317,8 +1317,8 @@ def self_test():
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--acos", help="release acos binary (e.g. "
-                                   ".cache/w57-target/release/acos)")
+    ap.add_argument("--raydo", help="release raydo binary (e.g. "
+                                   ".cache/w57-target/release/raydo)")
     ap.add_argument("--phase", choices=("mem", "latency"))
     ap.add_argument("--n", type=int, default=1, help="held sessions (mem phase)")
     ap.add_argument("--rep", type=int, default=1)
@@ -1346,10 +1346,10 @@ def main(argv=None):
     if args.analyze:
         analyze(args.analyze, args.out, args.markdown)
         return 0
-    if not args.acos or not args.phase or not args.outdir:
-        ap.error("--acos, --phase and --outdir are required")
-    if "/release/" not in args.acos.replace(os.sep, "/"):
-        print("d2_warm: refusing a non-release binary path %s" % args.acos,
+    if not args.raydo or not args.phase or not args.outdir:
+        ap.error("--raydo, --phase and --outdir are required")
+    if "/release/" not in args.raydo.replace(os.sep, "/"):
+        print("d2_warm: refusing a non-release binary path %s" % args.raydo,
               file=sys.stderr)
         return 2
     Path(args.outdir).mkdir(parents=True, exist_ok=True)

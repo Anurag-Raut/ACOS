@@ -30,8 +30,8 @@ def check(name, cond, detail=""):
 
 def report(metrics=None, **extra):
     doc = {
-        "schema": "acos-metrics-report/1",
-        "acos_version": "test",
+        "schema": "raydo-metrics-report/1",
+        "raydo_version": "test",
         "commit": "abc123",
         "tier": "pr",
         "metrics": metrics or {},

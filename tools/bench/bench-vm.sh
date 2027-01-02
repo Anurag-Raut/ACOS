@@ -1,24 +1,24 @@
 #!/usr/bin/env bash
 #
-# Honest micro-benchmarks for the ACOS Rust DEX interpreter.
+# Honest micro-benchmarks for the Raydo Rust DEX interpreter.
 #
 #   tools/bench/bench-vm.sh
 #
-# Compares ACOS against the HOST JVM (OpenJDK, default JIT), `java -Xint` and
+# Compares Raydo against the HOST JVM (OpenJDK, default JIT), `java -Xint` and
 # `java -Xshare:auto`. These are host-JVM numbers, NOT Android/ART numbers.
 #
 # Env:
-#   ACOS_BENCH_REPS   repetitions per measurement (default 20)
+#   RAYDO_BENCH_REPS   repetitions per measurement (default 20)
 #
 # Writes results/vm/bench-<timestamp>.json.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-REPS="${ACOS_BENCH_REPS:-20}"
-export ACOS_BENCH_REPS="$REPS"
+REPS="${RAYDO_BENCH_REPS:-20}"
+export RAYDO_BENCH_REPS="$REPS"
 
-# Whole bench (including every spawned acos/java) runs in one bounded scope.
-"$ROOT/tools/guard/guarded.sh" --mem 6G --time "${ACOS_BENCH_TIME:-3600}" -- \
+# Whole bench (including every spawned raydo/java) runs in one bounded scope.
+"$ROOT/tools/guard/guarded.sh" --mem 6G --time "${RAYDO_BENCH_TIME:-3600}" -- \
     python3 - "$ROOT" "$REPS" <<'PY'
 import json, os, resource, statistics, subprocess, sys, time, datetime, shutil
 
@@ -26,7 +26,7 @@ root, reps = sys.argv[1], int(sys.argv[2])
 reps = max(reps, 1)
 outdir = os.path.join(root, "results/vm")
 os.makedirs(outdir, exist_ok=True)
-tmp = os.path.join(root, "target/tmp/acos-bench")
+tmp = os.path.join(root, "target/tmp/raydo-bench")
 os.makedirs(tmp, exist_ok=True)
 
 sdk = os.environ.get("ANDROID_HOME", os.path.expanduser("~/Android/Sdk"))
@@ -37,24 +37,24 @@ android_jar = os.path.join(sdk, "platforms", "android-34", "android.jar")
 def run(cmd, stdin=None):
     return subprocess.run(cmd, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-# Build release ACOS.
-print("bench-vm: building acos (release)...", flush=True)
-run(["cargo", "build", "--release", "-p", "acos-cli"], )
-acos = os.path.join(root, "target/release/acos")
-if not os.path.exists(acos):
-    print("bench-vm: error: acos not built", file=sys.stderr); sys.exit(2)
+# Build release Raydo.
+print("bench-vm: building raydo (release)...", flush=True)
+run(["cargo", "build", "--release", "-p", "raydo-cli"], )
+raydo = os.path.join(root, "target/release/raydo")
+if not os.path.exists(raydo):
+    print("bench-vm: error: raydo not built", file=sys.stderr); sys.exit(2)
 
-# Compile the Java benchmarks (host javac = build tool) and (for ACOS) d8.
+# Compile the Java benchmarks (host javac = build tool) and (for Raydo) d8.
 bench_srcs = {
-    "BenchFib": os.path.join(root, "crates/acos-vm/benches/java/BenchFib.java"),
-    "BenchLoop": os.path.join(root, "crates/acos-vm/benches/java/BenchLoop.java"),
-    "BenchString": os.path.join(root, "crates/acos-vm/benches/java/BenchString.java"),
-    "BenchAlloc": os.path.join(root, "crates/acos-vm/benches/java/BenchAlloc.java"),
+    "BenchFib": os.path.join(root, "crates/raydo-vm/benches/java/BenchFib.java"),
+    "BenchLoop": os.path.join(root, "crates/raydo-vm/benches/java/BenchLoop.java"),
+    "BenchString": os.path.join(root, "crates/raydo-vm/benches/java/BenchString.java"),
+    "BenchAlloc": os.path.join(root, "crates/raydo-vm/benches/java/BenchAlloc.java"),
     # Framework-shaped programs (ADR-0013 step 1): polymorphic interface
     # dispatch, field-heavy graph walk, and ArrayList/HashMap/StringBuilder.
-    "BenchVirtual": os.path.join(root, "crates/acos-vm/benches/java/BenchVirtual.java"),
-    "BenchFields": os.path.join(root, "crates/acos-vm/benches/java/BenchFields.java"),
-    "BenchCollections": os.path.join(root, "crates/acos-vm/benches/java/BenchCollections.java"),
+    "BenchVirtual": os.path.join(root, "crates/raydo-vm/benches/java/BenchVirtual.java"),
+    "BenchFields": os.path.join(root, "crates/raydo-vm/benches/java/BenchFields.java"),
+    "BenchCollections": os.path.join(root, "crates/raydo-vm/benches/java/BenchCollections.java"),
 }
 bench = {}
 for name, src in bench_srcs.items():
@@ -108,7 +108,7 @@ java = shutil.which("java") or "java"
 # ---- (a) process start -> exit for 01_hello --------------------------------
 startup = []
 variants = [
-    ("acos", [acos, "run-dex", hello_dex, "--main", "Main"]),
+    ("raydo", [raydo, "run-dex", hello_dex, "--main", "Main"]),
     ("java", [java, "-cp", hello_classes, "Main"]),
     ("java -Xint", [java, "-Xint", "-cp", hello_classes, "Main"]),
     ("java -Xshare:auto", [java, "-Xshare:auto", "-cp", hello_classes, "Main"]),
@@ -118,8 +118,8 @@ for label, cmd in variants:
     startup.append({"runtime": label, "p50_ms": round(p50, 3), "p95_ms": round(p95, 3), "peak_rss_kb": rss})
 
 # ---- (b) CPU-bound benchmarks ----------------------------------------------
-def acos_instructions(dex, main):
-    p = subprocess.run([acos, "run-dex", dex, "--main", main, "--json"],
+def raydo_instructions(dex, main):
+    p = subprocess.run([raydo, "run-dex", dex, "--main", main, "--json"],
                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
     try:
         env = json.loads(p.stdout)
@@ -134,17 +134,17 @@ for name in [
 ]:
     dex = bench[name]["dex"]
     classes = bench[name]["classes"]
-    insns = acos_instructions(dex, name)
+    insns = raydo_instructions(dex, name)
     row = {"program": name, "instructions": insns, "runtimes": []}
     for label, cmd in [
-        ("acos", [acos, "run-dex", dex, "--main", name]),
+        ("raydo", [raydo, "run-dex", dex, "--main", name]),
         ("java -Xint", [java, "-Xint", "-cp", classes, name]),
         ("java", [java, "-cp", classes, name]),
     ]:
         p50, p95, rss = measure(cmd, reps)
         entry = {"runtime": label, "p50_ms": round(p50, 3), "p95_ms": round(p95, 3),
                  "peak_rss_kb": rss}
-        if label == "acos" and p50 > 0:
+        if label == "raydo" and p50 > 0:
             entry["instructions_per_second"] = int(insns / (p50 / 1000.0))
         row["runtimes"].append(entry)
     cpu.append(row)
@@ -175,7 +175,7 @@ print(f"{'runtime':<18} {'p50 ms':>10} {'p95 ms':>10} {'peak RSS KiB':>13}")
 for r in startup:
     print(f"{r['runtime']:<18} {r['p50_ms']:>10.2f} {r['p95_ms']:>10.2f} {r['peak_rss_kb']:>13}")
 print()
-print("=== (b) CPU-bound (ACOS vs host JVM) ===")
+print("=== (b) CPU-bound (Raydo vs host JVM) ===")
 print(f"{'program':<14} {'runtime':<12} {'p50 ms':>12} {'p95 ms':>12} {'peak RSS KiB':>13} {'M insns/s':>10}")
 for row in cpu:
     for entry in row["runtimes"]:
@@ -186,6 +186,6 @@ print()
 print(f"bench-vm: wrote {path}")
 print("bench-vm: NOTE: comparison target is the HOST JVM (OpenJDK 17), not Android ART;")
 print("bench-vm:       these numbers are not Android-verified.")
-# Scratch cleanup (ADR-0018): target/tmp/acos-bench is transient build output.
+# Scratch cleanup (ADR-0018): target/tmp/raydo-bench is transient build output.
 shutil.rmtree(tmp, ignore_errors=True)
 PY

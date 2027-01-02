@@ -1,0 +1,36 @@
+version: 1
+name: split-lab-dir
+description: >-
+  Run an unambiguous folder of split APKs (base + res + x86_64 + feature) and
+  verify full resource, JNI, and feature-Activity execution.
+app: fixtures/build/apps/split-lab/dir
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+animations: off
+expectation: pass
+budgets:
+  memory_mib: 1536
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.splitlab/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {id: status_jni}
+      timeout_ms: 15000
+  - assert_text:
+      selector: {id: status_jni}
+      text: {exact: "jni=JNI_OK_X86_64"}
+  - tap:
+      selector: {id: open_feature}
+  - wait_for:
+      selector: {text: {contains: "FEATURE_ACTIVITY_OK"}}
+      timeout_ms: 15000
+  - assert_no_crash: {}

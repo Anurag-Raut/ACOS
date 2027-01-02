@@ -1,0 +1,84 @@
+# CAMERAX2: CameraX VideoCapture recording on real ART against hw.camera.
+#
+# Binds ProcessCameraProvider with a VideoCapture<Recorder> use case, starts a
+# file recording, injects a scripted frame via `service_ctl set_frame` during
+# the recording, finalizes the MP4, and decodes it with MediaExtractor +
+# MediaCodec to verify metadata, sampled first/last frame colours, and that
+# the decoded content changed.
+version: 1
+name: camerax-video-record
+description: >-
+  CameraX VideoCapture records an MP4 on ART, injects a scripted frame during
+  capture, and decodes the recorded file to verify size, duration, frame count,
+  rotation, sampled pixels, and content change.
+app: fixtures/build/apps/camerax-probe.apk
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+capabilities:
+  - ui.offscreen
+  - ui.text
+  - input
+services:
+  - id: system.permissions
+    profile: real
+  - id: hw.camera
+    profile: scripted
+expectation: pass
+budgets:
+  memory_mib: 640
+  wall_ms: 180000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.cameraxprobe/.MainActivity
+      clear_state: true
+  - wait_for:
+      selector: {text: {contains: "READY feat_cam=true feat_any=true"}}
+      timeout_ms: 20000
+
+  - service_ctl:
+      module: system.permissions
+      op: grant
+      args: {permission: "android.permission.CAMERA"}
+      expect:
+        ok: true
+
+  - tap:
+      selector: {text: {exact: "Record"}}
+  - wait_for:
+      selector: {text: {contains: "RECORD start"}}
+      timeout_ms: 30000
+
+  - service_ctl:
+      module: hw.camera
+      op: set_frame
+      args: {path: "fixtures/build/camera/test-frame.png"}
+      expect:
+        ok: true
+        op: set_frame
+        value:
+          source: image
+          width: 640
+          height: 480
+          crc32_yuv: "0xb106af65"
+
+  - wait_for:
+      selector: {text: {contains: "RECORD done"}}
+      timeout_ms: 30000
+  - assert_text:
+      selector: {id: status}
+      text: {contains: "RECORD finalize err=0"}
+  - assert_log:
+      tag: cameraxprobe
+      patterns:
+        - '^RECORD bound$'
+        - '^RECORD start$'
+        - '^RECORD finalize err=0 bytes=[1-9][0-9]+ cause=none$'
+        - '^VIDEO label=record w=1024 h=2048 dur_ms=2[0-9]{3} frames=[1-9][0-9]+ rot=0 color=19 first=#[0-9a-f]{6},#[0-9a-f]{6},#[0-9a-f]{6},#[0-9a-f]{6},#[0-9a-f]{6} last=#[0-9a-f]{6},#[0-9a-f]{6},#[0-9a-f]{6},#[0-9a-f]{6},#[0-9a-f]{6} diff_max=[0-9]+ diff_mean=[0-9.]+ changed=true match=true mm=1024x2048 span_ms=[0-9]+$'
+        - '^RECORD done bytes=[1-9][0-9]+$'
+      timeout_ms: 10000
+  - assert_no_crash: {}

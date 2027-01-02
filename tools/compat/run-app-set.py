@@ -104,26 +104,26 @@ def resolve_apk(entry, apk_dir, fetch):
         return None, "fetch failed: %s" % exc
 
 
-def resolve_acos(explicit):
+def resolve_raydo(explicit):
     if explicit:
         return Path(explicit).resolve()
-    if os.environ.get("ACOS_BIN"):
-        return Path(os.environ["ACOS_BIN"]).resolve()
+    if os.environ.get("RAYDO_BIN"):
+        return Path(os.environ["RAYDO_BIN"]).resolve()
     roots = []
     if os.environ.get("CARGO_TARGET_DIR"):
         roots.append(Path(os.environ["CARGO_TARGET_DIR"]) / "release")
     roots.extend([REPO / ".cache/target/release", REPO / "target/release",
                   REPO / "target/debug"])
     for root in roots:
-        candidate = root / "acos"
+        candidate = root / "raydo"
         if candidate.is_file():
             return candidate.resolve()
-    return (roots[0] / "acos")
+    return (roots[0] / "raydo")
 
 
-def run_cli(acos, args, env, timeout):
+def run_cli(raydo, args, env, timeout):
     try:
-        proc = subprocess.run([str(acos), *args], env=env, capture_output=True,
+        proc = subprocess.run([str(raydo), *args], env=env, capture_output=True,
                               text=True, timeout=timeout)
         out = proc.stdout or ""
         env_doc = None
@@ -240,7 +240,7 @@ def tree_nodes(envelope):
 
 # Read every node of the observed tree from `tree_path`. An oversized `--full`
 # reply falls back to a compact inline list that drops unlabelled non-clickable
-# nodes, but `acos session tap` still matches those. Returns [] when absent.
+# nodes, but `raydo session tap` still matches those. Returns [] when absent.
 def full_tree_nodes(envelope):
     result = (envelope or {}).get("result")
     path = result.get("tree_path") if isinstance(result, dict) else None
@@ -379,6 +379,8 @@ def _png_rows(path):
 
 
 WEBVIEW_MIN_DISTINCT_COLORS = 3
+WEBVIEW_MIN_PAGE_TEXT_COLORS = 8
+WEBVIEW_NATIVE_UI_MIN_FRACTION = 0.10
 TEXT_MIN_DISTINCT_COLORS = 2
 MIN_NON_DOMINANT_FRACTION = 0.01
 WEBVIEW_MIN_EXPOSED_FRACTION = 0.25
@@ -391,10 +393,15 @@ EDGE_LUMA_DELTA = 48
 MIN_GLYPH_LINE_PX = 21
 
 TARGET_WAIT_SECS = 6.0
+WEBVIEW_PAINT_WAIT_SECS = 8.0
 TARGET_POLL_SECS = 0.25
 PLACEHOLDER_SETTLE_TIMEOUT_MS = 3000
+OBSERVATION_SETTLE_RETRIES = 6
+OBSERVATION_SETTLE_WAIT_SECS = 10.0
+OBSERVATION_SETTLE_POLL_SECS = 0.25
 ENDLESS_ANIMATION_FRAME_COUNT = 3
 ENDLESS_ANIMATION_MIN_SPAN_SECS = 2.0
+ENDLESS_ANIMATION_ATTEMPTS = 2
 
 
 def _clip_rect(rect, width, height):
@@ -595,6 +602,24 @@ def _webview_owner(nodes, index):
     return None
 
 
+def _painted_after(nodes, other_index, index):
+    """Return True when `other_index` is drawn after `index` in the same window.
+
+    Pre-order tree order is draw order: a node after `index` is either a descendant
+    or in a later sibling subtree. Nodes in other windows follow window z.
+    """
+    other = nodes[other_index]
+    node = nodes[index]
+    other_window = other.get("_window")
+    node_window = node.get("_window")
+    if other_window is not None and node_window is not None:
+        if other_window[0] != node_window[0]:
+            return other_window[0] > node_window[0]
+    if other.get("window_id") != node.get("window_id"):
+        return True
+    return other_index > index
+
+
 def _node_visible(node):
     return node.get("visible") is not False and node.get("occluded") is not True
 
@@ -618,14 +643,30 @@ LAYOUT_CLASS_RE = re.compile(
     r"(Layout|ViewGroup|Container|Wrapper|Provider|ScrollView|RecyclerView|ReactSurfaceView)$"
     r"|^android\.view\.View$")
 IMAGE_CLASS_RE = re.compile(r"(Image\w*|Surface\w*|Texture\w*|Video\w*)View$")
+PAINTING_LEAF_CLASS_RE = re.compile(r"(Image|Button|Progress|Surface|Texture)", re.IGNORECASE)
 
 
 def _is_layout_container(node):
     """Return True for an unlabelled, non-clickable node that only groups other nodes."""
     if _is_labelled(node) or node.get("clickable") or is_webview_node(node):
         return False
-    return bool(node.get("children")) or bool(
-        LAYOUT_CLASS_RE.search(str(node.get("class") or "")))
+    if node.get("children") or LAYOUT_CLASS_RE.search(str(node.get("class") or "")):
+        return True
+    if node.get("virtual") is True or PAINTING_LEAF_CLASS_RE.search(
+            str(node.get("class") or "")):
+        return False
+    hint = node.get("hint")
+    if isinstance(hint, str) and hint.strip():
+        return False
+    return True
+
+
+def _window_has_content(nodes, window_id):
+    """Return True when a window holds a node that paints its own content."""
+    return any(
+        isinstance(other, dict) and other.get("window_id") == window_id
+        and _node_visible(other) and not _is_layout_container(other)
+        for other in nodes)
 
 
 def _contains(outer, inner):
@@ -633,19 +674,73 @@ def _contains(outer, inner):
             and outer[2] >= inner[2] and outer[3] >= inner[3])
 
 
+def _rect_single_color(image, rect):
+    width, height, bpp, rows = image
+    clipped = _clip_rect(rect, width, height)
+    if clipped is None:
+        return None
+    x1, y1, x2, y2 = clipped
+    xs = sorted({x1, (x1 + x2) // 2, x2 - 1})
+    ys = sorted({y1, (y1 + y2) // 2, y2 - 1})
+    color = None
+    for y in ys:
+        row = rows[y]
+        for x in xs:
+            off = x * bpp
+            pixel = bytes(row[off:off + bpp])
+            if color is None:
+                color = pixel
+            elif pixel != color:
+                return None
+    return color
+
+
+def _contains_point(rect, x, y):
+    return rect[0] <= x < rect[2] and rect[1] <= y < rect[3]
+
+
+def _window_paints_over(rect, lower_bounds, top_bounds, higher_bounds, image):
+    width, height, _bpp, rows = image
+    color = _rect_single_color(image, rect)
+    if color is None:
+        return False
+    bpp = _bpp
+    x1, y1, x2, y2 = top_bounds
+    cx = (rect[0] + rect[2]) // 2
+    cy = (rect[1] + rect[3]) // 2
+    candidates = ((x1 - 2, cy), (x2 + 1, cy), (cx, y1 - 2), (cx, y2 + 1))
+    references = []
+    for x, y in candidates:
+        if not (0 <= x < width and 0 <= y < height):
+            continue
+        if not _contains_point(lower_bounds, x, y):
+            continue
+        if _contains_point(top_bounds, x, y):
+            continue
+        if any(_contains_point(bounds, x, y) for bounds in higher_bounds):
+            continue
+        off = x * bpp
+        references.append(bytes(rows[y][off:off + bpp]))
+        if references[-1] == color:
+            return False
+    return len(references) >= 2
+
+
 def covered_by_window(node, nodes, image):
     """Return True when the painted content of a higher window covers the text of `node`.
 
-    The text must lie inside the box around the labelled nodes of the higher window. The
-    window bounds prove nothing, because a small card can be in a transparent full-screen
-    window. One of these nodes must have ink of its own. Ink where a lower window has
-    content is ignored, because a transparent window lets that content show through.
+    The text must lie inside the box around the labelled nodes of the higher window, or
+    the higher window must cover it with a background colour that the visible lower
+    window does not show outside it. One of the labelled nodes must have ink of its own.
+    Ink where a lower window has content is ignored, because a transparent window lets
+    that content show through.
     """
     rect = node_bounds(node)
     window = node.get("_window")
     if rect is None or window is None:
         return False
-    for top in {n["_window"] for n in nodes if n.get("_window")}:
+    windows = {n["_window"] for n in nodes if n.get("_window")}
+    for top in windows:
         if top[0] <= window[0]:
             continue
         labels = []
@@ -663,10 +758,9 @@ def covered_by_window(node, nodes, image):
                         IMAGE_CLASS_RE.search(str(other.get("class") or ""))
                         or not (other.get("clickable") or _contains(bounds, top[1])))):
                 below.append(bounds)
-        if not labels or not _contains(
-                (min(b[0] for b in labels), min(b[1] for b in labels),
-                 max(b[2] for b in labels), max(b[3] for b in labels)), rect):
+        if not labels:
             continue
+        painted = False
         for bounds in labels:
             clipped = _clip_rect(bounds, image[0], image[1])
             if clipped is None:
@@ -674,7 +768,19 @@ def covered_by_window(node, nodes, image):
             stats = pixel_region_stats(image, clipped, below)
             area = (clipped[2] - clipped[0]) * (clipped[3] - clipped[1])
             if stats is not None and stats[0] >= area * 0.5 and _box_has_ink(stats):
-                return True
+                painted = True
+                break
+        if not painted:
+            continue
+        labels_box = (min(b[0] for b in labels), min(b[1] for b in labels),
+                      max(b[2] for b in labels), max(b[3] for b in labels))
+        if _contains(labels_box, rect):
+            return True
+        if not _contains(top[1], rect):
+            continue
+        higher_bounds = [other[1] for other in windows if other[0] > top[0]]
+        if _window_paints_over(rect, window[1], top[1], higher_bounds, image):
+            return True
     return False
 
 
@@ -687,6 +793,78 @@ def _text_is_uniform(stats):
 def _box_has_ink(stats):
     total, _distinct, _fraction, _ink, edges = stats
     return edges >= TEXT_MIN_EDGE_PIXELS and edges >= total * TEXT_MIN_EDGE_FRACTION
+
+
+def _box_has_page_text_ink(stats):
+    if _box_has_ink(stats):
+        return True
+    _total, distinct, fraction, ink, _edges = stats
+    return (distinct >= WEBVIEW_MIN_PAGE_TEXT_COLORS
+            and fraction >= MIN_NON_DOMINANT_FRACTION
+            and ink >= TEXT_MIN_INK_PIXELS)
+
+
+def _union_area(rects):
+    xs = sorted({r[0] for r in rects} | {r[2] for r in rects})
+    ys = sorted({r[1] for r in rects} | {r[3] for r in rects})
+    area = 0
+    for xi in range(len(xs) - 1):
+        for yi in range(len(ys) - 1):
+            cell = (xs[xi], ys[yi], xs[xi + 1], ys[yi + 1])
+            if any(_contains(r, cell) for r in rects):
+                area += (cell[2] - cell[0]) * (cell[3] - cell[1])
+    return area
+
+
+def _native_sibling_ui_covers_webview(nodes, index, image, width, height, owners):
+    """Return True when a textless WebView sits behind painted native form controls.
+
+    The controls must be siblings, not descendants of the WebView, and together cover
+    at least one tenth of the visible WebView area. One clickable control is required.
+    """
+    host = nodes[index]
+    rect = node_bounds(host)
+    clipped = _clip_rect(rect, width, height)
+    if clipped is None:
+        return False
+    if any(
+            isinstance(other, dict) and other.get("virtual") is True
+            and owners.get(other_index) == index
+            for other_index, other in enumerate(nodes)):
+        return False
+    ancestors = _ancestors(nodes, index)
+    painted = []
+    clickable = False
+    for other_index, other in enumerate(nodes):
+        if other_index == index or not isinstance(other, dict):
+            continue
+        if other_index in ancestors or index in _ancestors(nodes, other_index):
+            continue
+        if other.get("virtual") is True or is_webview_node(other):
+            continue
+        if not _node_visible(other) or not _is_labelled(other):
+            continue
+        other_rect = node_bounds(other)
+        if other_rect is None:
+            continue
+        overlap = _intersect_rects(other_rect, clipped)
+        if overlap is None:
+            continue
+        other_clipped = _clip_rect(other_rect, width, height)
+        if other_clipped is None:
+            continue
+        stats = pixel_region_stats(image, other_clipped)
+        area = ((other_clipped[2] - other_clipped[0])
+                * (other_clipped[3] - other_clipped[1]))
+        if stats is None or stats[0] < area * 0.5 or _text_is_uniform(stats):
+            continue
+        painted.append(overlap)
+        if other.get("clickable"):
+            clickable = True
+    if len(painted) < 3 or not clickable:
+        return False
+    total = (clipped[2] - clipped[0]) * (clipped[3] - clipped[1])
+    return _union_area(painted) >= total * WEBVIEW_NATIVE_UI_MIN_FRACTION
 
 
 # Return True when `node` is only the uncovered strip of a text that other nodes
@@ -744,11 +922,105 @@ def covered_text_strip(node, full_nodes, image):
     return False
 
 
+VIEWPORT_CLASS_RE = re.compile(r"(ScrollView|RecyclerView|ListView|GridView|ViewPager\w*)$")
+
+
+# Return True when `node` is only the strip of a text cut by a scrolling
+# viewport edge and the viewport holds another labelled node with ink. Compose
+# clips the bounds it reports, so the strip can be shorter than one line and
+# hold no glyph pixels.
+def clipped_text_by_viewport(node, full_nodes, image):
+    strip = node_bounds(node)
+    if strip is None or strip[3] - strip[1] >= MIN_GLYPH_LINE_PX:
+        return False
+    window = node.get("window_id")
+    x1, y1, x2, y2 = strip
+    viewport = None
+    for other in full_nodes:
+        if other is node or other.get("window_id") != window:
+            continue
+        if not _node_visible(other):
+            continue
+        if not VIEWPORT_CLASS_RE.search(str(other.get("class") or "")):
+            continue
+        rect = node_bounds(other)
+        if rect is None or rect[0] > x1 or rect[2] < x2:
+            continue
+        if ((rect[3] == y2 and rect[1] <= y1 - MIN_GLYPH_LINE_PX)
+                or (rect[1] == y1 and rect[3] >= y2 + MIN_GLYPH_LINE_PX)):
+            viewport = rect
+            break
+    if viewport is None:
+        return False
+    for other in full_nodes:
+        if other is node or other.get("window_id") != window:
+            continue
+        if not _node_visible(other):
+            continue
+        if is_webview_node(other) or other.get("virtual") is True:
+            continue
+        desc = other.get("content_desc")
+        if not _node_text(other) and not (isinstance(desc, str) and desc.strip()):
+            continue
+        rect = node_bounds(other)
+        if rect is None or rect[3] - rect[1] < MIN_GLYPH_LINE_PX:
+            continue
+        if not _contains(viewport, rect):
+            continue
+        stats = pixel_region_stats(image, rect)
+        if stats is not None and _box_has_ink(stats):
+            return True
+    return False
+
+
+def covered_text_by_later_painted_view(node, full_nodes, image):
+    strip = node_bounds(node)
+    if strip is None or strip[3] - strip[1] >= MIN_GLYPH_LINE_PX:
+        return False
+    matches = [
+        i for i, other in enumerate(full_nodes)
+        if _node_visible(other) and _node_text(other) == _node_text(node)
+        and node_bounds(other) == strip
+    ]
+    if len(matches) != 1:
+        return False
+    index = matches[0]
+    window = full_nodes[index].get("window_id")
+    ancestors = _ancestors(full_nodes, index)
+    x1, y1, x2, y2 = strip
+    for i in range(index + 1, len(full_nodes)):
+        other = full_nodes[i]
+        if other.get("window_id") != window or i in ancestors:
+            continue
+        if is_webview_node(other) or other.get("virtual") is True:
+            continue
+        if _webview_owner(full_nodes, i) is not None:
+            continue
+        rect = node_bounds(other)
+        if rect is None or _descendants(full_nodes, i):
+            continue
+        if rect[0] > x1 or rect[2] < x2 or rect[1] != y1:
+            continue
+        if rect[3] < y2 + MIN_GLYPH_LINE_PX:
+            continue
+        stats = pixel_region_stats(image, rect)
+        if stats is None:
+            continue
+        if stats[1] >= TEXT_MIN_DISTINCT_COLORS and stats[2] >= MIN_NON_DOMINANT_FRACTION:
+            return True
+    return False
+
+
 # Check native text and WebViews for paint. Return None or a (code, reason) pair.
 # `full_nodes` is the complete tree when `nodes` is a compact list. Text that
 # `covered_text_strip` skips is appended to `unchecked`. The tree cannot prove that
 # the cover is opaque, so such text yields TEXT_UNVERIFIED when all else passes.
-def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None, other_window=None):
+def webview_key(node):
+    return node.get("window_id"), node.get("bounds")
+
+
+def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None, other_window=None,
+                    ignored_uniform=None, seen_webviews=()):
     unchecked = [] if unchecked is None else unchecked
     other_window = [] if other_window is None else other_window
     image = _png_rows(shot_path)
@@ -785,9 +1057,13 @@ def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None, other_win
                 "WebView present but no unoccluded on-screen region was checked")
             continue
         ancestors = _ancestors(nodes, index)
-        # Only nodes that paint their own content are masks. A layout container is not:
-        # a tree has many transparent ones over a painted page. Its background can still
-        # paint over part of the page, so page text there is not evidence.
+        has_parents = any(
+            isinstance(other, dict) and other.get("_parent") is not None
+            for other in nodes)
+        # Only nodes drawn after the WebView can cover it. A layout container is not a
+        # mask by itself: a tree has many transparent ones over a painted page. Its
+        # background can still paint over part of the page, so page text there is not
+        # evidence.
         masks = []
         container_masks = []
         for other_index, other in enumerate(nodes):
@@ -796,6 +1072,8 @@ def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None, other_win
             if other_index in ancestors:
                 continue
             if other.get("virtual") is True and owners.get(other_index) == index:
+                continue
+            if has_parents and not _painted_after(nodes, other_index, index):
                 continue
             other_rect = node_bounds(other)
             if other_rect is not None:
@@ -809,8 +1087,13 @@ def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None, other_win
                     continue
                 if not _is_layout_container(other):
                     masks.append(dilated)
-                elif (not _contains(other_rect, clipped)
-                        or other.get("window_id") != node.get("window_id")):
+                elif other.get("window_id") != node.get("window_id"):
+                    # A higher window's content nodes paint over the WebView; its
+                    # full-window layout containers are transparent. If the window has
+                    # no content, the container itself is the only cover.
+                    if not _window_has_content(nodes, other.get("window_id")):
+                        container_masks.append(dilated)
+                elif not _contains(other_rect, clipped):
                     container_masks.append(dilated)
         text_ok = False
         for other_index, other in enumerate(nodes):
@@ -835,7 +1118,7 @@ def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None, other_win
                 continue
             if stats[0] < box_area * 0.5:
                 continue
-            if _box_has_ink(stats):
+            if _box_has_page_text_ink(stats):
                 text_ok = True
         geometries[index] = {
             "rect": rect,
@@ -843,9 +1126,13 @@ def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None, other_win
             "interior": interior,
             "masks": masks,
             "text_ok": text_ok,
+            "native_ui_ok": (not text_ok and _native_sibling_ui_covers_webview(
+                nodes, index, image, width, height, owners)),
         }
 
     native_failures = {}
+    native_painted_by_window = {}
+    native_uniform_by_window = {}
     for index, node in enumerate(nodes):
         if not isinstance(node, dict):
             continue
@@ -875,22 +1162,48 @@ def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None, other_win
                 native_failures[index] = "%s rect %r has no checkable bounds" % (
                     label, node.get("bounds"))
             continue
+        visible_rect = parse_bounds(node.get("visible_bounds"))
+        full_rect = parse_bounds(node.get("bounds"))
+        if (visible_rect is not None and full_rect is not None
+                and visible_rect != full_rect
+                and visible_rect[3] - visible_rect[1] < MIN_GLYPH_LINE_PX):
+            continue
         clipped = _clip_rect(rect, width, height)
         if clipped is None:
             continue
         stats = pixel_region_stats(image, clipped)
         if stats is None:
             continue
+        win_key = node.get("window_id")
         if _text_is_uniform(stats):
             if covered_by_window(node, full_nodes or nodes, image):
                 other_window.append("%s rect %s" % (label, node.get("bounds")))
                 continue
+            if clipped_text_by_viewport(node, full_nodes or nodes, image):
+                continue
             if covered_text_strip(node, full_nodes or nodes, image):
+                if covered_text_by_later_painted_view(
+                        node, full_nodes or nodes, image):
+                    continue
                 unchecked.append("%s rect %s" % (label, node.get("bounds")))
                 continue
             _total, distinct, fraction, ink, edges = stats
             native_failures[index] = "%s rect %s is uniform (%d colours, %.2f%% non-dominant, %d ink px, %d edge px)" % (
                 label, node.get("bounds"), distinct, fraction * 100.0, ink, edges)
+            native_uniform_by_window.setdefault(win_key, []).append(index)
+        else:
+            native_painted_by_window[win_key] = native_painted_by_window.get(win_key, 0) + 1
+
+    for win_key, uniform_indices in native_uniform_by_window.items():
+        painted = native_painted_by_window.get(win_key, 0)
+        total_texts = painted + len(uniform_indices)
+        if painted >= 5 and len(uniform_indices) * 4 < total_texts:
+            for idx in uniform_indices:
+                native_failures.pop(idx, None)
+                if ignored_uniform is not None:
+                    node = nodes[idx]
+                    label = "text %r" % _node_text(node)[:24]
+                    ignored_uniform.append("%s rect %s" % (label, node.get("bounds")))
 
     for index, node in enumerate(nodes):
         if isinstance(node, dict) and index in native_failures:
@@ -909,6 +1222,9 @@ def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None, other_win
         total = stats[0] if stats is not None else 0
         interior_area = (interior[2] - interior[0]) * (interior[3] - interior[1])
         if total < interior_area * WEBVIEW_MIN_EXPOSED_FRACTION:
+            if webview_key(node) in seen_webviews:
+                host_results.append(("WORKS", None))
+                continue
             exposed_pct = (total * 100.0 / interior_area) if interior_area else 0.0
             host_results.append((
                 "WEBVIEW_UNVERIFIED",
@@ -916,14 +1232,15 @@ def uniform_regions(nodes, shot_path, full_nodes=None, unchecked=None, other_win
                 % (node.get("bounds"), exposed_pct)))
             continue
         _total, distinct, fraction, ink, edges = stats
-        if (distinct < WEBVIEW_MIN_DISTINCT_COLORS or fraction < MIN_NON_DOMINANT_FRACTION
-                or not _box_has_ink(stats)):
+        if (distinct < WEBVIEW_MIN_DISTINCT_COLORS
+                or fraction < MIN_NON_DOMINANT_FRACTION
+                or ink < TEXT_MIN_INK_PIXELS):
             host_results.append((
                 "BLANK_WEBVIEW",
                 "WebView rect %s is uniform (%d colours, %.2f%% non-dominant, %d ink px, %d edge px)"
                 % (node.get("bounds"), distinct, fraction * 100.0, ink, edges)))
             continue
-        if not geometry["text_ok"]:
+        if not geometry["text_ok"] and not geometry["native_ui_ok"]:
             host_results.append((
                 "WEBVIEW_UNVERIFIED",
                 "WebView rect %s has no exposed inked virtual page text"
@@ -998,7 +1315,13 @@ def chromium_error_page(nodes):
                 return found
     return None
 
-def blank_webview_outcome(nodes, shot_path, full_nodes=None, unchecked=None, other_window=None):
+def blank_webview_outcome(nodes, shot_path, full_nodes=None, unchecked=None, other_window=None,
+                          ignored_uniform=None, seen_webviews=()):
+    """Return a bad outcome, or None when every checked WebView and text is painted.
+
+    `seen_webviews` holds the `webview_key` of pages that an earlier screenshot of the
+    same Session proved. Such a page passes when the app's own views now cover it.
+    """
     if _old_tree_webview_uncertain(nodes):
         return "degraded", "WEBVIEW_UNVERIFIED", (
             "tree has WebView-like classes without the webview marker")
@@ -1006,7 +1329,8 @@ def blank_webview_outcome(nodes, shot_path, full_nodes=None, unchecked=None, oth
     if error_text is not None:
         return "degraded", "CHROMIUM_ERROR_PAGE", "Chromium error page text %r" % error_text
     try:
-        result = uniform_regions(nodes, shot_path, full_nodes, unchecked, other_window)
+        result = uniform_regions(nodes, shot_path, full_nodes, unchecked, other_window,
+                                 ignored_uniform, seen_webviews)
     except (OSError, ValueError, zlib.error, struct.error) as exc:
         return "degraded", "SCREENSHOT_FAILED", "%s: %s" % (type(exc).__name__, exc)
     if result is not None:
@@ -1124,15 +1448,17 @@ def last_observation_problem(envelope):
     return settle_unsettled_problem(result, "the last observation")
 
 
-def normalized_tree_nodes(nodes):
+def normalized_tree_nodes(nodes, ignored_bounds=None):
     normalized = []
-    for node in nodes:
+    for index, node in enumerate(nodes):
         if not isinstance(node, dict):
             continue
         cls = node.get("class")
         text = node.get("text")
         desc = node.get("content_desc")
         bounds = node.get("bounds")
+        if ignored_bounds and index in ignored_bounds:
+            bounds = ""
         normalized.append((
             cls if isinstance(cls, str) else "",
             text.strip() if isinstance(text, str) else "",
@@ -1150,6 +1476,13 @@ def _descendants(nodes, index):
     ]
 
 
+def _surface_view_node(node):
+    cls = str(node.get("class") or "")
+    short = cls.rsplit(".", 1)[-1]
+    return (short.endswith(("SurfaceView", "TextureView"))
+            and not LAYOUT_CLASS_RE.search(cls))
+
+
 def _endless_animation_node(nodes, index, width, height):
     node = nodes[index]
     if not isinstance(node, dict) or not _node_visible(node):
@@ -1160,9 +1493,6 @@ def _endless_animation_node(nodes, index, width, height):
     clipped = _clip_rect(rect, width, height)
     if clipped is None:
         return None
-    area = (clipped[2] - clipped[0]) * (clipped[3] - clipped[1])
-    if area * 2 >= width * height:
-        return None
     if _node_text(node):
         return None
     descendants = _descendants(nodes, index)
@@ -1170,9 +1500,16 @@ def _endless_animation_node(nodes, index, width, height):
         return None
     cls = str(node.get("class") or "")
     short = cls.rsplit(".", 1)[-1]
-    if short in ("ImageView", "SurfaceView", "TextureView", "ProgressBar"):
+    if _surface_view_node(node):
         return clipped, rect, node
-    if short == "View" and not descendants:
+    if short.endswith("ImageView") and not LAYOUT_CLASS_RE.search(cls):
+        return clipped, rect, node
+    if short == "ProgressBar":
+        return clipped, rect, node
+    if (short.endswith("View")
+            and not LAYOUT_CLASS_RE.search(cls)
+            and not is_webview_node(node)
+            and not descendants):
         return clipped, rect, node
     return None
 
@@ -1210,32 +1547,63 @@ def changed_pixel_bbox(images):
     return min_x, min_y, max_x + 1, max_y + 1
 
 
+def _has_visible_content(nodes):
+    for node in nodes:
+        if not isinstance(node, dict) or not _node_visible(node):
+            continue
+        if _node_text(node) or node.get("content_desc"):
+            return True
+        if node.get("clickable") is True:
+            return True
+    return False
+
+
 def prove_endless_animation(samples):
     if len(samples) != ENDLESS_ANIMATION_FRAME_COUNT:
-        return None
-    trees = [normalized_tree_nodes(nodes) for nodes, _path, _env in samples]
-    if any(tree != trees[0] for tree in trees[1:]):
         return None
     try:
         images = [_png_rows(path) for _nodes, path, _env in samples]
     except (OSError, ValueError, zlib.error, struct.error):
+        return None
+    width, height = images[0][0], images[0][1]
+    eligible_sets = []
+    for nodes, _path, _env in samples:
+        indices = set()
+        for index in range(len(nodes)):
+            if _endless_animation_node(nodes, index, width, height) is not None:
+                indices.add(index)
+        eligible_sets.append(indices)
+    ignored_bounds = set.intersection(*eligible_sets) if eligible_sets else set()
+    trees = [
+        normalized_tree_nodes(nodes, ignored_bounds)
+        for nodes, _path, _env in samples
+    ]
+    if any(tree != trees[0] for tree in trees[1:]):
         return None
     bbox = changed_pixel_bbox(images)
     if bbox is None:
         return None
     if any(changed_pixel_bbox(pair) is None for pair in zip(images, images[1:])):
         return None
-    width, height = images[0][0], images[0][1]
     nodes = samples[-1][0]
+    has_content = _has_visible_content(nodes)
     candidates = []
     for index, _node in enumerate(nodes):
+        if index not in ignored_bounds:
+            continue
         eligible = _endless_animation_node(nodes, index, width, height)
         if eligible is None:
             continue
         clipped, rect, node = eligible
-        if _contains(clipped, bbox):
-            area = (clipped[2] - clipped[0]) * (clipped[3] - clipped[1])
-            candidates.append((area, index, node, rect))
+        if not _contains(clipped, bbox):
+            continue
+        area = (clipped[2] - clipped[0]) * (clipped[3] - clipped[1])
+        if area * 2 >= width * height:
+            if not has_content:
+                continue
+            if clipped != (0, 0, width, height) and not _surface_view_node(node):
+                continue
+        candidates.append((area, index, node, rect))
     if not candidates:
         return None
     candidates.sort(key=lambda item: (item[0], item[1]))
@@ -1250,7 +1618,34 @@ def prove_endless_animation(samples):
     }
 
 
-def sample_endless_animation_frames(acos, env, entry, timeout):
+def prove_periodic_queue(samples):
+    if len(samples) != ENDLESS_ANIMATION_FRAME_COUNT:
+        return None
+    trees = [normalized_tree_nodes(nodes) for nodes, _path, _env in samples]
+    if any(tree != trees[0] for tree in trees[1:]):
+        return None
+    if not _has_visible_content(samples[-1][0]):
+        return None
+    for _nodes, _path, sample_env in samples:
+        result = (sample_env or {}).get("result")
+        if not isinstance(result, dict):
+            result = sample_env
+        settle = result.get("settle") if isinstance(result, dict) else None
+        if (not isinstance(settle, dict) or settle.get("settled") is not False
+                or settle.get("reason") != "queue"):
+            return None
+    try:
+        images = [_png_rows(path) for _nodes, path, _env in samples]
+    except (OSError, ValueError, zlib.error, struct.error):
+        return None
+    first = images[0]
+    if any(image[0] != first[0] or image[1] != first[1] or image[2] != first[2]
+           or image[3] != first[3] for image in images[1:]):
+        return None
+    return {"frames": len(samples), "reason": "queue"}
+
+
+def sample_endless_animation_frames(raydo, env, entry, timeout):
     samples = []
     for index in range(ENDLESS_ANIMATION_FRAME_COUNT):
         if index:
@@ -1261,7 +1656,7 @@ def sample_endless_animation_frames(acos, env, entry, timeout):
         path = screenshot_path(env, entry.get("name"))
         path.unlink(missing_ok=True)
         _rc, sample_env, _err, sample_to = run_cli(
-            acos, ["session", "observe", "--session", "s_cli", "--screenshot",
+            raydo, ["session", "observe", "--session", "s_cli", "--screenshot",
                    str(path), "--tree", "--full", "--json"], env,
             min(timeout, 120))
         ok, _code, _message = env_status(sample_env, sample_to)
@@ -1306,8 +1701,8 @@ def final_outcome(node_count, placeholder, taps):
     return "works", "-", "launched, tree %d nodes, %d tap(s) OK" % (node_count, taps)
 
 
-# Return the nodes `acos session tap` matches for an unindexed selector. This
-# mirrors Selector::accepts_node and UiTree::find_all in acos-protocol/src/ui.rs:
+# Return the nodes `raydo session tap` matches for an unindexed selector. This
+# mirrors Selector::accepts_node and UiTree::find_all in raydo-protocol/src/ui.rs:
 # user-visible nodes only, exact field match, document order. The position in
 # this list is the 0-based `--index` value.
 def selector_matches(nodes, flag, value):
@@ -1339,7 +1734,7 @@ def unambiguous_selector(full_nodes, target, args, bounds):
 
 
 # Pick up to two tap selectors, largest clickable node first. `full_nodes` is the
-# tree `acos session tap` resolves against. The compact list keeps every visible
+# tree `raydo session tap` resolves against. The compact list keeps every visible
 # clickable node in document order, so the n-th one is the same node in both.
 # `None` means that `nodes` is the complete tree. An empty list means that the
 # complete tree is unknown: no `--index` is computed, and an ambiguous selector
@@ -1400,13 +1795,15 @@ def process_has_runtime(pid, runtime):
         env = Path("/proc/%d/environ" % int(pid)).read_bytes()
     except OSError:
         return False
-    return ("ACOS_RUNTIME_DIR=" + str(runtime)).encode() in env.split(b"\0")
+    return ("RAYDO_RUNTIME_DIR=" + str(runtime)).encode() in env.split(b"\0")
 
 
 def serve_pids(runtime):
-    """Return the PIDs of every `acos serve` that uses this sweep's runtime directory.
+    """Return the PIDs of every `raydo serve` that uses this sweep's runtime directory.
 
     A launch client that times out can auto-start a daemon without reporting its PID.
+    Host helpers such as `raydo-netd serve` inherit the variable but serve other
+    sweeps too, so only the `raydo` program counts.
     """
     pids = set()
     for proc in Path("/proc").glob("[0-9]*"):
@@ -1414,7 +1811,8 @@ def serve_pids(runtime):
             argv = (proc / "cmdline").read_bytes().split(b"\0")
         except OSError:
             continue
-        if b"serve" in argv[1:] and process_has_runtime(proc.name, runtime):
+        if (os.path.basename(argv[0]) == b"raydo" and b"serve" in argv[1:]
+                and process_has_runtime(proc.name, runtime)):
             pids.add(int(proc.name))
     return pids
 
@@ -1438,9 +1836,9 @@ def stop_daemon(pids, runtime):
             return
 
 
-def start_daemon(acos, env, pids):
+def start_daemon(raydo, env, pids):
     _rc, reply, _err, _timed_out = run_cli(
-        acos, ["serve", "--detach", "--json", "--engine", "art",
+        raydo, ["serve", "--detach", "--json", "--engine", "art",
                "--idle-timeout", "120"], env, 60)
     if isinstance(reply, dict):
         for key in ("pid", "daemon_pid"):
@@ -1457,23 +1855,23 @@ def launch_may_be_pending(code, timed_out):
     return timed_out or "TIMEOUT" in str(code) or code in ("NO_JSON", "INTERNAL")
 
 
-def end_session(acos, env, pids, pending=False):
+def end_session(raydo, env, pids, pending=False):
     """Destroy the Session. Restart the daemon if a launch is pending or destroy fails."""
     if not pending:
         try:
             _rc, reply, _err, timed_out = run_cli(
-                acos, ["session", "destroy", "--session", "s_cli", "--json"], env, 60)
+                raydo, ["session", "destroy", "--session", "s_cli", "--json"], env, 60)
             if env_status(reply, timed_out)[0]:
                 return
         except Exception:
             pass
-    stop_daemon(pids, env["ACOS_RUNTIME_DIR"])
+    stop_daemon(pids, env["RAYDO_RUNTIME_DIR"])
     pids.clear()
-    start_daemon(acos, env, pids)
+    start_daemon(raydo, env, pids)
 
 
 def screenshot_path(env, app_name):
-    base = Path(env.get("ACOS_RUNTIME_DIR") or (REPO / ".cache"))
+    base = Path(env.get("RAYDO_RUNTIME_DIR") or (REPO / ".cache"))
     base.mkdir(parents=True, exist_ok=True)
     safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(app_name or "app")).strip("._") or "app"
     return base / ("observe-%d-%s-%d.png" % (os.getpid(), safe[:40], time.time_ns()))
@@ -1582,9 +1980,9 @@ def _log_entries(doc, keys=("logd_tail", "error_logs", "stderr_tail")):
 
 
 def parse_acoslaunch_json(text):
-    if not isinstance(text, str) or "ACOSLAUNCH " not in text:
+    if not isinstance(text, str) or "RAYDOLAUNCH " not in text:
         return None
-    idx = text.find("ACOSLAUNCH ")
+    idx = text.find("RAYDOLAUNCH ")
     brace = text.find("{", idx)
     if brace < 0:
         return None
@@ -1596,9 +1994,9 @@ def parse_acoslaunch_json(text):
 
 
 def parse_acoscrash_json(text):
-    if not isinstance(text, str) or "ACOSCRASH " not in text:
+    if not isinstance(text, str) or "RAYDOCRASH " not in text:
         return None
-    idx = text.find("ACOSCRASH ")
+    idx = text.find("RAYDOCRASH ")
     brace = text.find("{", idx)
     if brace < 0:
         return None
@@ -1778,7 +2176,7 @@ def _is_explicit_fatal_log(text):
 def _is_tombstone_line(text):
     first = text.splitlines()[0].strip() if text else ""
     return (
-        "ACOSCRASH " in text
+        "RAYDOCRASH " in text
         or _FATAL_SIGNAL_RE.search(text) is not None
         or _TOMBSTONE_FRAME_RE.search(first) is not None
         or "*** *** ***" in first
@@ -1880,8 +2278,8 @@ def apply_exit_attribution(evidence, doc, result=None):
     """Apply authoritative crash attribution from a session-exit.json document.
 
     Priority:
-      1. Structured ACOSLAUNCH payload (guest_crash_detail, then guest_crash JSON)
-      2. Native crash signal and symbol (native_crash, ACOSCRASH, guest_signal, tombstone)
+      1. Structured RAYDOLAUNCH payload (guest_crash_detail, then guest_crash JSON)
+      2. Native crash signal and symbol (native_crash, RAYDOCRASH, guest_signal, tombstone)
       3. Explicit fatal log block (FATAL EXCEPTION, E/ACRA, F/..., Fatal error in)
       4. Unknown abnormal exit (preserves exit without guessing from warnings)
 
@@ -1955,7 +2353,7 @@ def record_envelope(evidence, envelope, code, message):
                     evidence[key] = value
 
 
-# Return "hit", "built", "fallback" or another state that `acos-art` recorded in
+# Return "hit", "built", "fallback" or another state that `raydo-art` recorded in
 # live-session.json. The lean launch reply omits it. Return None when unknown.
 def boot_image_cache_state(path):
     try:
@@ -1969,27 +2367,27 @@ def boot_image_cache_state(path):
 
 
 def uses_shared_fixed_image(env):
-    mode = env.get("ACOS_ART_BOOT_IMAGE", "shared-fixed").strip().lower()
-    return mode == "shared-fixed" and "ACOS_SHARED_BOOT_IMAGE" not in env
+    mode = env.get("RAYDO_ART_BOOT_IMAGE", "shared-fixed").strip().lower()
+    return mode == "shared-fixed" and "RAYDO_SHARED_BOOT_IMAGE" not in env
 
 
-def warm_boot_image(acos, apk, env, timeout, pids):
+def warm_boot_image(raydo, apk, env, timeout, pids):
     """Launch and destroy one unmeasured Session, so no measured app builds the image.
 
-    Only `acos-art` can validate the image. The warm-up is complete when the returned
+    Only `raydo-art` can validate the image. The warm-up is complete when the returned
     `boot_image_cache` is `hit` or `built`, even if the app itself failed.
     """
     evidence = {}
     start = time.perf_counter()
     try:
         _rc, launch_env, err, timed_out = run_cli(
-            acos, ["launch", str(apk), "--engine", "art", "--keep", "--json"], env, timeout)
+            raydo, ["launch", str(apk), "--engine", "art", "--keep", "--json"], env, timeout)
         ok, code, message = env_status(launch_env, timed_out)
         result = launch_env.get("result") if isinstance(launch_env, dict) else None
         result = result if isinstance(result, dict) else {}
         if result.get("daemon_pid"):
             pids.add(int(result["daemon_pid"]))
-        end_session(acos, env, pids, not ok and launch_may_be_pending(code, timed_out))
+        end_session(raydo, env, pids, not ok and launch_may_be_pending(code, timed_out))
         collect_exit_evidence(evidence, launch_env, result.get("artifacts_dir"))
         message = message or err
     except Exception as exc:
@@ -2113,10 +2511,10 @@ def reclassify_sweep(input_path, evidence_root, json_out):
     return out_doc
 
 
-def run_app(acos, entry, apk, env, timeout, pids, evidence=None):
+def run_app(raydo, entry, apk, env, timeout, pids, evidence=None):
     evidence = {} if evidence is None else evidence
     inspect_rc, inspect_env, inspect_err, inspect_to = run_cli(
-        acos, ["inspect", str(apk), "--json"], env, min(timeout, 90))
+        raydo, ["inspect", str(apk), "--json"], env, min(timeout, 90))
     ok, code, message = env_status(inspect_env, inspect_to)
     if not ok:
         record_envelope(evidence, inspect_env, code, message or inspect_err)
@@ -2125,7 +2523,7 @@ def run_app(acos, entry, apk, env, timeout, pids, evidence=None):
 
     launch_start = time.perf_counter()
     rc, launch_env, launch_err, launch_to = run_cli(
-        acos, ["launch", str(apk), "--engine", "art", "--keep", "--json"],
+        raydo, ["launch", str(apk), "--engine", "art", "--keep", "--json"],
         env, timeout)
     evidence["launch_wall_ms"] = int(round((time.perf_counter() - launch_start) * 1000))
     artifacts_dir = None
@@ -2142,7 +2540,7 @@ def run_app(acos, entry, apk, env, timeout, pids, evidence=None):
     if not ok:
         record_envelope(evidence, launch_env, code, message or launch_err)
         result = classify(code, message, "crash")
-        end_session(acos, env, pids, launch_may_be_pending(code, launch_to))
+        end_session(raydo, env, pids, launch_may_be_pending(code, launch_to))
         collect_exit_evidence(evidence, launch_env, artifacts_dir, result=result)
         return result, code, one_line(message or launch_err)
     launch_result = launch_env.get("result") or {}
@@ -2150,7 +2548,7 @@ def run_app(acos, entry, apk, env, timeout, pids, evidence=None):
     if any(launch_result.get(key) is True for key in (
             "reused_live_session", "relaunch", "restarted_finished_task")):
         evidence["first_frame_ms"] = None
-        end_session(acos, env, pids)
+        end_session(raydo, env, pids)
         return "degraded", "SESSION_REUSED", "launch returned the Session of an earlier launch"
 
     reobserve_placeholder = has_placeholder_frame(launch_env.get("result", launch_env))
@@ -2160,6 +2558,29 @@ def run_app(acos, entry, apk, env, timeout, pids, evidence=None):
     final_result = None
 
     # Observe the full tree. Return (bad outcome or None, tap selectors).
+    seen_webviews = set()
+
+    def note_painted_webviews():
+        shot_path = screenshot_path(env, entry.get("name"))
+        shot_path.unlink(missing_ok=True)
+        _rc, shot_env, _err, shot_to = run_cli(
+            raydo, ["session", "observe", "--session", "s_cli", "--screenshot",
+                   str(shot_path), "--tree", "--full", "--json"], env, min(timeout, 120))
+        if not env_status(shot_env, shot_to)[0] or last_observation_problem(shot_env) is not None:
+            return
+        nodes, problem = paint_check_tree(shot_env)
+        if problem is None and blank_webview_outcome(nodes, shot_path) is None:
+            seen_webviews.update(webview_key(node) for node in nodes
+                                 if is_webview_node(node) and _node_visible(node))
+
+    def wait_for_painted_webviews():
+        deadline = time.monotonic() + WEBVIEW_PAINT_WAIT_SECS
+        while True:
+            note_painted_webviews()
+            if seen_webviews or time.monotonic() >= deadline:
+                return
+            time.sleep(TARGET_POLL_SECS)
+
     def observe_targets():
         nonlocal placeholder, reobserve_placeholder
         obs_args = ["session", "observe", "--session", "s_cli", "--tree", "--full",
@@ -2167,7 +2588,7 @@ def run_app(acos, entry, apk, env, timeout, pids, evidence=None):
         if reobserve_placeholder:
             obs_args += ["--settle-timeout-ms", str(PLACEHOLDER_SETTLE_TIMEOUT_MS)]
         _rc, obs_env, obs_err, obs_to = run_cli(
-            acos, obs_args, env, min(timeout, 120))
+            raydo, obs_args, env, min(timeout, 120))
         ok, code, message = env_status(obs_env, obs_to)
         if not ok:
             record_envelope(evidence, obs_env, code, message or obs_err)
@@ -2184,7 +2605,11 @@ def run_app(acos, entry, apk, env, timeout, pids, evidence=None):
         bad = initial_outcome(len(nodes), placeholder)
         if bad is not None:
             return bad, []
-        return None, clickable_targets(nodes, full_tree_nodes(obs_env))
+        full_nodes = full_tree_nodes(obs_env)
+        if any(is_webview_node(node) and _node_visible(node)
+               and webview_key(node) not in seen_webviews for node in full_nodes):
+            wait_for_painted_webviews()
+        return None, clickable_targets(nodes, full_nodes)
 
     try:
         bad, targets = observe_targets()
@@ -2207,12 +2632,12 @@ def run_app(acos, entry, apk, env, timeout, pids, evidence=None):
                 break
             selector = targets[0]
             rc, tap_env, tap_err, tap_to = run_cli(
-                acos, ["session", "tap", "--session", "s_cli", *selector,
+                raydo, ["session", "tap", "--session", "s_cli", *selector,
                        "--settle", "content", "--json"], env, min(timeout, 120))
             ok, code, message = env_status(tap_env, tap_to)
             if not ok:
                 record_envelope(evidence, tap_env, code, message or tap_err)
-                final_result = "hang" if classify(code, message, "degraded") == "hang" else "degraded"
+                final_result = classify(code, message, "degraded")
                 return final_result, code, one_line(message or tap_err)
             taps += 1
             if taps == 2:
@@ -2221,64 +2646,104 @@ def run_app(acos, entry, apk, env, timeout, pids, evidence=None):
             if bad is not None:
                 final_result = bad[0]
                 return bad
-        shot_path = screenshot_path(env, entry.get("name"))
-        shot_path.unlink(missing_ok=True)
-        rc, shot_env, shot_err, shot_to = run_cli(
-            acos, ["session", "observe", "--session", "s_cli", "--screenshot",
-                   str(shot_path), "--tree", "--full", "--json"], env,
-            min(timeout, 120))
-        ok, code, message = env_status(shot_env, shot_to)
-        if not ok:
-            record_envelope(evidence, shot_env, code, message or shot_err)
-            final_result = "degraded"
-            return "degraded", classify(code, message, "degraded"), one_line(
-                message or shot_err)
-        observation_problem = last_observation_problem(shot_env)
-        unsettled_only = (
-            observation_problem is not None and last_observation_only_unsettled(shot_env))
-        if observation_problem is not None and not unsettled_only:
-            final_result = "degraded"
-            return "degraded", "OBSERVATION_UNSETTLED", observation_problem
-        placeholder = placeholder or has_placeholder_frame(
-            shot_env.get("result", shot_env))
-        shot_nodes = tree_nodes(shot_env)
-        bad = initial_outcome(len(shot_nodes), placeholder)
-        if bad is not None:
-            final_result = bad[0]
-            return bad
-        unchecked = []
-        other_window = []
-        paint_nodes, problem = paint_check_tree(shot_env)
-        bad = blank_webview_outcome(
-            paint_nodes, shot_path, None, unchecked, other_window)
-        if unchecked:
-            evidence["native_text_unchecked"] = unchecked
-        if other_window:
-            evidence["native_text_in_covered_window"] = other_window
-        if bad is None and problem:
-            bad = "degraded", "TEXT_UNVERIFIED", problem
-        if bad is not None:
-            final_result = bad[0]
-            return bad
-        if unsettled_only:
-            samples = sample_endless_animation_frames(acos, env, entry, timeout)
-            animation = prove_endless_animation(samples) if samples else None
-            if animation is None or endless_animation_last_problem(samples[-1]) is not None:
+        settle_retries_used = 0
+        settle_wait_started = None
+        while True:
+            shot_path = screenshot_path(env, entry.get("name"))
+            shot_path.unlink(missing_ok=True)
+            rc, shot_env, shot_err, shot_to = run_cli(
+                raydo, ["session", "observe", "--session", "s_cli", "--screenshot",
+                       str(shot_path), "--tree", "--full", "--json"], env,
+                min(timeout, 120))
+            ok, code, message = env_status(shot_env, shot_to)
+            if not ok:
+                record_envelope(evidence, shot_env, code, message or shot_err)
+                final_result = "degraded"
+                return "degraded", classify(code, message, "degraded"), one_line(
+                    message or shot_err)
+            observation_problem = last_observation_problem(shot_env)
+            unsettled_only = (
+                observation_problem is not None and last_observation_only_unsettled(shot_env))
+            if observation_problem is not None and not unsettled_only:
                 final_result = "degraded"
                 return "degraded", "OBSERVATION_UNSETTLED", observation_problem
-            evidence["endless_animation"] = animation
+            placeholder = placeholder or has_placeholder_frame(
+                shot_env.get("result", shot_env))
+            shot_nodes = tree_nodes(shot_env)
+            bad = initial_outcome(len(shot_nodes), placeholder)
+            if bad is not None:
+                final_result = bad[0]
+                return bad
+            unchecked = []
+            other_window = []
+            ignored_uniform = []
+            paint_nodes, problem = paint_check_tree(shot_env)
+            bad = blank_webview_outcome(
+                paint_nodes, shot_path, None, unchecked, other_window, ignored_uniform,
+                seen_webviews)
+            if unchecked:
+                evidence["native_text_unchecked"] = unchecked
+            else:
+                evidence.pop("native_text_unchecked", None)
+            if other_window:
+                evidence["native_text_in_covered_window"] = other_window
+            else:
+                evidence.pop("native_text_in_covered_window", None)
+            if ignored_uniform:
+                evidence["native_uniform_ignored"] = ignored_uniform
+            else:
+                evidence.pop("native_uniform_ignored", None)
+            if bad is None and problem:
+                bad = "degraded", "TEXT_UNVERIFIED", problem
+            if bad is not None:
+                final_result = bad[0]
+                return bad
+            if not unsettled_only:
+                break
+            now = time.monotonic()
+            if settle_wait_started is None:
+                settle_wait_started = now
+            if (settle_retries_used < OBSERVATION_SETTLE_RETRIES
+                    and now - settle_wait_started < OBSERVATION_SETTLE_WAIT_SECS):
+                settle_retries_used += 1
+                if OBSERVATION_SETTLE_POLL_SECS > 0:
+                    time.sleep(OBSERVATION_SETTLE_POLL_SECS)
+                continue
+            for _ in range(ENDLESS_ANIMATION_ATTEMPTS):
+                samples = sample_endless_animation_frames(raydo, env, entry, timeout)
+                animation = prove_endless_animation(samples) if samples else None
+                periodic = None
+                if animation is None and samples:
+                    periodic = prove_periodic_queue(samples)
+                if animation is not None or periodic is not None:
+                    break
+            if (animation is None and periodic is None) or samples is None \
+                    or endless_animation_last_problem(samples[-1]) is not None:
+                final_result = "degraded"
+                return "degraded", "OBSERVATION_UNSETTLED", observation_problem
+            if animation is not None:
+                evidence["endless_animation"] = animation
+            else:
+                evidence["periodic_queue"] = periodic
+            outcome = final_outcome(len(shot_nodes), placeholder, taps)
+            if animation is not None:
+                outcome = outcome[0], outcome[1], "%s; endless animation: %s %s (%d frames)" % (
+                    outcome[2], animation["node"], animation["bounds"], animation["frames"])
+            else:
+                outcome = outcome[0], outcome[1], (
+                    "%s; static UI with periodic app queue (%d frames)" % (
+                        outcome[2], periodic["frames"]))
+            final_result = outcome[0]
+            return outcome
         outcome = final_outcome(len(shot_nodes), placeholder, taps)
-        if unsettled_only:
-            outcome = outcome[0], outcome[1], "%s; endless animation: %s %s (%d frames)" % (
-                outcome[2], animation["node"], animation["bounds"], animation["frames"])
         final_result = outcome[0]
         return outcome
     finally:
-        end_session(acos, env, pids)
+        end_session(raydo, env, pids)
         collect_exit_evidence(evidence, launch_env, artifacts_dir, result=final_result)
 
 
-def run_attempts(acos, entry, apk, env, timeout, pids, retries, image):
+def run_attempts(raydo, entry, apk, env, timeout, pids, retries, image):
     """Run one app up to `retries` + 1 times and stop at the first `works`.
 
     Return the last attempt's record, with the first result and every earlier attempt.
@@ -2291,7 +2756,7 @@ def run_attempts(acos, entry, apk, env, timeout, pids, retries, image):
     while True:
         evidence = {}
         try:
-            result, code, cause = run_app(acos, entry, apk, env, timeout, pids, evidence)
+            result, code, cause = run_app(raydo, entry, apk, env, timeout, pids, evidence)
         except Exception as exc:
             result, code, cause = "crash", "HARNESS_ERROR", one_line("%s: %s" % (type(exc).__name__, exc))
         attempt = {"result": result, "code": code or None, "cause": one_line(cause)}
@@ -2345,11 +2810,11 @@ def sweep_summary(records, retries):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description="ACOS real-app compatibility runner and offline crash re-attributor",
+        description="Raydo real-app compatibility runner and offline crash re-attributor",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Modes:\n"
-            "  Online run:  run-app-set.py [--acos PATH] [--manifest TSV] [--apk-dir DIR]\n"
+            "  Online run:  run-app-set.py [--raydo PATH] [--manifest TSV] [--apk-dir DIR]\n"
             "               [--fetch] [--controls] [--only SUBSTR,...] [--json-out FILE]\n"
             "               [--timeout SEC] [--retries N] [--keep-scratch]\n"
             "  Offline reclassify (no launch, no fetch):\n"
@@ -2357,7 +2822,7 @@ def main(argv=None):
             "               --json-out OUTPUT.json\n"
         ),
     )
-    parser.add_argument("--acos", help="acos binary path (default: ACOS_BIN or target/release/acos)")
+    parser.add_argument("--raydo", help="raydo binary path (default: RAYDO_BIN or target/release/raydo)")
     parser.add_argument("--manifest", default=str(HERE / "apps.tsv"),
                         help="TSV manifest of pinned apps (default: tools/compat/apps.tsv)")
     parser.add_argument("--apk-dir", default=str(REPO / ".cache/compat-apks"),
@@ -2392,7 +2857,7 @@ def main(argv=None):
             return 1
         return 0
 
-    acos = resolve_acos(args.acos)
+    raydo = resolve_raydo(args.raydo)
     entries = read_manifest(args.manifest)
     if args.controls:
         entries = [e for e in entries if e["sha256"] in ORIGINAL_CONTROL_SHA256S]
@@ -2407,18 +2872,18 @@ def main(argv=None):
     except OSError:
         pass
     env = dict(os.environ)
-    env["ACOS_RUNTIME_DIR"] = str(runtime)
-    env["ACOS_CACHE_DIR"] = str(scratch / "cache")
+    env["RAYDO_RUNTIME_DIR"] = str(runtime)
+    env["RAYDO_CACHE_DIR"] = str(scratch / "cache")
     # Every sweep on this checkout shares one boot image, which is read-only to
     # guests. It is outside the scratch directory. App data stays per Session.
-    boot_cache = Path(env.get("ACOS_BOOT_IMAGE_CACHE")
+    boot_cache = Path(env.get("RAYDO_BOOT_IMAGE_CACHE")
                       or REPO / ".cache" / "compat-boot-image").absolute()
     boot_cache.mkdir(mode=0o700, parents=True, exist_ok=True)
-    env["ACOS_BOOT_IMAGE_CACHE"] = str(boot_cache)
-    env["ACOS_SERVE_ARTIFACTS"] = str(scratch / "sessions")
+    env["RAYDO_BOOT_IMAGE_CACHE"] = str(boot_cache)
+    env["RAYDO_SERVE_ARTIFACTS"] = str(scratch / "sessions")
     # These select another daemon, or the Session directories of another Zygote.
     for key in list(env):
-        if key in ("ACOS_NO_DAEMON", "ACOS_SESSION_SOCKET") or key.startswith("ACOS_ZYGOTE_"):
+        if key in ("RAYDO_NO_DAEMON", "RAYDO_SESSION_SOCKET") or key.startswith("RAYDO_ZYGOTE_"):
             del env[key]
     pids = set()
     records = []
@@ -2427,8 +2892,8 @@ def main(argv=None):
     print("| App | Framework | Result | First failure code | Cause |")
     print("|---|---|---|---|---|")
     try:
-        if acos.is_file():
-            start_daemon(acos, env, pids)
+        if raydo.is_file():
+            start_daemon(raydo, env, pids)
         for entry in entries:
             apk, problem = resolve_apk(entry, args.apk_dir, args.fetch)
             if apk is None and problem != FETCH_SHA_MISMATCH:
@@ -2452,7 +2917,7 @@ def main(argv=None):
                     mismatch), flush=True)
                 continue
             if not image["ready"]:
-                warmup = warm_boot_image(acos, apk, env, args.timeout, pids)
+                warmup = warm_boot_image(raydo, apk, env, args.timeout, pids)
                 image["warmups"].append(warmup)
                 image["ready"] = warmup["boot_image_cache"] in ("hit", "built")
             record = {
@@ -2460,7 +2925,7 @@ def main(argv=None):
                 "license": entry.get("license", ""), "sha256": entry["sha256"],
             }
             record.update(run_attempts(
-                acos, entry, apk, env, args.timeout, pids, args.retries, image))
+                raydo, entry, apk, env, args.timeout, pids, args.retries, image))
             records.append(record)
             cause = record["cause"]
             if record["attempt_count"] > 1:

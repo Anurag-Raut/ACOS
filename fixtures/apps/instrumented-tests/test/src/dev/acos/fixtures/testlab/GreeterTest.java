@@ -10,12 +10,20 @@ import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 
-/** Plain JUnit tests: two pass, one is ignored, one does not apply. */
+/** Plain JUnit tests: three pass, one is ignored, one does not apply. */
 @RunWith(AndroidJUnit4.class)
 public final class GreeterTest {
     @Test
     public void greetsByName() {
         assertEquals("Hello, Ada", Greeter.greet(" Ada "));
+    }
+
+    @Test
+    public void nativeLibraryMatchesAppAbi() {
+        Context target = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        String dir = target.getApplicationInfo().nativeLibraryDir;
+        String expected = dir != null && dir.contains("arm64") ? "aarch64" : "x86_64";
+        assertEquals(expected, Greeter.nativeArch());
     }
 
     @Test

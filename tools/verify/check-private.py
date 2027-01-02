@@ -12,7 +12,7 @@ can read them for private data. Approve one in tools/verify/layout-allow.txt.
 
 The private names are not in the repository: that would publish them. Put one
 name per line (case-insensitive, `#` starts a comment) in the first of
-  $ACOS_PRIVATE_NAMES, ~/.config/acos/private-names.txt,
+  $RAYDO_PRIVATE_NAMES, ~/.config/acos/private-names.txt,
   <main checkout>/.cache/private-names.txt
 Without that file the name check does not run, and the script says so.
 """
@@ -38,7 +38,8 @@ def git(*args, stdin=None):
 def load_names():
     main_root = os.path.dirname(git("rev-parse", "--path-format=absolute", "--git-common-dir").decode().strip())
     for path in (
-        os.environ.get("ACOS_PRIVATE_NAMES"),
+        os.environ.get("RAYDO_PRIVATE_NAMES"),
+        os.path.expanduser("~/.config/raydo/private-names.txt"),
         os.path.expanduser("~/.config/acos/private-names.txt"),
         os.path.join(main_root, ".cache/private-names.txt"),
     ):
@@ -131,7 +132,7 @@ def check_staged():
     if os.path.isfile("tools/verify/layout-allow.txt"):
         with open("tools/verify/layout-allow.txt") as f:
             allowed = [g.strip() for g in f if g.strip() and not g.startswith("#")]
-    for row in git("diff", "--cached", "--numstat", "--no-renames", "--diff-filter=AM", "-z").split(b"\0"):
+    for row in git("diff", "--cached", "--numstat", "-M100%", "--diff-filter=AM", "-z").split(b"\0"):
         if row.startswith(b"-\t-\t"):
             path = row[4:].decode("utf8", "replace")
             scan_path(row[4:])

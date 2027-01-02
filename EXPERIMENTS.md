@@ -1,6 +1,6 @@
-# ACOS — Experiment log
+# Raydo — Experiment log
 
-Everything ACOS tries, what happened, what was learned, and the conclusion.
+Everything Raydo tries, what happened, what was learned, and the conclusion.
 Failures, wrong early readings, false passes and negative findings are recorded
 too — a correction is an entry.
 
@@ -13,7 +13,7 @@ Each entry uses this template:
 ```markdown
 ## E<N>.<M> — <short title> — <MEASURED | READ-ONLY | UNVERIFIED | FAILED | NEGATIVE>
 
-- **Date / commit:** <date> <acos git sha or "no commit">
+- **Date / commit:** <date> <raydo git sha or "no commit">
 - **Question / goal:** ...
 - **Method:** what was read/run, host state, limits
 - **Inputs:** fixture paths + sha256, image/toolchain versions, API/ABI
@@ -42,7 +42,7 @@ subject.
 
 ## E0.1 — Reference inventory of the frozen legacy engine — READ-ONLY
 
-- **Date / commit:** 2026-11-10; no ACOS commit (`~/Projects/acos` has no
+- **Date / commit:** 2026-11-10; no Raydo commit (`~/Projects/acos` has no
   commits yet); subject read at `main` = `d005a0d`.
 - **Question / goal:** reconcile the legacy ACVM engine (`/home/user/Work/
   android-container`) against `docs/handoff/05_OLD_ACVM_REFERENCE.md`, extract
@@ -95,13 +95,13 @@ subject.
   7. The fixture tree is small (4 utility APKs, one uses the public AOSP platform
      test key); no Compose/Flutter/RN/NDK/split fixtures.
 - **Fidelity / evidence:** `docs/reference/ACVM_INVENTORY.md` (full audit, all
-  citations). Read-only; no ACOS measurement.
+  citations). Read-only; no Raydo measurement.
 - **Regression / false pass:** none. No subject was executed.
 - **Conclusion / next:** use the legacy engine as a frozen behavioural/benchmark
   oracle only, subject to explicit authorisation and the RAM guard; carry over
   its agent contract, error taxonomy, frame-freshness contract and measurement
-  discipline. ACOS must not inherit its redroid/privileged-container
-  architecture. Next: land `acos-apk`/`acos-cli` parse-only and `acos-dex`
+  discipline. Raydo must not inherit its redroid/privileged-container
+  architecture. Next: land `raydo-apk`/`raydo-cli` parse-only and `raydo-dex`
   decode, then the first real compiled DEX execution (P1).
 
 ### E0.1a — Negative result: no usable committed app corpus — NEGATIVE
@@ -110,50 +110,50 @@ subject.
   self-authored helper/test APKs plus a build-time overlay; the 23-app P2b corpus
   and all F-Droid APKs are absent. No `.so`/JNI fixture, no Compose/Flutter/RN
   APK, no split-APK fixture is present.
-- **Conclusion:** ACOS cannot start from a reusable licensed corpus; it must
+- **Conclusion:** Raydo cannot start from a reusable licensed corpus; it must
   author its own fixtures (with SDK build tools per ADR-0004) and record licences
   and hashes. Legacy APK numbers are therefore not directly re-runnable as
   fixtures without re-acquisition.
 
 ---
 
-## E1.1 — acos-dex disassembly differential vs the official `dexdump` — MEASURED
+## E1.1 — raydo-dex disassembly differential vs the official `dexdump` — MEASURED
 
 - **Date / commit:** 2026-11-10; `7abfb23` (Wave 1).
 - **Question / goal:** does the Rust DEX decoder produce the same instruction
   stream as the reference tool, so the VM can trust it?
-- **Method:** `crates/acos-dex/tests/diff_dexdump.sh` compares per-method
+- **Method:** `crates/raydo-dex/tests/diff_dexdump.sh` compares per-method
   instruction counts and opcode mnemonic sequences against SDK
   `dexdump -d` (`/home/user/Android/Sdk/build-tools/35.0.0/dexdump`). Re-run with
   the prebuilt example binary because the working tree was mid-edit by a
-  concurrent subagent (`acos-dex` lazy-table edits did not compile at the time).
+  concurrent subagent (`raydo-dex` lazy-table edits did not compile at the time).
 - **Inputs:** `fixtures.dex`, `fixtures_api19.dex`, `fixtures_invokecustom.dex`.
 - **Result:** `files=3 methods=380 instructions=4253 mismatches=0`.
 - **Finding:** the decoder is instruction-exact on the committed fixture corpus.
   (Opcode families `move`/`const`/arith/branch/switch/invoke/fields/arrays/
   checks/new-instance/monitor/try-catch/payloads are all covered.)
 - **Fidelity / evidence:** `static-analysis`; `docs/FINDINGS.md` F-0004;
-  `crates/acos-dex/tests/diff_dexdump.sh`.
+  `crates/raydo-dex/tests/diff_dexdump.sh`.
 - **Regression / false pass:** none; 0 mismatches.
 - **Conclusion / next:** DEX decode is trusted for fixtures. Boot-classpath
-  coverage is env-gated (`ACOS_BOOT_JARS`, `boot_jars.rs`) and pending; the
+  coverage is env-gated (`RAYDO_BOOT_JARS`, `boot_jars.rs`) and pending; the
   working tree must compile again before commit.
 
-## E1.2 — acos-apk manifest/AXML differential vs `aapt2` — MEASURED
+## E1.2 — raydo-apk manifest/AXML differential vs `aapt2` — MEASURED
 
 - **Date / commit:** 2026-11-10; `7abfb23`.
 - **Question / goal:** does the Rust APK/manifest model agree with the SDK?
-- **Method:** `cargo test -p acos-apk --test differential_aapt2` compares the
-  ACOS manifest model against `aapt2 dump badging` and the AXML DOM against
+- **Method:** `cargo test -p raydo-apk --test differential_aapt2` compares the
+  Raydo manifest model against `aapt2 dump badging` and the AXML DOM against
   `aapt2 dump xmltree --file AndroidManifest.xml` over the fixture APKs (and the
   read-only legacy APKs when present).
-- **Inputs:** `crates/acos-apk/tests/data/{hello-views,hello-jni}.apk`.
+- **Inputs:** `crates/raydo-apk/tests/data/{hello-views,hello-jni}.apk`.
 - **Result:** `1 passed; 0 failed` (aapt2 found via SDK path).
 - **Finding:** static APK ingest agrees with the reference tool on the fixtures;
-  `acos inspect --json` emits a correct typed report (package, versionCode/Name,
+  `raydo inspect --json` emits a correct typed report (package, versionCode/Name,
   minSdk 26, targetSdk 34, launcher activity, `classes.dex`).
-- **Fidelity / evidence:** `static-analysis`; `crates/acos-apk/tests/differential_aapt2.rs`;
-  `crates/acos-cli/tests/cli.rs`.
+- **Fidelity / evidence:** `static-analysis`; `crates/raydo-apk/tests/differential_aapt2.rs`;
+  `crates/raydo-cli/tests/cli.rs`.
 - **Regression / false pass:** none.
 - **Conclusion / next:** `resources.arsc` and ABI inventory remain `partial` in
   `COMPATIBILITY.md`; extend the differential before claiming them verified.
@@ -161,7 +161,7 @@ subject.
 ## E1.3 — R-API: real Android framework DEX feasibility spike — READ-ONLY / MEASURED
 
 - **Date / commit:** 2026-11-10; `f3877bf` (research).
-- **Question / goal:** can ACOS execute the *real* Android 14 framework instead
+- **Question / goal:** can Raydo execute the *real* Android 14 framework instead
   of reimplementing it, and how big is the native work-list?
 - **Method:** extracted the boot-classpath jars unprivileged from the installed
   API 34 x86_64 system image (`dd`/`lpunpack`/`debugfs`/APEX ZIP); measured DEX
@@ -190,18 +190,18 @@ subject.
 - **Date / commit:** 2026-11-10; in progress at reading.
 - **Question / goal:** why did every boot-classpath dex fail to parse?
 - **Method:** parse + structural verify of the extracted boot dex with
-  `acos-dex` (`ACOS_BOOT_JARS=… cargo test -p acos-dex --test boot_jars`); inspect
+  `raydo-dex` (`RAYDO_BOOT_JARS=… cargo test -p raydo-dex --test boot_jars`); inspect
   `ParseOptions`/`signature_valid`.
 - **Result:** every boot dex had a stored SHA-1 signature that did not match the
   computed one → `DEX_BAD_SIGNATURE` on the default path. Android does not verify
   the DEX SHA-1 signature at load time (platform hiddenapi tooling rewrites boot
   dex without updating it).
 - **Finding:** rejecting on SHA-1 mismatch is stricter than Android and blocks
-  the real boot classpath. `acos-dex` now enforces **Adler-32** but records and
+  the real boot classpath. `raydo-dex` now enforces **Adler-32** but records and
   accepts the **SHA-1** mismatch by default (`signature_valid=false`), with
   `ParseOptions::STRICT` to enforce it.
-- **Fidelity / evidence:** `crates/acos-dex/src/lib.rs` (`ParseOptions`,
-  `signature_valid`); `crates/acos-dex/tests/boot_jars.rs`
+- **Fidelity / evidence:** `crates/raydo-dex/src/lib.rs` (`ParseOptions`,
+  `signature_valid`); `crates/raydo-dex/tests/boot_jars.rs`
   (`signature_mismatches_accepted`); ADR-0017; `docs/FINDINGS.md` F-0005.
 - **Regression / false pass:** none, but the policy must be explicit in results
   (`signature_valid=false` reported, never hidden).
@@ -222,7 +222,7 @@ real execution artifact (the E2.1 C1 gate), not a plan.*
 - **Question / goal:** execute the real boot-classpath bytecode for the console
   tier and match the ART oracle.
 - **Method:** `tools/verify/diff-dexprogs.sh --corelib real` (normal and
-  `ACOS_GC_STRESS=1`), against `fixtures/expected-art/dexprogs/`.
+  `RAYDO_GC_STRESS=1`), against `fixtures/expected-art/dexprogs/`.
 - **Result:** the original 20-program gate passes byte-identical stdout + exit
   (`results/m1/README.md`); the corpus is now 25 programs, and W25-B records
   `25 pass / 0 fail / 0 unsupported` (`results/vm/OS_NATIVES_AUDIT.md` §3).
@@ -240,8 +240,8 @@ real execution artifact (the E2.1 C1 gate), not a plan.*
 - **Date / commit:** 2026-11-10; `f1b0876` + working tree.
 - **Question / goal:** reach `Application.onCreate`/`Activity.onCreate` on the
   real framework.
-- **Method:** `cargo run -p acos-runtime --example lifecycle_probe` and
-  `cargo test -p acos-runtime --test m2` (gate `#[ignore]`d).
+- **Method:** `cargo run -p raydo-runtime --example lifecycle_probe` and
+  `cargo test -p raydo-runtime --test m2` (gate `#[ignore]`d).
 - **Result:** `ActivityThread` boots, `attachApplication` reaches the Rust ATMS,
   `bindApplication` is delivered, and a real `ClientTransaction` is scheduled
   (`transaction_scheduled=true`); the gate stays red (`app_created=false`,
@@ -251,7 +251,7 @@ real execution artifact (the E2.1 C1 gate), not a plan.*
 - **Finding:** the framework path is real (no faked callbacks); the remaining
   gate is the display reply codec + Activity transaction delivery.
 - **Fidelity / evidence:** `art-reference` target; `results/m2/M2_LOG.md`,
-  `results/m2/boot-release.json`, `crates/acos-runtime/tests/m2.rs`.
+  `results/m2/boot-release.json`, `crates/raydo-runtime/tests/m2.rs`.
 - **Regression / false pass:** the honesty invariant refuses to report a
   delivered transaction unless `ActivityClientRecord.activity` is set.
 - **Conclusion / next:** land the working-tree display parcel + APEX boot
@@ -262,7 +262,7 @@ real execution artifact (the E2.1 C1 gate), not a plan.*
 - **Date / commit:** 2026-11-10; commit `033a7a8` + task changes.
 - **Question / goal:** does a VM snapshot restore into a fresh VM with identical
   behaviour (ADR-0010 gate 2)?
-- **Method:** `cargo test --release -p acos-vm --test snapshot`.
+- **Method:** `cargo test --release -p raydo-vm --test snapshot`.
 - **Result:** 16/16 pass; 23/23 real dexprogs run identically after restore,
   normal and GC-stress; restore p50 13.34 ms real / 222 µs bootstrap; snapshot
   size 6,633 B real / 3,328 B bootstrap.
@@ -281,7 +281,7 @@ real execution artifact (the E2.1 C1 gate), not a plan.*
 - **Date / commit:** 2026-11-10; `23a9d0e`…`9997a6d`.
 - **Question / goal:** measure every metric the harness can support vs the
   legacy ACVM baseline.
-- **Method:** `tools/bench/bench-acos.sh` (`>=20` samples, p50/p95), artifacts under
+- **Method:** `tools/bench/bench-raydo.sh` (`>=20` samples, p50/p95), artifacts under
   `results/bench/`.
 - **Result (from `results/bench/REPORT.md`):** M1 157.6 MiB vs 206.0 MiB
   (`-23.5%`), M2 N=5 43.032 MiB/session vs 78.7 MiB (`-45.3%`), per-session N=1
@@ -291,7 +291,7 @@ real execution artifact (the E2.1 C1 gate), not a plan.*
 - **Fidelity / evidence:** `native-runtime` (not ART-verified);
   `results/bench/REPORT.md`, `run-2026-11-10-201637.json`,
   `results/bench/MEMORY_PROFILE.md`.
-- **Regression / false pass:** gate `tools/bench/bench-acos.sh --check` against
+- **Regression / false pass:** gate `tools/bench/bench-raydo.sh --check` against
   `results/bench/baseline.json`.
 - **Conclusion / next:** measure M3–M11 as the capabilities land.
 
@@ -300,14 +300,14 @@ real execution artifact (the E2.1 C1 gate), not a plan.*
 - **Date / commit:** 2026-11-10; `bdc5d83` (perf merge).
 - **Question / goal:** close the interpreter gap (ADR-0013 step 1) and hit the
   ≥4×/≥5× speedup targets.
-- **Method:** `tools/bench/bench-vm.sh`, 10 reps, host OpenJDK 17; `crates/acos-vm/PERF.md`.
+- **Method:** `tools/bench/bench-vm.sh`, 10 reps, host OpenJDK 17; `crates/raydo-vm/PERF.md`.
 - **Result:** BenchFib 4.17× (528 ms vs 341 ms `-Xint`, 1.55× slower);
   BenchLoop 3.48× (1,696 ms vs 411 ms, 4.13× slower); BenchAlloc 3.58×
   (2,109 ms vs 1,216 ms, 1.73× slower); BenchString 3.30× **faster** than
   `-Xint`. Target ≥4× Fib met; ≥4× Alloc and ≥5× Loop not met.
 - **Finding:** per-opcode dispatch (~2.7–3.3 ns/insn) and call overhead
   (~50–63 ns) are the floor; `unsafe` bounds-check removal gave no gain.
-- **Fidelity / evidence:** `jvm-reference`; `crates/acos-vm/PERF.md`,
+- **Fidelity / evidence:** `jvm-reference`; `crates/raydo-vm/PERF.md`,
   `results/vm/bench-2026-11-10-160048.json`.
 - **Regression / false pass:** fast-dispatch path equal to general path
   (`a82eb64`/`c867739`).
@@ -319,7 +319,7 @@ real execution artifact (the E2.1 C1 gate), not a plan.*
 - **Date / commit:** 2026-11-10; `9997a6d`/`f1b0876`.
 - **Question / goal:** authoritative references and text fidelity.
 - **Method:** `tools/oracle/*` (emulator, capture, `compare-jvm-art`);
-  `cargo test -p acos-render`.
+  `cargo test -p raydo-render`.
 - **Result:** art-reference captures for `hello-views`, `hello-jni`, `counter`,
   `todo-list`, `multi-activity`, `form-validation`; JVM vs ART: 19/20 identical
   stdout, `20_uncaught` stderr differs; renderer 88 tests, text advance within
@@ -339,8 +339,8 @@ real execution artifact (the E2.1 C1 gate), not a plan.*
 - **Question / goal:** (a) must a kept ART session survive the client connection that launched it, without
   losing the "no orphan when the daemon is SIGKILLed" guarantee? (b) can explicit destruction be
   deterministic and fast for an app whose threads never exit (RN/Hermes), instead of waiting on them?
-- **Method:** `acos serve --engine art`; `acos launch --keep` in process A (disconnects), then
-  `acos session status/observe --tree/tap/observe --screenshot` in process B; `session destroy` timed;
+- **Method:** `raydo serve --engine art`; `raydo launch --keep` in process A (disconnects), then
+  `raydo session status/observe --tree/tap/observe --screenshot` in process B; `session destroy` timed;
   `kill -9` on the daemon with a live session. Two binaries from the same tree, one line apart
   (`command.spawn()` on the calling thread vs. `spawner::spawn(command)`), same fixture, same commands.
   Fixtures: `counter`, and a new `thread-heavy` (12 non-daemon threads that never exit), added to
@@ -348,23 +348,23 @@ real execution artifact (the E2.1 C1 gate), not a plan.*
   tools/guard/guarded.sh --mem 8G --time N`.
 - **Result:** before, every client-B call answered `GUEST_EXITED … exited: signal 9` (the PDEATHSIG fired
   when the launch connection's *thread* ended); after, status/tree/tap/screenshot all pass, `0` → `1`
-  with a 9.5 MB PNG, and `destroy` leaves no `acos-art`. Daemon `kill -9`: guests gone in **1 ms**.
+  with a 9.5 MB PNG, and `destroy` leaves no `raydo-art`. Daemon `kill -9`: guests gone in **1 ms**.
   Destroy wall p50/p95: `counter` 18/19 ms, `thread-heavy` 20/20 ms; the forced-kill path
-  (`ACOS_ART_TEARDOWN_GRACE_MS=0`) reports `lifecycle: "killed"` in 12 ms, still clean.
+  (`RAYDO_ART_TEARDOWN_GRACE_MS=0`) reports `lifecycle: "killed"` in 12 ms, still clean.
 - **Finding:** `PR_SET_PDEATHSIG` is per parent **thread**; a per-connection thread is the wrong parent
   for a session owner. Spawning from one process-lifetime thread keeps the guarantee exact (process death
   → guest death) and costs nothing. Destruction never needed to join app threads: Android kills, and the
   10 s flat deadline was replaced by a 300 ms lifecycle grace (≈15× the measured 20 ms cost) followed by
   the same group kill.
 - **Fidelity / evidence:** `art-reference`; `results/art-runtime/GL1.md`,
-  `crates/acos-cli/tests/gl1_kept_session.rs` (4 ignored real-ART tests),
+  `crates/raydo-cli/tests/gl1_kept_session.rs` (4 ignored real-ART tests),
   `engine::art::tests::a_child_spawned_through_the_spawner_survives_the_asking_thread` (unit,
   with the direct-spawn negative control).
 - **Regression / false pass:** the SIGKILL test asserts the orphan guarantee still holds; the destroy
   test asserts `survivors == []`, `session_leftovers == []`, `verified == true` and the id is unlisted for
   both fixtures; the forced-kill test proves the bound does not depend on the guest cooperating.
 - **Conclusion / next:** session ownership is now process-scoped, not connection-scoped. Next: deliver
-  the activity's own `onDestroy` before the kill (guest-side, `crates/acos-art/guest`), so the
+  the activity's own `onDestroy` before the kill (guest-side, `crates/raydo-art/guest`), so the
   `lifecycle` label can mean "onDestroy returned" rather than "the launcher ended by itself".
 
 ## E13.1 — RefApp (RN 0.86.3 / Fabric / Hermes) on real ART: routing, then a
@@ -376,10 +376,10 @@ viewBox defect and an insets defect — MEASURED (two defects open)
   never reach real ART and needs a rewritten RN driver. Is that true of the
   *engine* or only of the *route*?
 - **Inputs / method:** RefApp `dev` `f344272` x86_64 release (unsigned,
-  sha256 `e04c7ffc…`); `acos-art launch` interactive, one guest per run, all runs
+  sha256 `e04c7ffc…`); `raydo-art launch` interactive, one guest per run, all runs
   under `tools/art-runtime/run-exclusive.sh` + `tools/guard/guarded.sh --mem 8G`.
-  Routing read in `crates/acos-mcp/src/session_backend.rs` and
-  `crates/acos-cli/src/engine/serve.rs`. Reference device: moto g35 PHONE_SERIAL,
+  Routing read in `crates/raydo-mcp/src/session_backend.rs` and
+  `crates/raydo-cli/src/engine/serve.rs`. Reference device: moto g35 PHONE_SERIAL,
   same source commit rebuilt as `com.refapp.acosref` (arm64, identical JS bundle
   sha256 `3c5428ea…`).
 - **Baseline (before GR1):** every RN APK is routed to `RnSession` (frozen Rust
@@ -389,7 +389,7 @@ viewBox defect and an insets defect — MEASURED (two defects open)
 - **Hypothesis:** the ART engine already boots an arbitrary APK's own launcher
   Activity and loads its `lib/<abi>/` closure, so an RN APK needs *routing*, not
   a new driver.
-- **Result:** with `acos launch --engine art` (new flag) the request goes to the
+- **Result:** with `raydo launch --engine art` (new flag) the request goes to the
   ART launcher: `stage_reached=first_frame`, `engine:"art"`,
   `engine_frozen:false`, **764 ms** (daemon) / 714 ms (launcher ready line).
   The guest installs **23 native libs** (`libhermesvm`, `libfbjni`,
@@ -398,7 +398,7 @@ viewBox defect and an insets defect — MEASURED (two defects open)
   `com.refapp:id/action_bar_root`, `SvgView` nodes and Japanese text; C1
   screenshots are 1080×2209 PNGs; a `tap` is accepted
   (`gesture.acks[0].handled=true`, `latency_us≈15 100`).
-- **Second measurement (visual verification, phone-matched geometry):** ACOS
+- **Second measurement (visual verification, phone-matched geometry):** Raydo
   boots `1080x2292 @ 400 dpi` with the phone's 108 px status inset after the
   geometry plumbing below. Welcome screen SSIM `0.8485`, 14.6 % of pixels differ
   by >16/255, and two defects explain all of it:
@@ -412,15 +412,15 @@ viewBox defect and an insets defect — MEASURED (two defects open)
   boxes are identical on both systems (270×116 px), so this is native drawing,
   not layout or metrics. Requesting the flag makes the guest exit status 1 —
   there is no HWUI path to fall back on.
-  **(b)** the footer is exactly 60 px (24 dp) lower on ACOS although the button
+  **(b)** the footer is exactly 60 px (24 dp) lower on Raydo although the button
   is pixel-identical in size (387.6×80.4 dp): the device gives the app a
   full-display window (`frame=[0,0][1080,2400]`, edge-to-edge) and *reports*
-  status 108 / gesture-bar 24 dp, while ACOS **carves** the window
+  status 108 / gesture-bar 24 dp, while Raydo **carves** the window
   (`DecorView [0,108][1080,2400]`) and reports zero insets; `--nav-inset 60`
   cannot help because the frame is carved, not inset.
 - **Finding (proven):** G1's "RN cannot reach ART" is a routing statement, not a
   capability statement — RN 0.86 Fabric/Hermes runs on real ART with no RN
-  driver. Two defects remain, both ACOS-side and both at the graphics/window
+  driver. Two defects remain, both Raydo-side and both at the graphics/window
   layer: (i) the launch guest has no per-view RenderNode canvas (wordmark/SVG,
   and any library reading `canvas.getWidth()`); (ii) the WMS shim carves the app
   window instead of reporting insets (all bottom-anchored layout, and
@@ -429,7 +429,7 @@ viewBox defect and an insets defect — MEASURED (two defects open)
   pixels); `results/refapp/GR1.md`,
   `results/refapp/GR1-visual-metrics.md`,
   `results/refapp/evidence/GR1/` (launch envelope, trees, PNGs,
-  `svg-probe.json`, `visual/welcome/{device,acos,diff,side-by-side}.png`,
+  `svg-probe.json`, `visual/welcome/{device,raydo,diff,side-by-side}.png`,
   `metrics.json`, `elements.json`).
 - **Regression / false pass:** new `fixtures/apps/svg-viewbox` +
   `scenarios/svg-viewbox.yaml` (asserts `canvasIsViewPx=true`,
@@ -440,7 +440,7 @@ viewBox defect and an insets defect — MEASURED (two defects open)
   (`FLAG_HARDWARE_ACCELERATED`, RenderThread, `beginRecording(w,h)` per view,
   replay into the C1 buffer) — that is the single fix for the wordmark and for
   every SVG/canvas-drawing RN library; (2) model the app window as
-  full-display + reported insets in `acos-wm` (108 px status, 24 dp gesture
+  full-display + reported insets in `raydo-wm` (108 px status, 24 dp gesture
   bar); (3) then the onboarding `tap` that lands but does not advance is the
   next wall to attack (it is delivered and `handled`, so the input channel is
   fine — RN's JS responder path or the app's `RefAppAppInfo.setOnboardingStep`
@@ -454,13 +454,13 @@ viewBox defect and an insets defect — MEASURED (two defects open)
   its own cheap heap release, and how much whole-system memory and verified-task throughput does
   it recover without a zygote?
 - **Method:** one release binary, `counter.apk`, real ART. Arm (a) = today's exec path, no knobs.
-  Arm (a') = the same path with `ACOS_ART_GC_AFTER_FIRST_FRAME=1`: right after the guest's first
+  Arm (a') = the same path with `RAYDO_ART_GC_AFTER_FIRST_FRAME=1`: right after the guest's first
   live frame a daemon thread calls `System.gc()` then
   `VMRuntime.getRuntime().requestConcurrentGC()`. Lifetime-matched whole-system ΣPss at 0.5/2/5/15/
   60 s after each child's first frame at N=5 and N=10 (two interleaved reps, N child-anchored
   snapshots per cell); a P5-style agent loop (launch → inspect → tap → assert → reset/relaunch,
   N=10, 5.2 min per arm, fresh launch per task) with the whole-tree PSS integral as denominator.
-- **Inputs:** `fixtures/build/apps/counter.apk`; API-34 sysroot `/home/user/acos/.cache/art`;
+- **Inputs:** `fixtures/build/apps/counter.apk`; API-34 sysroot `/home/user/raydo/.cache/art`;
   x86_64 host; `CARGO_TARGET_DIR=.cache/z7-target`, release.
 - **Result:**
   * Whole-system ΣPss at N=10, 0.5/2/5/15/60 s: (a) 900.6 / 903.9 / 925.1 / 904.0 / 956.8 MiB;
@@ -482,7 +482,7 @@ viewBox defect and an insets defect — MEASURED (two defects open)
 - **Regression / false pass:** every task verified `0` → real tap → `1` plus a non-empty C1
   screenshot; a task that only acknowledges is not a pass. No false passes in 210+210 tasks.
 - **Conclusion / next:** keep the hook as an off-by-default research seam
-  (`ACOS_ART_GC_AFTER_FIRST_FRAME`, listed in `docs/SECURITY.md`). It applies to production's exec
+  (`RAYDO_ART_GC_AFTER_FIRST_FRAME`, listed in `docs/SECURITY.md`). It applies to production's exec
   path without a zygote; the zygote comparison (Z7) uses it as the fair denominator, because the
   gate must compare against an optimised current implementation, not an unoptimised one.
 
@@ -494,7 +494,7 @@ viewBox defect and an insets defect — MEASURED (two defects open)
 - **Baseline:** K1 `guest_crash` was one line, host-truncated at 600 chars; no
   cause chain, no stack, no logd tail.
 - **Hypothesis + solution:** print `exception`, `stack` and `causes[]` from the
-  fatal throwable in `LaunchMain`, keep the whole line in `acos-art`, and attach
+  fatal throwable in `LaunchMain`, keep the whole line in `raydo-art`, and attach
   `logd_tail`/`stdout_tail`/`stderr_tail` to `session-exit.json`.
 - **Method:** targeted re-run of 9 hidden-cause apps (`runs-r4`), one guarded
   batch, host RAM ≤ 27 %.
@@ -558,7 +558,7 @@ viewBox defect and an insets defect — MEASURED (two defects open)
   AndroidKeyStore; vlc → PMS error-class/`com.google.android.gsf`; wikipedia →
   alarm resolved then signal; fdroid.basic → permission/IntentSender.
 - **Fidelity / evidence:** `results/compat/K2.md` §4,
-  `crates/acos-services/tests/k2_notification.rs`.
+  `crates/raydo-services/tests/k2_notification.rs`.
 - **Result:** accepted. **Why it worked:** the first correction (AudioAttributes
   field order) was exactly the image-reader mismatch that produced K1's "bad
   string" error. **Trade-offs:** channels are stored per app run (no persistent
@@ -592,11 +592,11 @@ viewBox defect and an insets defect — MEASURED (two defects open)
 
 - **Date / commit:** 2026-11-13 `b02a40c`, `2b94d6b` (branch `compat-k3-walls`, off `main` `1013832`).
 - **Agent / bottleneck:** K3; K2's PMS error-class wall (`org.videolan.vlc`,
-  `org.fdroid.fdroid`): ACOS answered `getPackageInfo`/`getApplicationInfo` for
+  `org.fdroid.fdroid`): Raydo answered `getPackageInfo`/`getApplicationInfo` for
   an uninstalled package with a parcel exception, so the app's own
   `catch (NameNotFoundException)` never ran.
 - **Baseline (K2):** vlc's first failing call was
-  `getPackageInfo("com.google.android.gsf")` raising ACOS's structured
+  `getPackageInfo("com.google.android.gsf")` raising Raydo's structured
   "unknown service name"; fdroid the same class.
 - **Hypothesis + solution:** the image's PMS returns a **null**
   `PackageInfo`/`ApplicationInfo` and `ApplicationPackageManager` raises
@@ -604,7 +604,7 @@ viewBox defect and an insets defect — MEASURED (two defects open)
   `ApplicationPackageManager.getPackageInfoAsUser`/`getApplicationInfoAsUser`).
   Answer the same: typed null, nothing else changes.
 - **Method:** targeted batch (vlc, fdroid, element, termux) then the full
-  corpus (`runs-default`), guarded, one `acos serve` per app.
+  corpus (`runs-default`), guarded, one `raydo serve` per app.
 - **Result:** both apps leave the wall and complete
   `Application.onCreate`; vlc's next wall is the `activity_onboarding`
   `ConstraintLayout` inflation, fdroid's is
@@ -615,7 +615,7 @@ viewBox defect and an insets defect — MEASURED (two defects open)
   the only first-frame difference between two runs of the same binary is
   `com.libreweatherrn`'s React Native/WebView race).
 - **Fidelity / evidence:** `results/compat/K3.md` §1,
-  `crates/acos-services/tests/k3_walls.rs`
+  `crates/raydo-services/tests/k3_walls.rs`
   (`unknown_package_is_a_null_package_info_not_an_exception`,
   `the_known_package_still_answers`).
 - **Result:** accepted. **Trade-offs:** none measured; the
@@ -656,10 +656,10 @@ viewBox defect and an insets defect — MEASURED (two defects open)
   frame (vs 13 with it off) — the three regressions above; with the shipping
   default (off) the corpus is K2's 13/42.
 - **Fidelity / evidence:** `results/compat/K3.md` §2,
-  `crates/acos-services/tests/k3_walls.rs` (bundle + holder decode),
+  `crates/raydo-services/tests/k3_walls.rs` (bundle + holder decode),
   `.cache/k3/runs-final` (on) and `.cache/k3/runs-default` (off).
 - **Result:** the delivery itself **accepted as correct and verified**, shipped
-  **off** (`ACOS_ART_APP_PROVIDERS=on` enables it). **Why off:** it is a net
+  **off** (`RAYDO_ART_APP_PROVIDERS=on` enables it). **Why off:** it is a net
   regression until the two blockers land, and K3 must not regress K2.
   **Follow-ups (sized in K3.md §3):** (1) manifest `<meta-data>` → `Bundle` in
   `ApplicationInfo`/`ProviderInfo` and in PMS `resolveContentProvider`
@@ -696,10 +696,10 @@ screen — MEASURED (false pass found; one layout wall open)
   a missing binder call, a JS thread that does not drain, or an animation that never commits. Which
   layer is responsible, and does the owner flow (welcome → Skip ×3 → Home → Analytics) verify?
 - **Inputs / method:** the same read-only x86_64 release APK (`f344272`, sha256 `e04c7ffc…`);
-  `acos launch --engine art --keep --reference` + `tap`/`observe`/`logs` per step, `acos verify
+  `raydo launch --engine art --keep --reference` + `tap`/`observe`/`logs` per step, `raydo verify
   --engine art scenarios/refapp-home.yaml`; the app's own JS read (read-only) in `.cache/refapp/src-dev`
   (`WelcomeScreen`, `OnboardingFlow.write`, `RefAppAppInfoModule.kt`); the guest prefs file on the
-  host; logcat via `acos logs`. Six launches, all under `run-exclusive.sh` + `guarded.sh --mem 8G`.
+  host; logcat via `raydo logs`. Six launches, all under `run-exclusive.sh` + `guarded.sh --mem 8G`.
 - **Baseline (before GR2):** GR1 stopped at the welcome screen; every tap on it reported
   `NO_FRESH_FRAME` and its "after" capture was the welcome screen with its own loop animation
   running, which looked like "the tap did nothing".
@@ -711,7 +711,7 @@ screen — MEASURED (false pass found; one layout wall open)
   `scenarios/refapp-home.yaml` ran **14/14 steps, rc=0** (15.7 s, 14 frames, `artifact_validation ok`)
   and reached Home. GR1's "after" image was the welcome screen's highlight loop, not a transition.
 - **Second measurement (the false pass):** the Analytics step passed while its own bound frame was
-  still Home. Two ACOS defects do it: **(a)** `tap {text: contains "Analytics"}` resolves to a
+  still Home. Two Raydo defects do it: **(a)** `tap {text: contains "Analytics"}` resolves to a
   *duplicate* label row at `y 2151..2188` (a hidden copy of the bar) whose centre `(351,2169)` lies
   inside the **Home** segment, whereas the real pressable is `content_desc "Analytics"` at
   `[516,2151][690,2316]` (tap `(603,2233)` selects the tab for real); **(b)** the guest tree reports
@@ -721,7 +721,7 @@ screen — MEASURED (false pass found; one layout wall open)
   not enforce it.
 - **Finding (proven):** the onboarding "wall" was an observation artefact, not a defect: press, JS
   handler, `SharedPreferences` write and page transitions all work on real ART. The flow now verifies
-  end to end, but Analytics is proven only by pixels, not by the scenario. Three ACOS-side walls are
+  end to end, but Analytics is proven only by pixels, not by the scenario. Three Raydo-side walls are
   named and sized: the tree's `visible` semantics (off-screen pages), the duplicate bar row that makes
   text selectors ambiguous, and a tap step that may pass with no change.
 - **Third finding (new, open):** 2 of 6 launches paint wrong — a text-fragment layout offset of
@@ -737,7 +737,7 @@ screen — MEASURED (false pass found; one layout wall open)
   `.cache/gr2/{verify1,verify3,run1…run5}/` (gitignored).
 - **Regression / false pass:** the scenario's Analytics tap now names the tab bar's own pressable
   (`content_desc: {exact: Analytics}`) instead of a text node; the false pass itself needs the tree
-  fix below. No RefApp source, bundle or APK changed; no ACOS engine change was needed for the
+  fix below. No RefApp source, bundle or APK changed; no Raydo engine change was needed for the
   functional wall.
 - **Conclusion / next:** (1) make the in-guest tree probe visibility-aware (clipped bounds vs the
   display) so off-screen pager pages are not `visible` and selectors/`wait_for` cannot match them —
@@ -753,7 +753,7 @@ screen — MEASURED (false pass found; one layout wall open)
   making it the product default (one `VMRuntime.requestConcurrentGC()` after the first live frame,
   no `System.gc()`, no trim) keep the memory/throughput win without hurting the first agent action,
   correctness or compatibility?
-- **Method:** one release binary. The only arm difference is `ACOS_ART_EARLY_GC` (off `0`, on `1`;
+- **Method:** one release binary. The only arm difference is `RAYDO_ART_EARLY_GC` (off `0`, on `1`;
   unset is now on). Memory: Z7 `lifetime.py`, whole-tree ΣPss at 0.5/2/5/15 s after each child's own
   first frame, N=1/5/10, **3 interleaved reps** per arm/cell. Loop: Z7 `loop.py`, fresh launch per
   task, N=5 and N=10, **3 interleaved 1-minute reps** per arm; whole-tree PSS integral as
@@ -792,7 +792,7 @@ screen — MEASURED (false pass found; one layout wall open)
   no acknowledgement is a pass. 0 false passes in 640 loop tasks, 0 in the p11 gate corpus, 0 in K1.
   The Z7 form-validation N=5 30 s `:id/name` tap timeout reproduces **with the GC off** (2/5 verified
   in both off runs and both on runs; taps 30.008–30.026 s); it is pre-existing and recorded as H9.
-- **Conclusion / next:** **accepted as the product default**; `ACOS_ART_EARLY_GC=0` is the escape
+- **Conclusion / next:** **accepted as the product default**; `RAYDO_ART_EARLY_GC=0` is the escape
   hatch and the A/B off arm. `System.gc()` and the `trimHeap` branch were removed (Z7 measured both
   inert). Next: H9 (input hang under load), then the same A/B on a heavier app under P12's settle
   work.
@@ -820,7 +820,7 @@ screen — MEASURED (false pass found; one layout wall open)
   with no IME/cursor change). This was latent because `verify` used to accept a
   settle timeout as a pass. Owner decision (2026-11-12): **default the guard
   off** — the four event conditions already prove the draw is after the action;
-  requiring different pixels only adds false timeouts. `ACOS_STRICT_SETTLE_PIXEL_GUARD=on`
+  requiring different pixels only adds false timeouts. `RAYDO_STRICT_SETTLE_PIXEL_GUARD=on`
   restores P11 for experiments. Every strict input reply and verify step now
   reports `pixels_changed:true|false`; a tap with no draw after the action still
   times out. With the adopted default: **7/7 gates green, p12-progress-anim-off
@@ -854,23 +854,23 @@ screen — MEASURED (false pass found; one layout wall open)
   extra session (O2 N=5), loop 2.21 s/task and 136.8 (N=1)/188.0 (N=5)
   verified tasks/GiB-min, teardown 18–20 ms, 0 false passes.
 - **Hypothesis + proposed solution:** one script that (a) drives the real
-  `acos serve` transport for every latency/loop metric, (b) measures M1/M2 at
+  `raydo serve` transport for every latency/loop metric, (b) measures M1/M2 at
   N=1/5/10 with both cgroup anon+shmem and Pss, (c) measures idle/active CPU and
   wakeups, (d) runs the P11 false-pass and scenario suites, and (e) stores a
   merged baseline whose per-metric thresholds are derived from the measured
   rep-to-rep spread. Reuse `benchlib.py`, `d2_warm.py`, `agent_loop.py`, P5/P7/P11
   harnesses; change no engine code.
 - **Implementation + commits:** branch `bench-h6-baseline` (this commit):
-  `tools/bench/acos-bench.sh`, `tools/bench/acos_bench.py`,
+  `tools/bench/raydo-bench.sh`, `tools/bench/raydo_bench.py`,
   `results/bench/BASELINE.json`, `results/bench/baseline-20261112T200322Z.{json,md}`,
   raw per-phase samples in `results/bench/run-20261112T200322Z/`,
   `results/bench/H6.md`. Measured build: `049eb53ffc2f` (pre-H2), release
-  `acos` sha256 `5d42c4f0…`, `ACOS_STRICT_SETTLE` at the tree default (event).
+  `raydo` sha256 `5d42c4f0…`, `RAYDO_STRICT_SETTLE` at the tree default (event).
 - **Benchmark method + environment + host load:** 3 interleaved repetitions;
   each ART phase is its own `run-exclusive.sh --task H6` +
   `guarded.sh --mem 8G` (memory phase 16G) acquisition, so the lock is never held
   across the bench and every acquisition stayed < 10 min. Scratch under
-  `/home/user/acos/.cache/h6/`; `ACOS_FONT_DIR` set, no `ACOS_BOOT_DIR`.
+  `/home/user/raydo/.cache/h6/`; `RAYDO_FONT_DIR` set, no `RAYDO_BOOT_DIR`.
   Host: Ryzen 9 9950X, 32 threads, 61,908 MiB; load1 ≤ 3.1 in 17/21 phases and
   5.8–8.2 in rep 3's loop/p11/scenarios group (the 4 `noisy` phases, recorded);
   MemAvailable 44–47 GiB. Pooled n = 60 per latency metric (3×20), 63/75 loop
@@ -909,14 +909,14 @@ real failure is a post-first-frame SIGSEGV — MEASURED (partial: one half repro
 - **Question / goal:** GR2 §4 W6 — in 2 of 6 launches the welcome screen lays out one display width
   off (`+1080 px`, so the button reads "Set up" and the highlighted `<Text>` spans vanish) or paints
   nothing at all for 60 s. Is the first measure pass seeing a different display width/density
-  (`DisplayInfo`/`Configuration`/`WindowMetrics` race vs `ACOS_DISPLAY_OVERRIDE`/`LaunchMain`
+  (`DisplayInfo`/`Configuration`/`WindowMetrics` race vs `RAYDO_DISPLAY_OVERRIDE`/`LaunchMain`
   geometry), a Fabric/Yoga read of 0 or 2×, a race with the WMS relayout, or a wrong `ReactTextView`
-  width — and can ACOS be fixed at that layer without patching RefApp?
+  width — and can Raydo be fixed at that layer without patching RefApp?
 - **Inputs / method:** same read-only APK (`f344272`, sha256 `e04c7ffc…`), phone-matched geometry
-  (`1080x2400 @ 400 dpi`, 108 px status). New `ACOSLAUNCH_GEOM_TRACE=1` starts a read-only watcher in
+  (`1080x2400 @ 400 dpi`, 108 px status). New `RAYDOLAUNCH_GEOM_TRACE=1` starts a read-only watcher in
   `LaunchMain` that samples `DisplayMetrics`, `Configuration` (`screenWidthDp/HeightDp/densityDpi/`
   `smallestScreenWidthDp`), `WindowManager` window metrics + insets, the decor's measured/laid-out
-  size and screen origin, and `ViewRootImpl.mWinFrame`/`mWidth`/`mHeight`, printing one `ACOSGEO`
+  size and screen origin, and `ViewRootImpl.mWinFrame`/`mWidth`/`mHeight`, printing one `RAYDOGEO`
   line per change and writing `<run>/art-frames/geometry-trace.txt`. 10 launches, each: launch → 2 s →
   `tree` + `screenshot` → trace → destroy, under `run-exclusive.sh` + `guarded.sh --mem 8G`.
 - **Result:** **9/10 correct** (243-node tree with `Set up RefApp` and `なるほど、`; frames identical
@@ -936,8 +936,8 @@ real failure is a post-first-frame SIGSEGV — MEASURED (partial: one half repro
   geometry); loop artifacts in `.cache/r2/loop/run1…run10` (gitignored).
 - **A (per-view canvas):** **not implemented, design only.** The hardware per-view canvas
   (`RenderNode.beginRecording(w,h)`) needs HWUI's RenderThread/EGL/Skia-GPU path; the ART guest's
-  `HardwareRenderer` natives come from stock `libhwui.so`, and ACOS's `RenderNode`/
-  `HardwareRenderer` replacement is an `acos-vm` native the ART process cannot resolve. The honest
+  `HardwareRenderer` natives come from stock `libhwui.so`, and Raydo's `RenderNode`/
+  `HardwareRenderer` replacement is an `raydo-vm` native the ART process cannot resolve. The honest
   bounded alternative (~250–400 lines of guest Java: nested per-view `Bitmap` canvas + blit, opt-in)
   changes the drawing model for every app and costs 1.5–3× draw time on text-heavy screens, so it is
   an owner decision, not a rendering-task edit. `scenarios/svg-viewbox.yaml` stays red.
@@ -963,9 +963,9 @@ PASS (1 documented false pass -> 0; one live RefApp false pass re-measured as a 
   content the user cannot see — without dropping off-screen nodes from the tree?
 - **Inputs / method:** AOSP `View.isVisibleToUser()` / `isShown()` / `getGlobalVisibleRect()` /
   `AccessibilityNodeInfo.isVisibleToUser` (android-14.0.0_r75 in `.cache/aosp`); the in-guest probe
-  (`crates/acos-art/guest/java/dev/acos/art/LaunchMain.java`, `appendViewJson`), the host mapping
-  (`acos-cli` `ui_node_from_json`), `acos-protocol` selectors, `acos-verify` assertions/executor,
-  and the Rust VM walker (`acos-runtime/src/view_tree.rs`). New fixture
+  (`crates/raydo-art/guest/java/dev/acos/art/LaunchMain.java`, `appendViewJson`), the host mapping
+  (`raydo-cli` `ui_node_from_json`), `raydo-protocol` selectors, `raydo-verify` assertions/executor,
+  and the Rust VM walker (`raydo-runtime/src/view_tree.rs`). New fixture
   `fixtures/apps/offscreen-pager` (two display-width pages in a `HorizontalScrollView`, page two
   warm-mounted off screen with the text "Hidden") + a positive scenario and two negative ones.
   Re-ran the 7 gates, all `p11-*`, and `refapp-home` on real ART.
@@ -992,9 +992,9 @@ PASS (1 documented false pass -> 0; one live RefApp false pass re-measured as a 
   (gitignored): trees, step verdicts, frames.
 - **Regression / false pass:** false passes **1 documented before -> 0 after** (every artifact
   re-run here; the two offscreen negatives are pinned as expected failures, and a pass there is the
-  bug). `cargo test --release -p acos-cli -p acos-art -p acos-services -p acos-verify`: 625 passed /
+  bug). `cargo test --release -p raydo-cli -p raydo-art -p raydo-services -p raydo-verify`: 625 passed /
   1 failed (`serve_daemon` socket-existence flake, passes standalone under the same guard with and
-  without the change). One **pre-existing** red test left alone: `acos-protocol --test scenarios`
+  without the change). One **pre-existing** red test left alone: `raydo-protocol --test scenarios`
   requires every scenario to be `1080x2400@420` and GR2 added `refapp-home` at `@400`.
   `p11-progress-timeout`'s "non_pass produced pass" reproduces identically on the unmodified
   baseline (pre-existing settle semantics, P12's area).
@@ -1015,19 +1015,19 @@ PASS (1 documented false pass -> 0; one live RefApp false pass re-measured as a 
   probe/frame pipeline not waking? Separately, H9: at N=5, 3/5
   `form-validation` `:id/name` taps hit the 30 s bound. Same cause?
 - **Method:** real ART, release binary, one host-wide ART lock. Guest-side
-  timestamps from `ACOS_ART_INPUT_TRACE` (`Looper.setMessageLogging` lines) plus
-  the guest's `ACOSPROBE` samples (`time`, `draw_seq`, `draw_ms`, `settle`).
+  timestamps from `RAYDO_ART_INPUT_TRACE` (`Looper.setMessageLogging` lines) plus
+  the guest's `RAYDOPROBE` samples (`time`, `draw_seq`, `draw_ms`, `settle`).
   `p11-background`/`p11-delay1000` run with `--animations off`; the P11/P12
   gate suite in both modes; H9 protocol `z7/loop.py --arm a --n 5 --cycles 1
   --app form-validation`, twice with the default rule and once with
-  `ACOS_STRICT_SETTLE_PIXEL_GUARD=on`.
+  `RAYDO_STRICT_SETTLE_PIXEL_GUARD=on`.
 - **Result (a):** the guest is not idle. With animations off the background
   Runnable dispatches at +171 ms after the tap publish (465.2 ms in the run),
   draws (`draw_seq=6`, `draw_ms=…553271`) and emits probe
   `seq=12 … bg_text="bg-done", settled=true`; probes continue every 250 ms.
   The verifier made 9 `wait_for` polls over 3011 ms, reused `tree/3.json`,
-  `last_frame_seq=3`, and no `tree` command reached `acos-art` after the tap.
-  Cause: `TrustGuard` (wrapping every `acos verify` backend) forwarded
+  `last_frame_seq=3`, and no `tree` command reached `raydo-art` after the tap.
+  Cause: `TrustGuard` (wrapping every `raydo verify` backend) forwarded
   `observe` but not `Backend::refresh`; the trait default replays the last
   completed frame, so `wait_for` never re-traversed. Fix: forward `refresh`
   (and fail closed for untrusted runs). After the fix the same update stores
@@ -1038,16 +1038,16 @@ PASS (1 documented false pass -> 0; one live RefApp false pass re-measured as a 
   (focus into an already-focused empty `EditText`; in the H2 raw run some
   sessions had no C1 buffer at all). The evidence was taken **before P12's
   final review change**, when the pixel-unchanged guard was on by default, so
-  the settle waited the full `ACOSLAUNCH_FRAME_WAIT_SECS=30`. On this branch:
+  the settle waited the full `RAYDOLAUNCH_FRAME_WAIT_SECS=30`. On this branch:
   default (guard off) N=5 form **5/5 verified twice** (tap 110–176 ms);
-  restoring `ACOS_STRICT_SETTLE_PIXEL_GUARD=on` on the same binary reproduces
+  restoring `RAYDO_STRICT_SETTLE_PIXEL_GUARD=on` on the same binary reproduces
   the 30 s bound (2/5 taps 30 028/30 048 ms). No input or looper bug.
 - **Gates:** all 7 positive gates pass in both animation modes;
   `T03-render-wrong` fails as the expected control; all 12 `p11-*` pass in both
   modes including `p11-background` 5/5 and `p11-delay1000` 5/5 with animations
   off, 0 false passes; `p11-progress-timeout` stays a non-pass and
   `p12-progress-anim-off` passes 6/6; `cargo test` green for
-  `acos-cli/-art/-services/-verify`. Evidence
+  `raydo-cli/-art/-services/-verify`. Evidence
   `results/art-runtime/L1.md` §L1 follow-up and
   `results/art-runtime/evidence/L1/`.
 - **Conclusion:** `animations: off` is no longer bounded by "already-queued
@@ -1071,10 +1071,10 @@ PASS (1 documented false pass -> 0; one live RefApp false pass re-measured as a 
   loop's latency unchanged. Re-run the H6 bench unchanged apart from the fixes the current tree needs
   (`settled:true` gating, `pixels_changed`/`animations` evidence fields, `--task`/`--scratch-root`,
   `loop10`, an anon+shmem tasks/GiB-min metric), and accept the result as the new baseline.
-- **Implementation + commits:** `tools/bench/acos_bench.py`, `tools/bench/acos-bench.sh`,
+- **Implementation + commits:** `tools/bench/raydo_bench.py`, `tools/bench/raydo-bench.sh`,
   `results/bench/B2.md`, `results/bench/BASELINE.json`, `results/bench/baseline-20261112T212855Z.{json,md}`,
   raw samples `results/bench/run-20261112T212855Z/`, kept-as-was `results/bench/baseline-pre-h2.json`.
-  No `crates/**` change. Binary `acos` sha256 `c824013b…` (release, `main` `4958703`).
+  No `crates/**` change. Binary `raydo` sha256 `c824013b…` (release, `main` `4958703`).
 - **Benchmark method + environment + host load:** 3 interleaved repetitions, 7 phases, one
   `run-exclusive.sh --task B2` + `guarded.sh` (8G; memory 16G) acquisition per phase group, every
   acquisition < 10 min (max 219.6 s). Scratch `.cache/b2/`. Host: Ryzen 9 9950X, 32 threads, 61,908 MiB;
@@ -1119,7 +1119,7 @@ PASS (1 documented false pass -> 0; one live RefApp false pass re-measured as a 
 - **Responsible agent:** B2 (same worktree/build as E3.2).
 - **Bottleneck investigated:** the strict tap→settled step was 65 % of the agent loop (927–966 ms) because
   the framework Button press/elevation `ValueAnimator` draws for ~0.9 s after every tap and the
-  event-only strict settle waits for it. P12 shipped the switch (`acos_launch {animations:"off"}`),
+  event-only strict settle waits for it. P12 shipped the switch (`raydo_launch {animations:"off"}`),
   never measured end-to-end in the loop.
 - **Baseline (p50):** animations on — M8 counter 956 ms, M8 form 945 ms, M4 strict 336 ms, M6 strict
   333 ms, loop 1438 ms/task at N=1 / 1432 at N=5 / 1437 at N=10, 0.65/2.55/3.31 tasks·s⁻¹,
@@ -1129,7 +1129,7 @@ PASS (1 documented false pass -> 0; one live RefApp false pass re-measured as a 
   verification-semantics change because every assertion still runs on a strict, settled tree.
   Measure both arms on the same binary with one dial (`animations`), interleaved, 3 reps.
 - **Implementation + commits:** tool only — `--animations on|off` threaded to every launch
-  (latency/memory phases, a wrapper on the P5 harness's launch call, P7's cold phase, `acos verify`
+  (latency/memory phases, a wrapper on the P5 harness's launch call, P7's cold phase, `raydo verify`
   for the scenario sweep) plus `loop10`; no product code, no default change. `tools/bench/**`,
   `results/bench/B2.md` §5.
 - **Benchmark method + environment + host load:** 3 interleaved repetitions per arm
@@ -1160,7 +1160,7 @@ PASS (1 documented false pass -> 0; one live RefApp false pass re-measured as a 
   there is no throughput gain to point at; under the anon+shmem one there is 5–8.7×. N≥8 verified rate
   is not reliable in either arm (`GUEST_EXITED`, 0 false passes; once at N=5 too) — H17.
 - **Follow-ups:** H17 (N=10 concurrent reset/relaunch); H15 (reset is now the wall); P11 corpus with
-  `animations:off`; consider exposing the mode as the default for `acos verify` functional scenarios
+  `animations:off`; consider exposing the mode as the default for `raydo verify` functional scenarios
   (owner decision, not taken here).
 - **Fidelity / evidence:** `art-reference` (real ART, release), MEASURED, 0 false passes;
   `results/bench/B2.md` §5, `.cache/b2/h14/arm-{on,off}-r{1,2,3}.{json,md}`,
@@ -1173,34 +1173,34 @@ PASS (1 documented false pass -> 0; one live RefApp false pass re-measured as a 
   (`GUEST_KILLED_BY_SIGNAL`, no OOM) with no stack; `GR2.md` saw the same shape as a white screen.
   Make a native guest crash diagnosable on the product path (fault address, `si_code`, faulting
   thread, native backtrace with mapped library + offset, run dir preserved), reproduce at n≥20 with
-  and without H2's early GC, and fix at the ACOS layer — not in RefApp.
+  and without H2's early GC, and fix at the Raydo layer — not in RefApp.
 - **Inputs / method:** same read-only APK (`f344272`, sha256 `e04c7ffc…`), phone-matched geometry.
   Read `art/runtime/runtime_android.cc` + `runtime_common.cc` + `fault_handler.cc`, `bionic/linker`
   and the image's `ld-android.so`/`libc.so`/`libsigchain.so` in `.cache/aosp` + `.cache/art/sysroot`.
   Two arms of 20 launches (`launch → tree → screenshot → 5 s → tree`), evidence kept; plus a
-  deterministic fault seam (`ACOSLAUNCH_CRASH_TEST=segv`) and a new real-guest test.
+  deterministic fault seam (`RAYDOLAUNCH_CRASH_TEST=segv`) and a new real-guest test.
 - **Result:** the failure was **undiagnosable by construction**, three independent reasons, all in
-  ACOS: (1) this image's `ld-android.so` links bionic's debuggerd *stub*, so no in-process crash
+  Raydo: (1) this image's `ld-android.so` links bionic's debuggerd *stub*, so no in-process crash
   handler exists at all; (2) ART's own unexpected-signal dumper is installed only when
-  `getenv("ANDROID_ROOT") != "/system"`, and ACOS set exactly `/system`; (3) `RunDir::drop` deleted
+  `getenv("ANDROID_ROOT") != "/system"`, and Raydo set exactly `/system`; (3) `RunDir::drop` deleted
   the run tree and `session-exit.json` carried only the signal number. Fix: export
-  `ANDROID_ROOT=/system/` (path-equivalent, turns the runtime's dumper on; `ACOSART_CRASH_DUMP=0`
+  `ANDROID_ROOT=/system/` (path-equivalent, turns the runtime's dumper on; `RAYDOART_CRASH_DUMP=0`
   restores `/system`), add a small async-signal-safe handler appended to ART's *own* sigchain
   (`AddSpecialSignalHandlerFn`, after the runtime's handlers, never claiming the signal) that prints
-  one `ACOSCRASH {json}` line, and keep `native_crash`/`native-crash.txt` + the run tree on a signal
+  one `RAYDOCRASH {json}` line, and keep `native_crash`/`native-crash.txt` + the run tree on a signal
   death. Measured crash rate: **before 1/10** (R2, same APK; GR2 2/6 white screens), **after 0/40**
-  (20 default, 20 `ACOS_ART_EARLY_GC=0`), 20/20 trees with `Set up RefApp` in both arms. Early GC is
+  (20 default, 20 `RAYDO_ART_EARLY_GC=0`), 20/20 trees with `Set up RefApp` in both arms. Early GC is
   not implicated (0 crashes in either arm). Run-tree retention is **bounded by construction**
   (review correction, §1.4 of R3): a tree is kept only for a crash signal the guest raised itself
   (`SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT/SIGTRAP/SIGSYS`) *and* whose `native_crash` record was
   parsed — never for `SIGKILL`/`SIGTERM`/`SIGHUP`/`SIGINT` (GL1's bounded destroy, timeouts, resets);
-  at most `ACOS_ART_KEEP_CRASH_MAX` kept trees per data root (default 8, `0` = keep none), oldest
+  at most `RAYDO_ART_KEEP_CRASH_MAX` kept trees per data root (default 8, `0` = keep none), oldest
   pruned first and logged, `kept-for-crash.json` marking only those trees so explicit
-  `ACOS_ART_KEEP_RUN`/`ACOS_ART_KEEP_SESSION` trees are never touched; `kept_run_dir` is recorded in
+  `RAYDO_ART_KEEP_RUN`/`RAYDO_ART_KEEP_SESSION` trees are never touched; `kept_run_dir` is recorded in
   `session-exit.json`. Verified end to end with cap=1 (two crashes -> exactly one tree, the older
   pruned and logged).
 - **Finding (proven):** a deterministic post-`activity-resumed` fault now yields
-  `SIGSEGV (11) fault_addr=0x0 in thread 15 "acos-launch-wat": /data/lib/libacos_binder_driver.so
+  `SIGSEGV (11) fault_addr=0x0 in thread 15 "raydo-launch-wat": /data/lib/libacos_binder_driver.so
   (Java_dev_acos_art_Nat_crashTest+39)` plus ART's own `*** *** ***` / `Fatal signal` / registers /
   `Backtrace` block, in `session-exit.json.native_crash` and on disk. `GUEST_KILLED_BY_SIGNAL` and
   the failure taxonomy are unchanged (the handler returns "not handled").
@@ -1211,8 +1211,8 @@ PASS (1 documented false pass -> 0; one live RefApp false pass re-measured as a 
 - **Fidelity / evidence:** `art-reference` (real ART guest, host-observed). `results/render/R3.md`
   §2–§4; loop artefacts `.cache/r3/loop/{on2,egcoff}/run1…20`; crash fixture
   `.cache/r3/crashtest/root3/{native-crash.txt,native-crash.json,session-exit.json}` (gitignored).
-- **Regression:** `cargo test -p acos-cli -p acos-art -p acos-services -p acos-verify` 629 passed /
-  0 failed at the first commit; after the retention correction `-p acos-art -p acos-cli` is 285
+- **Regression:** `cargo test -p raydo-cli -p raydo-art -p raydo-services -p raydo-verify` 629 passed /
+  0 failed at the first commit; after the retention correction `-p raydo-art -p raydo-cli` is 285
   passed / 0 failed (30 binaries) and the retention units are 9/9. The 8 mandatory gates re-run
   **under `ANDROID_ROOT=/system/`** (7 pass, T03-render-wrong fails as expected), which is the check
   that the trailing-slash value is inert for the framework; `v2-art-counter` and
@@ -1226,7 +1226,7 @@ PASS (1 documented false pass -> 0; one live RefApp false pass re-measured as a 
 
 - **Experiment ID / name:** H17 — concurrent reset/relaunch at N=10 in the P5 agent loop.
 - **Responsible agent:** H17 (worktree `fix-h17-n10-reset`, off main `38b256b`).
-- **Bottleneck investigated:** with 10 sessions under one `acos serve`, the P5 verified loop lost tasks
+- **Bottleneck investigated:** with 10 sessions under one `raydo serve`, the P5 verified loop lost tasks
   with `steps.reset.error = GUEST_EXITED` and follow-on `tap`/`observe` `INTERNAL` (B2/E3.2–E3.3:
   14–50/50 verified, 0 false passes). The idle 10-session memory phase was clean, so the fault was in
   the concurrent launch/reset path, not capacity. A second symptom: under load1 10.4, 20/20 fast resets
@@ -1244,15 +1244,15 @@ PASS (1 documented false pass -> 0; one live RefApp false pass re-measured as a 
   APK staged into the private run root and bound over `/data/app/<name>` (the shared path stays only
   as a write-once mount point). The 0.009 ms reset error is the session table refusing
   `SESSION_NOT_FOUND` after the harness ignored a failed launch — a correct refusal, not a distinct bug.
-- **Implementation + commits:** `acos-art`: `publish_atomic` (lib.rs) used by `landlock::write_plan`,
+- **Implementation + commits:** `raydo-art`: `publish_atomic` (lib.rs) used by `landlock::write_plan`,
   `Props::write`, `write_apex_info_list`; `app::stage_apk` + `ensure_apk_mountpoint` used by `launch`,
   `render-app` and `session`; `session-exit.json` now carries `guard`/`notes` so a guard refusal names
-  its cause. `acos-cli`: trace-only dm6 events for spawn/stop/liveness (inert unless `DM6_RESET_TRACE`).
+  its cause. `raydo-cli`: trace-only dm6 events for spawn/stop/liveness (inert unless `DM6_RESET_TRACE`).
   Three deterministic unit tests (held-reader, concurrent-reader, re-staged APK) fail on the pre-fix
   code and pass after. Branch `fix-h17-n10-reset`.
 - **Benchmark method + environment + host load:** real ART, release (after build `5b06ab9f`), P5 loop (6 loops/agent, 1 warm-up,
-  50 measured tasks/rep, 3 reps/arm) in one `acos serve` per rep, one 16G `run-exclusive.sh` +
-  `guarded.sh` acquisition per arm; `ACOS_ART_KEEP_RUN=1` on the diagnostic reps only. Load1 per rep
+  50 measured tasks/rep, 3 reps/arm) in one `raydo serve` per rep, one 16G `run-exclusive.sh` +
+  `guarded.sh` acquisition per arm; `RAYDO_ART_KEEP_RUN=1` on the diagnostic reps only. Load1 per rep
   recorded below; queue 3–205 s; every acquisition < 10 min.
 - **Before/after (verified tasks / measured, 0 false passes in every row):**
 
@@ -1274,8 +1274,8 @@ PASS (1 documented false pass -> 0; one live RefApp false pass re-measured as a 
   v2-art-counter, w22-counter-reset, w54-dialog-pixels, w42-back-frame, w15-dialog-menu,
   form-validation, v1-offscreen-pager, T03-render-good all pass; T03-render-wrong fails
   `ASSERTION_FAILED` as required. P11 corpus: 0 false passes, 12/12 scenario expectations,
-  `p11-progress-timeout` 5/5 honest timeouts (non-pass). `cargo test --release --offline -p acos-cli
-  -p acos-art -p acos-verify`: 343 tests / 32 binaries, rc 0, no failures (serve_daemon flake not
+  `p11-progress-timeout` 5/5 honest timeouts (non-pass). `cargo test --release --offline -p raydo-cli
+  -p raydo-art -p raydo-verify`: 343 tests / 32 binaries, rc 0, no failures (serve_daemon flake not
   seen). The M6 fast-reset cohort after the fix: **20/20 ok, p50 195 ms** (strict 20/20, 329 ms) — the
   0.009 ms refusals do not reproduce; they were `SESSION_NOT_FOUND` after a launch the harness ignored.
 - **Why it worked:** the shared files are read-only *inputs* to every guest, so replacing them atomically
@@ -1289,7 +1289,7 @@ PASS (1 documented false pass -> 0; one live RefApp false pass re-measured as a 
   only by the rate.
 - **Follow-ups:** `docs/ERROR_CODES.md` promises an exit-126-with-guard-`ERR` → `SECCOMP_UNAVAILABLE`
   re-classification that the launch path only applies when the outcome is otherwise Ok; the record now
-  names the cause, but the re-classification is still worth doing. `acos_bench.py`'s M6 loop ignored
+  names the cause, but the re-classification is still worth doing. `raydo_bench.py`'s M6 loop ignored
   `launch()`'s result, which is how a failed launch surfaced as 20 fast reset refusals — **closed by
   E3.6/B4** (fail-closed harnesses; the M6 negative proof now exits 1 with coded failures and zero
   latency samples from the failed launch).
@@ -1298,7 +1298,7 @@ PASS (1 documented false pass -> 0; one live RefApp false pass re-measured as a 
   `.cache/h17/{gates,corpus,latency,tests-full.log}`, kept guest run evidence
   (`ERR landlock=plan-missing`, exit 135) under `.cache/h17/loop-*/guest-evidence/`.
 
-## E2.12 — H13: a per-serve ASLR shared boot image (`ACOS_ART_BOOT_IMAGE`) — MEASURED (memory pass; not default: cold-start cost)
+## E2.12 — H13: a per-serve ASLR shared boot image (`RAYDO_ART_BOOT_IMAGE`) — MEASURED (memory pass; not default: cold-start cost)
 
 - **Date / commit:** 2026-11-13; branch `mem-h13-shared-image` off `main` `589725a`;
   worktree `/home/user/.paseo/worktrees/3oxa6xao/h13`. Host: Ryzen 9 9950X, 62 GiB,
@@ -1314,27 +1314,27 @@ PASS (1 documented false pass -> 0; one live RefApp false pass re-measured as a 
   and each new serve start gets a new base. The open question was the one-time
   relocation cost and whether rebuilding at a random base changes the runtime
   layout enough to eat the win.
-- **Change.** New `crates/acos-art/src/boot_image.rs` + a launch/plumbing change:
-  `ACOS_ART_BOOT_IMAGE=lz4|shared-fixed|shared-aslr` (unset = `lz4`, the product
+- **Change.** New `crates/raydo-art/src/boot_image.rs` + a launch/plumbing change:
+  `RAYDO_ART_BOOT_IMAGE=lz4|shared-fixed|shared-aslr` (unset = `lz4`, the product
   default). Shared modes build with the sysroot's stock `dex2oat64
   --image-format=uncompressed --base=<base>` in a staging bwrap (B2's recipe),
-  store the tree at `<ACOS_ART_DATA>/boot-image/` (root `0700`, files `0444`),
+  store the tree at `<RAYDO_ART_DATA>/boot-image/` (root `0700`, files `0444`),
   and `--ro-bind` it at `/data/img`. `shared-aslr` picks ART's own
   `0x70000000 ± 128 MiB` window on a 4 KiB grid (**16 bits**), keyed by the
   invoking process (parent pid + start time): one serve = one base, a new serve =
-  a new base. `shared-fixed` keeps B2's `0x70000000`; `ACOS_SHARED_BOOT_IMAGE`
+  a new base. `shared-fixed` keeps B2's `0x70000000`; `RAYDO_SHARED_BOOT_IMAGE`
   remains its explicit-directory form. A bad value fails the launch; nothing
-  falls back. `acos-art build-image` now shares the same builder. Documented in
+  falls back. `raydo-art build-image` now shares the same builder. Documented in
   `docs/AGENT_API.md` §16.1 and `docs/SECURITY.md`.
 - **Method.** Every ART arm went through `tools/art-runtime/run-exclusive.sh
   --task H13 -- tools/guard/guarded.sh ...` (8G; 16G for N=10; scratch under
   `.cache/h13/`). M2: `tools/art-runtime/dm2/measure.py` with `--settle 60`,
   N=1/5/10, one held serve per arm, `ΣPss`, private dirty and cgroup
   anon+shmem from `/proc`/`memory.stat`; host load recorded before/after. M3/M4:
-  `tools/bench/acos-bench.sh --phases cold|latency` (5 and 3 reps). Agent loop:
+  `tools/bench/raydo-bench.sh --phases cold|latency` (5 and 3 reps). Agent loop:
   `--phases loop1,loop5` (H6/P5), H2 early GC left on. Prep cost: two identical
   counter verifies per mode, first (build) minus second (reuse). P11:
-  `--phases p11,scenarios`; correctness gates through `acos verify --engine art`.
+  `--phases p11,scenarios`; correctness gates through `raydo verify --engine art`.
   Two concurrent sessions were checked in raw `maps`/`smaps`; bases across serve
   starts were read from the same dumps.
 - **A/B memory (MiB per session).** LZ4 is the default; `sf` is the B2/`shared-fixed`
@@ -1393,8 +1393,8 @@ is real variance, not a leak; the 10–12 MiB median saving survives.
   3 × the full settle-lab corpus; `progress` (p11-progress-timeout) is
   **not settled in 5/5**, i.e. a non-pass, never a false pass; the
   `scenarios/p11-*.yaml` sweep has **0 unexpected failures**.
-  `cargo test --release --offline -p acos-art -p acos-cli` passes. Bad-knob
-  control (`ACOS_ART_BOOT_IMAGE=bogus`) refuses the launch with the Layout
+  `cargo test --release --offline -p raydo-art -p raydo-cli` passes. Bad-knob
+  control (`RAYDO_ART_BOOT_IMAGE=bogus`) refuses the launch with the Layout
   error, no LZ4 fallback.
   Two concurrent sessions of one serve map the same inode at the same base;
   raw `smaps` of the five-session cohort has `boot.art` at
@@ -1441,7 +1441,7 @@ is real variance, not a leak; the 10–12 MiB median saving survives.
   joplin *below* their K3-off rungs.
 - **Hypothesis + solution:** implement the platform's own path, in the platform's
   own order:
-  1. **`acos-apk`** parses `<meta-data android:name android:value|android:resource>`
+  1. **`raydo-apk`** parses `<meta-data android:name android:value|android:resource>`
      under `<application>`/`<activity>`/`<service>`/`<receiver>`/`<provider>` into
      a typed model, transcribed from `.cache/aosp/base/.../PackageParser.java`
      `parseMetaData` (android-14.0.0_r75, line 5597): `android:resource` first and
@@ -1450,21 +1450,21 @@ is real variance, not a leak; the 10–12 MiB median saving survives.
      (TYPE_FIRST_INT..TYPE_LAST_INT = int dec/hex **and the four colour types**),
      `putFloat` (TYPE_FLOAT); any other type (including a reference in
      `android:value`) is not stored, exactly as `RIGID_PARSER=false` does.
-  2. **`acos-services::pms`** carries the entries on `AppInfo`, `ActivityInfo`,
+  2. **`raydo-services::pms`** carries the entries on `AppInfo`, `ActivityInfo`,
      `ProviderInfo`, `ServiceInfo` and writes them into the `metaData` parcel
      field **only when the call's `flags` (a `long` on API 34) contains
      `PackageManager.GET_META_DATA` = `0x80`**, which is what
      `PackageParser.copyNeeded`/`generateApplicationInfo`/`generateActivityInfo`/
      `generateServiceInfo`/`generateProviderInfo` do. `getPackageInfo` propagates
      the same flags into the nested `ApplicationInfo`.
-  3. **`acos-art`** publishes the APK path the *guest* can open
+  3. **`raydo-art`** publishes the APK path the *guest* can open
      (`/data/app/<name>.apk`) as `ApplicationInfo.sourceDir`/
      `publicSourceDir`. `PackageManager.getResourcesForApplication` builds
-     `Resources` from that field, so the host path ACOS used to publish made every
+     `Resources` from that field, so the host path Raydo used to publish made every
      `PackageItemInfo.loadXmlMetaData` fail: `ApkAssets.nativeLoad: Failed to load
      asset path <host path>` — FileProvider's own XML read, i.e. the second half of
      K3's FileProvider failure.
-  4. **`acos-art`**'s guest `LaunchMain` also puts the `<application>` `<meta-data>`
+  4. **`raydo-art`**'s guest `LaunchMain` also puts the `<application>` `<meta-data>`
      on the bind request's `ApplicationInfo` (`context.getApplicationInfo()
      .metaData`, which is how Sentry reads `io.sentry.auto-init`) and each
      `<provider>`'s `<meta-data>` on the `ProviderInfo` the framework hands to
@@ -1472,8 +1472,8 @@ is real variance, not a leak; the 10–12 MiB median saving survives.
 - **Method:** targeted batches with delivery on (element, editor,
   libreweatherrn, joplin), then the whole 42-app corpus **A/B** under
   `run-exclusive.sh --task K4` + `guarded.sh --mem 8G`, batches of 4
-  (`ACOS_ART_APP_PROVIDERS=on|off`; the two arms ran back to back on the same
-  release binary, one `acos serve` per app, APKs on the exec path), then the
+  (`RAYDO_ART_APP_PROVIDERS=on|off`; the two arms ran back to back on the same
+  release binary, one `raydo serve` per app, APKs on the exec path), then the
   shipping default. Host state: 21–23 % RAM used (60 GiB box) at every batch
   start, `/` 79 % full, load 30+ from the four other agents sharing the ART lock
   (queue waits 25–150 s per batch, recorded in `.cache/art-locks/runs.log`); no
@@ -1494,7 +1494,7 @@ is real variance, not a leak; the 10–12 MiB median saving survives.
   and let `FileProvider`/`androidx.startup`/Sentry read it through their own
   `resolveContentProvider`/`getProviderInfo`/`getApplicationInfo` calls. The
   `GET_META_DATA` gate is observable: the same reply without the flag carries
-  `null` (`crates/acos-services/tests/k4_metadata.rs` asserts both; the guest's
+  `null` (`crates/raydo-services/tests/k4_metadata.rs` asserts both; the guest's
   own trace shows the real calls carrying `flags=0x80`, e.g.
   `resolveContentProvider key=org.billthefarmer.editor.fileprovider flags=0x80
   get_meta_data=true meta_entries=1`). Proven separately: the failure that
@@ -1503,16 +1503,16 @@ is real variance, not a leak; the 10–12 MiB median saving survives.
   layers and not one.
 - **Fidelity / evidence:** `results/compat/K4.md`, machine-readable
   `.cache/k4/k4-on.json`, per-app evidence under `.cache/k4/runs-on/<pkg>/`;
-  new tests `crates/acos-apk/src/manifest.rs` (typed values, resource reference,
-  a real corpus APK) and `crates/acos-services/tests/k4_metadata.rs` (flag
+  new tests `crates/raydo-apk/src/manifest.rs` (typed values, resource reference,
+  a real corpus APK) and `crates/raydo-services/tests/k4_metadata.rs` (flag
   gating on every `PackageItemInfo` reply + Bundle parcel round trip).
 - **Regression / false pass:** none measured: ON is >= OFF at every rung with
   **zero per-app regressions** (`tools` diff in `results/compat/K4.md` §2), and
   no app that passed at K3 dropped a rung in either mode.
 - **Conclusion / next:** accepted; it is what lets E5.6's provider delivery
   become the default (K4 §3). Remaining, sized in K4 §6: `<instrumentation>`
-  metadata and `<meta-data>` under `<manifest>`-level elements ACOS still does
-  not model; the non-ART (`acos-runtime`) path materialises `metaData` as `null`
+  metadata and `<meta-data>` under `<manifest>`-level elements Raydo still does
+  not model; the non-ART (`raydo-runtime`) path materialises `metaData` as `null`
   because it builds `ApplicationInfo` through the Java bridge rather than through
   these parcelables.
 
@@ -1534,7 +1534,7 @@ is real variance, not a leak; the 10–12 MiB median saving survives.
   256-byte Parcel (`IPCThreadState` ctor: `mIn.setDataCapacity(256)`, and
   `talkWithDriver` sets `read_size = mIn.dataCapacity()`), and the kernel driver
   never copies a *partial* command — a command either fits or stays queued.
-  ACOS's `flush_pend` copied `min(pend_len, read_size)`, so 7 providers
+  Raydo's `flush_pend` copied `min(pend_len, read_size)`, so 7 providers
   (7 x 40 + 8 = 288 bytes) were cut inside the 7th `BR_INCREFS`; the leftover
   pointer word was then read as a command
   (`IPCThreadState::executeCommand` default branch, `BAD COMMAND %d`).
@@ -1560,7 +1560,7 @@ is real variance, not a leak; the 10–12 MiB median saving survives.
   never wrong; the marshal was correct and the driver's refill was not.
 - **Fidelity / evidence:** `results/compat/K4.md` §4,
   `.cache/k4/runs-dbg-e3g/net.cozic.joplin/` (E3G trace + logd),
-  `crates/acos-binder-peer/native/binder_driver.c` (`br_cmd_len`/`flush_pend`).
+  `crates/raydo-binder-peer/native/binder_driver.c` (`br_cmd_len`/`flush_pend`).
 - **Regression / false pass:** none; the corpus ON funnel after the fix is
   >= the pre-fix one at every rung, and the K3-off default funnel is unchanged
   (`results/compat/K4.md` §2). A host-side C unit test for `flush_pend` would need
@@ -1580,7 +1580,7 @@ is real variance, not a leak; the 10–12 MiB median saving survives.
   per-crate test set were **not** run before the checkpoint bound, so no funnel
   delta is claimed. Everything below is either a unit test, a boot-image dex
   check, or a targeted real-ART smoke from the earlier K5 pass (marked).
-- **Signing certificates (`crates/acos-apk/src/signing.rs`, `apk.rs`):**
+- **Signing certificates (`crates/raydo-apk/src/signing.rs`, `apk.rs`):**
   - v1 blocks are read with `MAX_SIGNATURE_BLOCK_BYTES` = 1 MiB, a
     `MAX_SIGNATURE_BLOCK_RATIO` = 200 deflate ratio cap, and a capped
     `read_to_end` (the zip size field is untrusted). Violations are
@@ -1594,17 +1594,17 @@ is real variance, not a leak; the 10–12 MiB median saving survives.
     `SignerInfo` issuer+serial instead of assuming chain[0].
   - `Apk::signing_certificates_error` records the reason (`PMS` still sees an
     empty array rather than a wrong one).
-  - Tests: `acos-apk` lib 14/14 (scheme chain-vs-leaf, v3-over-v2, malformed-v3
+  - Tests: `raydo-apk` lib 14/14 (scheme chain-vs-leaf, v3-over-v2, malformed-v3
     no-downgrade, oversized block, v1 sid selection, declared-size/ratio/lying-
     reader caps).
   - **RedReader**: the exact 832-byte F-Droid DER is embedded in
-    `acos-runtime/tests/parcelable_java.rs`; the **real framework
+    `raydo-runtime/tests/parcelable_java.rs`; the **real framework
     `PackageInfo.CREATOR.createFromParcel`** decodes the Rust-built
     `PackageInfo` and re-emits identical bytes (`parcelable_java` 1/1). The ART
     guest's `OPENSSL_internal:DECODE_ERROR` therefore is not explained by the
     Rust framing; it remains open (hypothesis: the guest decodes a different
     reply, or the peer pipe truncates a >2 KiB reply). Not claimed fixed.
-- **Guest uid (`crates/acos-art/src/lib.rs`):** `ACOS_ART_GUEST_UID` now
+- **Guest uid (`crates/raydo-art/src/lib.rs`):** `RAYDO_ART_GUEST_UID` now
   returns `Result`; only `host` (explicit A/B) or the PMS fixture uid 10192 are
   accepted. Malformed/other numeric values are `INVALID_GUEST_UID`, never a
   silent host-uid fallback. The application-created marker now records
@@ -1618,7 +1618,7 @@ is real variance, not a leak; the 10–12 MiB median saving survives.
   so this is **uid fidelity, not host-level isolation**; each session gets its
   own `/data/app-data` bind (a previous session's directory is absent), and no
   cross-session isolation beyond that is claimed.
-- **Services (`crates/acos-services/src/extras.rs`):** `trust` keeps read paths
+- **Services (`crates/raydo-services/src/extras.rs`):** `trust` keeps read paths
   (`isDeviceLocked/Secure/TrustUsuallyManaged/ActiveUnlock`) and now **rejects**
   every setter/listener transaction with `UnsupportedOperationException`.
   `restrictions.requestPermission` is a void call in the API-34 proxy (verified
@@ -1626,7 +1626,7 @@ is real variance, not a leak; the 10–12 MiB median saving survives.
   payload; the old null-`IntentSender` word was removed. `createLocalApprovalIntent`
   (transaction 6, `readTypedObject`) answers null. `location.geocoderIsPresent`
   code 12 + `readBoolean` were re-verified against the boot image.
-- **Software keystore:** now **opt-in** (`ACOS_ART_KEYSTORE=on`); default runs
+- **Software keystore:** now **opt-in** (`RAYDO_ART_KEYSTORE=on`); default runs
   keep the honest `KeyStoreException: AndroidKeyStore not found`. The advisor's
   fix list (KeyInfo software level, purposes/modes/padding, import
   `ProtectionParameter`, attestation refusal, persistence failures, 0600,
@@ -1673,7 +1673,7 @@ is real variance, not a leak; the 10–12 MiB median saving survives.
 ### E5.10b — K5 on the final merged tree (`8abc23d` = K5 + main `e4066d6`), 2026-11-14
 
 Reference arm: a `e4066d6` binary built in `.cache/k5-main-target` (the shared
-`target/release/acos` predates the density fix and was not used). All runs under
+`target/release/raydo` predates the density fix and was not used). All runs under
 `run-exclusive.sh` + `guarded.sh`.
 
 1. **Branch reattachment.** The worktree was detached at `57d5b6b` while the
@@ -1702,7 +1702,7 @@ Reference arm: a `e4066d6` binary built in `.cache/k5-main-target` (the shared
    plugin-registration path, so it is unresolved and not K5-attributable.
    First-frame p50/p90: K5 625.5/1427.6 and 612.4/1421.9 ms vs main
    626.1/1416.1 and 664.0/1446.7 ms.
-5. **Crate tests:** `acos-apk` lib 18/18; `acos-services`/`acos-art`/`acos-aidl`
+5. **Crate tests:** `raydo-apk` lib 18/18; `raydo-services`/`raydo-art`/`raydo-aidl`
    green except one pre-existing env-race flake in `sandbox_s5`
    (`refuses_to_run_when_no_cgroup_can_be_created`, passes 7/7 on re-run, fails
    only with `--test-threads=1`).
@@ -1717,25 +1717,25 @@ semantics vs AOSP, uid escape analysis) before any merge.
 - **Date / commit:** 2026-11-13; worktree `/home/user/.paseo/worktrees/3oxa6xao/w7`, branch
   `wm-w7-insets` (off `main` `1191da7`). Real ART guest; no phone; all runs under the host-wide
   `run-exclusive.sh` lock and `guarded.sh --mem 8G`.
-- **Question / goal:** GR1 E13.1(b) measured RefApp's footer 60 px (24 dp) low on ACOS: the WMS shim
+- **Question / goal:** GR1 E13.1(b) measured RefApp's footer 60 px (24 dp) low on Raydo: the WMS shim
   handed the app an already-carved window (`DecorView [0,108][1080,2400]`) and a real `InsetsState`
   calculated to zero, while the phone reported status/gesture insets the app consumed itself. Can
   the window manager model AOSP's full-display frame + reported insets, without special-casing an
   app, and without weakening a verification assertion?
-- **Where the carve was:** `crates/acos-art/guest/java/dev/acos/art/LaunchMain.java:2821`
+- **Where the carve was:** `crates/raydo-art/guest/java/dev/acos/art/LaunchMain.java:2821`
   (`APP_H = PANEL_H - STATUS_INSET - NAV_INSET`, fed to `DisplayInfo.appHeight`) and
-  `crates/acos-wm/src/wms.rs:742` (`compute_frame_for_requested`: `window_bounds =
-  display.app_bounds`), built from `crates/acos-wm/src/display.rs:183`
+  `crates/raydo-wm/src/wms.rs:742` (`compute_frame_for_requested`: `window_bounds =
+  display.app_bounds`), built from `crates/raydo-wm/src/display.rs:183`
   (`app_bounds = Rect(0,status,width,height-nav)`). Because the frame excluded the bars,
   `InsetsState.calculateInsets(mWinFrame, …)` returned zero; that is why `--nav-inset` alone never
   moved RefApp's footer.
-- **Change:** new `ACOS_WM_INSETS=carve|report` selector (plus `acos launch --insets`,
-  `acos-art launch --insets`, and the serve/MCP `acos_launch` field). `report` follows
+- **Change:** new `RAYDO_WM_INSETS=carve|report` selector (plus `raydo launch --insets`,
+  `raydo-art launch --insets`, and the serve/MCP `raydo_launch` field). `report` follows
   `WindowLayout.computeFrames`: start at the full display, subtract only the client's
   `fitInsetsTypes`/`fitInsetsSides`; `PhoneWindow.generateLayout` sends 0/0 for a non-floating
   Activity, so it gets the full display and DecorView consumes the reported insets, while a floating
   dialog keeps the default `systemBars()` fit. The guest derives `DisplayInfo` and the merged
-  `Configuration` from the same selector; `acos-verify` publishes display-origin `[0,0]`. New
+  `Configuration` from the same selector; `raydo-verify` publishes display-origin `[0,0]`. New
   edge-to-edge fixture `fixtures/apps/insets-probe` (targetSdk 35) prints the root insets + frames,
   with `scenarios/w7-insets-report.yaml` and `scenarios/w7-insets-carve-negative.yaml`. Default
   remains `carve`.
@@ -1748,7 +1748,7 @@ semantics vs AOSP, uid escape analysis) before any merge.
   y=0, `statusBarBackground`/`navigationBarBackground` appear). Same for the dialog fixtures.
 - **Result (RefApp, phone reference):** stored device `elements.json` footer band is
   `[2022,2151]` in the 1080x2292 cropped reference = display `[2130,2259]`. `report` with the
-  phone's actual bottom inset (`nav=80`, `ACOS_ART_{WIDTH,PANEL_HEIGHT,DENSITY,STATUS_INSET,NAV_INSET}
+  phone's actual bottom inset (`nav=80`, `RAYDO_ART_{WIDTH,PANEL_HEIGHT,DENSITY,STATUS_INSET,NAV_INSET}
   =1080,2400,400,108,80`) puts the footer at display `[2130,2259]`: **delta 0 px**. SSIM vs the
   stored device reference rises from GR1's 0.84854 (or 0.74518 recomputed with the committed
   8x8-grayscale method) to **0.87960**; >16/255 differing pixels fall 14.56 % → 7.20 %, mean abs
@@ -1769,7 +1769,7 @@ semantics vs AOSP, uid escape analysis) before any merge.
   **0 false passes**; all 12 `scenarios/negative/*` fail correctly in both arms.
   `refapp-home` under the stock animated profile times out at the welcome capture on both arms, and
   the **main** binary reproduces that timeout (pre-existing continuous-animation/settle wall, R2);
-  with `--animations off` + `ACOS_STRICT_SETTLE_CONFIRM_MS=0` + phone geometry nav 80 it passes
+  with `--animations off` + `RAYDO_STRICT_SETTLE_CONFIRM_MS=0` + phone geometry nav 80 it passes
   **14/14 under `report`** (and stops at the Skip tap under `carve`, whose local visible rect clips
   the bottom row).
 - **A/B (M3/M4, ART lock, host load recorded):** M3 cold 408.77 → 402.23 ms (−1.6 %, noise); M4
@@ -1777,10 +1777,10 @@ semantics vs AOSP, uid escape analysis) before any merge.
   Load1 per M4 rep: carve 3.89/1.65/2.72, report 1.90/0.55/2.89; MemAvailable 46.4–47.5 GiB.
   The stock cold phase refuses the report tree (`EXPECT_NODES=12` vs the 14 nodes with the two
   system-bar backgrounds); the direct P7 run changes only that measurement constant.
-- **Regression / false pass:** `cargo test --offline -j2 --no-fail-fast -p acos-wm -p acos-services
-  -p acos-verify -p acos-art -p acos-cli` rc=0 (79 binaries). The full workspace run is still
-  blocked by the pre-existing `acos-vm --test render_views` hang (hangs standalone too; `acos-vm`
-  does not depend on any W7 crate) and the pre-existing `acos-arm64`/qemu + frozen-VM failures.
+- **Regression / false pass:** `cargo test --offline -j2 --no-fail-fast -p raydo-wm -p raydo-services
+  -p raydo-verify -p raydo-art -p raydo-cli` rc=0 (79 binaries). The full workspace run is still
+  blocked by the pre-existing `raydo-vm --test render_views` hang (hangs standalone too; `raydo-vm`
+  does not depend on any W7 crate) and the pre-existing `raydo-arm64`/qemu + frozen-VM failures.
   **0 false passes.** No assertion was loosened.
 - **Conclusion / next:** the window model is now a selector, and `report` is faithful enough to hit
   the device footer exactly (0 px) and improve SSIM. Making it the default needs either (a) the
@@ -1809,22 +1809,22 @@ semantics vs AOSP, uid escape analysis) before any merge.
   the existing `loop10` pattern, record per-cell p90/per-session ΣPss/anon+shmem/host CPU, and add one
   concurrency harness for the corpus and RefApp rather than hand-driving sessions.
 - **Implementation + commits:** tool only (rule: code changes limited to `tools/bench/**`).
-  `tools/bench/acos_bench.py`: `loop20`/`loop30` phases + `loop_n{20,30}_*` metrics; per-cell cohort
+  `tools/bench/raydo_bench.py`: `loop20`/`loop30` phases + `loop_n{20,30}_*` metrics; per-cell cohort
   block (p50/p90/p95/max, host CPU%, host cgroup, per-session ΣPss and anon+shmem from a 1 Hz sampler
-  on the P5 serve tree, the raw per-sample series), no change to any existing metric. `tools/bench/acos-bench.sh`:
+  on the P5 serve tree, the raw per-sample series), no change to any existing metric. `tools/bench/raydo-bench.sh`:
   `loop20|loop30` groups (24G, 700 s). **new** `tools/bench/s3_scale.py`: `--mode compat` (42-APK
   queue, N workers, launch→first frame→fast tree→destroy) and `--mode refapp` (N sessions behind a
   barrier, fast settle, immediate + 2 s tree, 5 s held for the memory read, crash scan of
   `session-exit.json`); reuses `d2_warm.Serve`, `WarmSampler`, `benchlib`. Results:
   `results/bench/S3.md`, `results/bench/S3-summary.json`,
-  `results/bench/S3-evidence/loop-n20-reset-{nofreshframe,guestexited}.json`. Binary `acos` sha256
+  `results/bench/S3-evidence/loop-n20-reset-{nofreshframe,guestexited}.json`. Binary `raydo` sha256
   `a90b839d…` (release, real ART).
 - **Benchmark method + environment + host load:** 24 loop cells (N=1/5/10/20 × animations on/off × 3
   reps, arms interleaved `on,off`/`off,on`/`on,off`), 4 N=30 ceiling reps (3 on, 1 off), 4 compat runs
   (2 × N=5, 2 × N=10), 6 RefApp runs (2 × N=1/5/10), 1 P11/scenarios false-pass group, 2 failure
   reproductions (11 P5 reps at N=20). One `run-exclusive.sh --task S3 -- tools/guard/guarded.sh --mem 24G`
   acquisition per cell, **lock hold (elapsed − queue) 8–151 s**, every acquisition < 10 min. Host:
-  Ryzen 9 9950X, 32 threads, 61,908 MiB; scratch `.cache/s3/**`, `ACOS_FONT_DIR` set, `ACOS_BOOT_DIR`
+  Ryzen 9 9950X, 32 threads, 61,908 MiB; scratch `.cache/s3/**`, `RAYDO_FONT_DIR` set, `RAYDO_BOOT_DIR`
   unset, no `/tmp`. **Interleaved with other agents** (recorded, not avoided): GR3 51 acquisitions,
   K4 20, H15 20, MG6 16, MG5 15, W7 8, H13 3, MG4 3, K5 2 in the same window; queue waits 0–483 s;
   every cell states its own load1 (loops 0.71–3.52; N=30 5.1–13.0; compat 2.7–4.1; RefApp 2.5–5.9) and
@@ -1917,7 +1917,7 @@ semantics vs AOSP, uid escape analysis) before any merge.
 - **Bottleneck investigated:** E3.4 §1.2 could not quote the off-arm GiB-min at all. `WarmSampler`
   (d2_warm) re-walked `/proc` for guest cgroups once a second, so guests living < 1 s (every
   animations-off task, every short compat app) were absent from most samples, and `session_pss()`
-  summed `acos serve`'s *current* children, so a relaunch burst read launchers without guests
+  summed `raydo serve`'s *current* children, so a relaunch burst read launchers without guests
   (off N=20: 2.7 / 0.0 / 51.5 MiB per session).
 - **Baseline (p50):** main N=20 loop, off arm 530.8/534.6 ms/task, on arm 1467–1490 ms; published
   denominators 1414.2 (off) / 603.0 (on) tasks·GiB⁻¹·min⁻¹ (anon+shmem) and 65 MiB/session, of which
@@ -1926,14 +1926,14 @@ semantics vs AOSP, uid escape analysis) before any merge.
   guest scopes **on creation** (one `listdir` of the slice the job scope lives in, ownership proved by
   walking the new scope's own ppid chain; the 1 s `/proc` walk kept as a backstop), read the kernel's
   monotone `memory.peak` per scope as a sampling-independent cross-check, and charge Pss **per session
-  id** (run-tree path in the guest's cmdline, `<ACOS_SERVE_ARTIFACTS>/<session>/…`) instead of per
+  id** (run-tree path in the guest's cmdline, `<RAYDO_SERVE_ARTIFACTS>/<session>/…`) instead of per
   current child. Report coverage and the sampler's own thread CPU beside every number.
 - **Implementation + commits:** `tools/bench/benchlib.py` (`ChurnSampler` + `_pid_chain_hits`, `cgroup_procs`,
-  `thread_cpu_seconds`), `tools/bench/acos_bench.py` (`phase_loop` runs it *beside* the legacy sampler
+  `thread_cpu_seconds`), `tools/bench/raydo_bench.py` (`phase_loop` runs it *beside* the legacy sampler
   and records `cohort.memory_s3c`; new metric `loop_n<N>_tasks_per_gib_min_net_s3c`),
   `tools/tests/test-benchlib.py` (+4 tests, 232 pass). Commit on `bench-s3c-sampler`.
 - **Method + environment + host load:** N=20 agent loop, counter fixture, 1 warm-up + 5 measured tasks
-  per session, 20 sessions in one `acos serve`, real ART (`acos bench` release binary `7fb5e56064d3…`,
+  per session, 20 sessions in one `raydo serve`, real ART (`raydo bench` release binary `7fb5e56064d3…`,
   unchanged main build, so before/after is a **paired sampler** comparison in the *same* cohort window
   rather than two campaigns). Host Ryzen 9 9950X, 32 threads, 61.9 GiB; one
   `run-exclusive.sh --task s3c -- tools/guard/guarded.sh --mem 8G --time 400` acquisition per rep;
@@ -1975,7 +1975,7 @@ semantics vs AOSP, uid escape analysis) before any merge.
 - **Experiment ID / name:** B4 — a broken launch can never be reported as a fast/good number (H17 follow-up, backlog `H17b`).
 - **Responsible agent:** B4 (worktree `.paseo/worktrees/3oxa6xao/b4`, branch `bench-b4-harness` off `main`
   `142851b`). Tooling only; no product code touched.
-- **Bottleneck investigated:** `acos_bench.py`'s M6 loop ignored the initial `launch()` result, so an
+- **Bottleneck investigated:** `raydo_bench.py`'s M6 loop ignored the initial `launch()` result, so an
   `APK_IO`/launch failure surfaced as 20 fast `SESSION_NOT_FOUND` reset refusals (~0.009 ms) and the
   phase still returned `ok=True`. The same “record the number, ignore the verdict” pattern existed in
   the P5 loop (failed tasks entered `loop_total`), `s3_scale.py` (failed launches/trees entered
@@ -1988,7 +1988,7 @@ semantics vs AOSP, uid escape analysis) before any merge.
   reply is checked; a failed step is counted with its error code and can never enter a latency array;
   any harness-level failure makes the phase/cohort exit non-zero; PNGs are capped; the S3c
   `ChurnSampler` is the one memory sampler, with coverage printed beside every GiB number.
-- **Implementation + commits:** `tools/bench/acos_bench.py` (`StepFailures`, checked M4/M6/M7/M8/tap/
+- **Implementation + commits:** `tools/bench/raydo_bench.py` (`StepFailures`, checked M4/M6/M7/M8/tap/
   destroy/M6 launch, latency-only-good `add()`, fail-closed `phase_loop`, `--keep-screens`,
   `--m6-apk` diagnostic), `results/art-runtime/evidence/P5/p5_loop.py` (bootstrap check, verified-only
   latency, error codes, ChurnSampler, coverage, screenshot cap), `tools/bench/s3_scale.py`
@@ -2029,7 +2029,7 @@ semantics vs AOSP, uid escape analysis) before any merge.
 - **Date / commit:** 2026-11-13; worktree `/home/user/.paseo/worktrees/3oxa6xao/gr3`, branch
   `refapp-gr3-flows`, off `main` `f6a81c4`.
 - **Question / goal:** GR1/GR2/E13.4 reached Home and Analytics. What is reachable next in the
-  owner's app, can scenarios assert real state there, and what is the lowest ACOS layer behind the
+  owner's app, can scenarios assert real state there, and what is the lowest Raydo layer behind the
   failures? (Orchestrator priority: the welcome screen never strictly settles; name what animates,
   root-cause the `probe-floor` starvation, and propose — not implement — a verification-semantics
   change for screens that animate forever.)
@@ -2064,7 +2064,7 @@ semantics vs AOSP, uid escape analysis) before any merge.
     even after a sample arrived. Under a 60 fps Reanimated loop that is ~50 full tree walks/s on the
     main thread shared with the animation; the probe sample stops advancing (`probe-floor`,
     `tree_age_ms` ~12 s). **Fix:** wake at 50 ms and only when the newest probe sequence has not
-    advanced since the previous request (`ACOS_STRICT_SETTLE_WAKE_MS`). A drawing screen uses its
+    advanced since the previous request (`RAYDO_STRICT_SETTLE_WAKE_MS`). A drawing screen uses its
     own dirty samples; an idle screen still gets a wake. This removes the host flood; it does not
     make an endlessly animating screen settle.
   - **(c) semantics:** options + false-pass analysis in `results/refapp/GR3.md` §4.3: (1) stable
@@ -2075,7 +2075,7 @@ semantics vs AOSP, uid escape analysis) before any merge.
   - **(d) which screens settle:** Home, Analytics, Settings hub/pages, search results/word,
     Anki blocked and WaniKani connect settle strictly; welcome and the three onboarding pages do
     not.
-- **ACOS changes:** scenarios can request the API's existing fast input rule (`tap`/`type`/`key`
+- **Raydo changes:** scenarios can request the API's existing fast input rule (`tap`/`type`/`key`
   `settle: strict|fast`; protocol schema + executor + backend + `TrustGuard`); ART strict-settle
   probe wake pacing (above). No settle/selector/visibility/assertion semantics changed.
 - **Fidelity / evidence:** `art-reference`, real ART guest, host-observed pixels. Evidence:
@@ -2084,13 +2084,13 @@ semantics vs AOSP, uid escape analysis) before any merge.
   typed token). Per-run JSON/tree/frames in `.cache/gr3/runs/` (gitignored).
 - **Regression / false pass:** 5/5 negative controls fail/`ASSERTION_FAILED`; all 8 positive gates
   pass and `T03-render-wrong` fails as required; `cargo test --release --offline` green for
-  `acos-protocol`/`acos-verify`/`acos-art` and `acos-cli` with the same pre-existing
+  `raydo-protocol`/`raydo-verify`/`raydo-art` and `raydo-cli` with the same pre-existing
   `serve_daemon` socket flake (passes standalone). `refapp-tabs`' one failure is `GUEST_EXITED`
   (R2a), never a pass.
 - **Conclusion / next:** RefApp's post-Home product surface is now executable and asserted on real
   ART; the onboarding animation wall is honest and instrumented. Remaining: owner decision on
   animating-screen semantics; R2a/R2b first-paint + SIGSEGV root cause; a real lesson needs
-  AnkiDroid or a WaniKani account (data, not ACOS).
+  AnkiDroid or a WaniKani account (data, not Raydo).
 
 ## E13.8 — G3d/G3c: the RefApp launch SIGSEGV is libc's GWP-ASan backtrace chase walking off the stack, and the launch's first frame is now the app's content frame — PASS (root cause named, 40/40 launches, 0 thin first frames) ; re-verified 2026-11-14: 30/30 launches, 0 SIGSEGV, 0 one-node frame, 9/30 labelled placeholder
 
@@ -2109,7 +2109,7 @@ semantics vs AOSP, uid escape analysis) before any merge.
 - **Method:** (a) symbolise the fault against the image's own libc (BuildId `fa3379…`), resolve the
   only GOT reference to the chase, and check every sysroot/RefApp `.so` for an import (none);
   (b) A/B the one input that decides GWP-ASan, `GWP_ASAN_PROCESS_SAMPLING` (libc's own lottery
-  `arc4random % 128` unless set), with `ACOS_ART_GWP_ASAN={libc,on,off}`; (c) 60/3/40 guarded RefApp
+  `arc4random % 128` unless set), with `RAYDO_ART_GWP_ASAN={libc,on,off}`; (c) 60/3/40 guarded RefApp
   launches through `run-exclusive.sh --task G3CD` + `guarded.sh --mem 8G`, first frame + a 2 s-later
   tree per rep (`.cache/g3cd/loop.py`); (d) the 5 RefApp scenarios 3× and their 5 negative controls,
   the 8 positive gates + 3 fail-by-design controls.
@@ -2126,14 +2126,14 @@ semantics vs AOSP, uid escape analysis) before any merge.
 
   | arm | n | pass | crash | thin (10-node skeleton) first frame | launch p50 / p90 | host load1 |
   |---|---:|---:|---:|---:|---|---|
-  | before: libc's own GWP-ASan lottery (`ACOS_ART_GWP_ASAN=libc`) | 60 | 59 | 1 (`GUEST_EXITED`, exit 1 **before** the first frame — *not* the SIGSEGV shape; no record kept, unclassified) | **20/59 (34 %)** | 2.336 s / 2.408 s | 1.8–4.7 |
-  | forced: GWP-ASan on (`ACOS_ART_GWP_ASAN=on`) | 3 (+1) | 0 | **4/4 SIGSEGV** at the chase | — | dies in launch | 2.4–2.5 |
+  | before: libc's own GWP-ASan lottery (`RAYDO_ART_GWP_ASAN=libc`) | 60 | 59 | 1 (`GUEST_EXITED`, exit 1 **before** the first frame — *not* the SIGSEGV shape; no record kept, unclassified) | **20/59 (34 %)** | 2.336 s / 2.408 s | 1.8–4.7 |
+  | forced: GWP-ASan on (`RAYDO_ART_GWP_ASAN=on`) | 3 (+1) | 0 | **4/4 SIGSEGV** at the chase | — | dies in launch | 2.4–2.5 |
   | after: GWP-ASan off (**new default**) + content-aware first frame | 40 | **40** | **0** | **0/40** | 2.433 s / 2.579 s | 3.3–10.7 |
 
 - **Result 3 — G3c fixed.** `ArtSession::bind_first_frame` (both launch routes: `SessionBackend::launch`
-  for verify and `serve.rs::ensure_launch_tree` for `acos launch`/`acos_launch`) re-traverses while
+  for verify and `serve.rs::ensure_launch_tree` for `raydo launch`/`raydo_launch`) re-traverses while
   the tree is still the **window skeleton** (no text/content-desc/hint anywhere and ≤ 40 nodes) for up
-  to `ACOS_ART_FIRST_FRAME_MS` (900 ms) / 4 traversals. A retry that does not settle (an animating
+  to `RAYDO_ART_FIRST_FRAME_MS` (900 ms) / 4 traversals. A retry that does not settle (an animating
   screen) rolls the frame *and* its settle verdict back to the last settled traversal, so the wait can
   never turn a passing launch into a `TIMEOUT`; the launch step's P9 contract ("a fresh frame, not a
   settled one") is byte-for-byte preserved. A frame that never gains content is published with
@@ -2148,7 +2148,7 @@ semantics vs AOSP, uid escape analysis) before any merge.
 - **Gates:** v2-art-counter, w22-counter-reset, w54-dialog-pixels, w42-back-frame, w15-dialog-menu,
   form-validation, suite/T03-render-good, v1-offscreen-pager **pass**; suite/T03-render-wrong
   `ASSERTION_FAILED`; negative/offscreen-pager-visible `ELEMENT_OFFSCREEN`; p11-progress-timeout
-  `TIMEOUT`. `cargo test --release --offline` per crate (`acos-art`, `acos-cli`, `acos-verify`) in
+  `TIMEOUT`. `cargo test --release --offline` per crate (`raydo-art`, `raydo-cli`, `raydo-verify`) in
   `results/refapp/G3cd.md`.
 - **False passes:** 0. The negative controls all fail; an unsettled or placeholder launch frame is
   never counted as app content, and the settle-verdict rollback keeps the launch step's verdict
@@ -2157,11 +2157,11 @@ semantics vs AOSP, uid escape analysis) before any merge.
 - **Decision:** land. GWP-ASan is a *field-sampling* debug allocator: libc enables it for 1 in 128
   non-zygote processes and, when enabled, every sampled allocation unwinds through a function bionic
   itself documents as unsafe; that is not something a deterministic verification sandbox may inherit
-  (`ACOS_ART_GWP_ASAN=on` restores it for a debugging run, an explicit `GWP_ASAN_*` value is forwarded
+  (`RAYDO_ART_GWP_ASAN=on` restores it for a debugging run, an explicit `GWP_ASAN_*` value is forwarded
   verbatim, `libc` reproduces the pre-fix lottery). The launch frame now comes from the app's content
   or says it is a placeholder.
 - **Re-verification 2026-11-14 (independent repeat on `16a6ce9`, same source, fresh binaries and logs):**
-  `acos-cli` 147/147, `acos-services` 302/302, `acos-verify` 66/66 green; `acos-art` 127 passed +
+  `raydo-cli` 147/147, `raydo-services` 302/302, `raydo-verify` 66/66 green; `raydo-art` 127 passed +
   1 failed in a single-process run — `sandbox_s5::allocator_bomb_…`, which loses the pid budget to the
   parallel `fork_bomb` test (48 `/bin/sh: fork: retry` lines in the window) and then sees the
   `systemd-run --user --scope` probe fail `Failed to connect to bus`; **each `sandbox_s5` test in its
@@ -2192,7 +2192,7 @@ semantics vs AOSP, uid escape analysis) before any merge.
   `refapp-dev-f344272-x86_64-release-unsigned.apk` (sha256 `e04c7ffc…`). Reported in
   `results/refapp/GR4.md`; evidence `results/refapp/evidence/GR4/`.
 - **Question / goal:** extend verified RefApp coverage past the five merged flows, with
-  deliberately-wrong twins, and record anything ACOS cannot reach or render as a wall (code, lowest
+  deliberately-wrong twins, and record anything Raydo cannot reach or render as a wall (code, lowest
   layer, AOSP reference, bug vs missing feature). No fixes in `crates/`.
 - **Inputs / method:** one scenario file per claim plus one negative twin each; batches under a
   single ART-lock acquisition per group (`tools/art-runtime/run-exclusive.sh --task gr4 --
@@ -2232,7 +2232,7 @@ semantics vs AOSP, uid escape analysis) before any merge.
   before/after hub captures and the before/after page captures were **byte-identical** (0 changed
   pixels). v2 moves the value off the default and back; Backlog `G4c` files the harness gap (nothing
   notices a no-op tap; comparing the bound captures does).
-- **Walls / defects found:** **no new blocking ACOS wall**; GR3's data walls (AnkiDroid absent, no
+- **Walls / defects found:** **no new blocking Raydo wall**; GR3's data walls (AnkiDroid absent, no
   WaniKani token) still stand and were not fabricated. Two observations, filed as Backlog rows and
   not fixed here: `G4a` — the tree reports `visible=false` for the bottom bar's active label whose
   glyphs the app **does** paint in the same bound frame (carve mode's 128 px bottom band; a
@@ -2249,11 +2249,11 @@ semantics vs AOSP, uid escape analysis) before any merge.
 - **Conclusion / next:** RefApp's post-Home surface now includes modals, cross-page persistence and a
   non-Settings tab stack, all strictly asserted on real ART. Remaining: `G4a`/`G4b` classification,
   the owner decision on animating-screen semantics (G3e), R2a/R2b, and a real lesson (needs
-  AnkiDroid or a WaniKani account — data, not ACOS).
+  AnkiDroid or a WaniKani account — data, not Raydo).
 
 ## E13.12 — G3F1: the launch's first frame is an **event**, not a traversal count — 30/30 launches bind RefApp's content frame (0 placeholders, 0 crashes), and a prelaunch guest death now keeps its evidence and is classified — PASS
 
-- **Date / commit:** 2026-11-14; worktree `/home/user/.t3/worktrees/acos/t3-d41b3b08-5ea0b20149a5a9a9`,
+- **Date / commit:** 2026-11-14; worktree `/home/user/.t3/worktrees/raydo/t3-d41b3b08-5ea0b20149a5a9a9`,
   branch `g3f1-first-frame`, off `main` `8c1941c`. APK read-only
   `.cache/refapp/refapp-dev-f344272-x86_64-release-unsigned.apk` (the one the five flows use).
   Evidence: `.cache/g3f1/loop/` (30 reps), `.cache/g3f1/suite/` (gates + flows + negatives),
@@ -2265,7 +2265,7 @@ semantics vs AOSP, uid escape analysis) before any merge.
   before the first frame its evidence and a class.
 - **Measurement that changed the design.** The pre-fix budget was not the only constraint. On this
   host RefApp's launch traversal is **unsettled** (the welcome screen runs a 10 s Reanimated timeline;
-  `acos observe --tree` 2 s later *also* reports `settle.bound: "timeout"` with 243 nodes). So:
+  `raydo observe --tree` 2 s later *also* reports `settle.bound: "timeout"` with 243 nodes). So:
   ~2/3 of launches already get an unsettled content frame from the first traversal (P9 hands it
   back); ~1/3 get a *settled skeleton* before the RN mount starts. A settle-gated retry can never
   reach content on that screen, at any budget:
@@ -2273,7 +2273,7 @@ semantics vs AOSP, uid escape analysis) before any merge.
   - a change-gated wait built on the strict settle's 24 ms "same draw stayed newest" confirmation
     validated **no sample at all** in 10 s (an animating screen changes `draw_seq` every frame, so the
     candidate restarts forever) and every such launch fell back to the placeholder;
-  - a launch with `ACOS_ART_FIRST_FRAME_MS=0` bound the skeleton at 0.83 s and the *same session* had
+  - a launch with `RAYDO_ART_FIRST_FRAME_MS=0` bound the skeleton at 0.83 s and the *same session* had
     243 nodes at +2 s — the content was there; the wait's rule, not the app, was the blocker.
 - **Method / change.** The guest's `tree` command accepts an optional `baseline_tree` (the raw probe
   tree the caller already holds). With it the strict settle's candidate must be (i) a tree ≠ baseline
@@ -2285,7 +2285,7 @@ semantics vs AOSP, uid escape analysis) before any merge.
   with `settled:false` and `awaited:"tree-change"` when only the draw commit was proven;
   `reason:"tree-unchanged"` on timeout. `ArtSession::bind_first_frame` keeps its first traversal and
   only waits when that traversal **settled on an unmounted skeleton** (≤ 40 nodes, no text), one
-  request per committed state, wall-clock bounded by `ACOS_ART_FIRST_FRAME_MS` (now the content
+  request per committed state, wall-clock bounded by `RAYDO_ART_FIRST_FRAME_MS` (now the content
   wait's budget, default **5000 ms**, measured from the end of the launch's own traversal; a caller
   `settle_timeout_ms` stays a ceiling). `FIRST_FRAME_MAX_ATTEMPTS` (8) is only a runaway guard.
 - **Result — launch stability (n=30, one exclusive lock acquisition per batch, `animations: off`,
@@ -2300,7 +2300,7 @@ semantics vs AOSP, uid escape analysis) before any merge.
   the event wait costs ~0.23 s of 3–4 committed states. The other 17 bound an unsettled content
   frame on their own traversal (`bound: "timeout"`, `traversals: 1`) — pre-existing P9 behaviour. 0 `GUEST_EXITED`, 0 SIGSEGV, no crash record
   in any rep; every session had 243 nodes at +2 s.
-- **Guarantees, unit-tested** (`cargo test -p acos-cli --bin acos g3f1`, 6/6, plus the classification
+- **Guarantees, unit-tested** (`cargo test -p raydo-cli --bin raydo g3f1`, 6/6, plus the classification
   test in `failure.rs`): late content → content frame (`traversals 2`, `event_waits 1`, settled
   `strict-event`); content never → labelled placeholder (`placeholder: true`) with the settle verdict
   **rolled back** to the last settled traversal (`settled: true`, `bound: strict-event`); a changed
@@ -2322,9 +2322,9 @@ semantics vs AOSP, uid escape analysis) before any merge.
   suite/T03-render-wrong `ASSERTION_FAILED`; negative/offscreen-pager-visible `ELEMENT_OFFSCREEN`;
   p11-progress-timeout `TIMEOUT`. `refapp-{home,tabs,settings,search,lesson}` **3/3 each (15/15)**;
   `scenarios/negative/refapp-*-wrong` **5/5 `ASSERTION_FAILED`**. 0 false passes.
-- **Crate tests (final branch):** `acos-art` 149/149 (`--test-threads=1 --skip
-  refuses_to_run_when_no_cgroup_can_be_created`, and that test alone passes), `acos-verify` 66/66,
-  `acos-services` 302/302, `acos-cli` 153 passed / 1 failed — the failure is
+- **Crate tests (final branch):** `raydo-art` 149/149 (`--test-threads=1 --skip
+  refuses_to_run_when_no_cgroup_can_be_created`, and that test alone passes), `raydo-verify` 66/66,
+  `raydo-services` 302/302, `raydo-cli` 153 passed / 1 failed — the failure is
   `w50_serve_art::an_unknown_session_is_not_routed_to_the_frozen_rust_vm`, which cannot bind its
   daemon socket in this worktree (its scratch path is 108 bytes, `AF_UNIX` max 108 with the NUL;
   measured: 107 binds, 108 `AF_UNIX path too long`). Environmental, not the diff.
@@ -2346,33 +2346,33 @@ semantics vs AOSP, uid escape analysis) before any merge.
 
 - **Experiment ID / name:** H15 — cut M6 reset (`strict` 333–342 ms / `fast` 210 ms p50); reset is 24 % of the agent loop with animations on and ~48 % with them off.
 - **Responsible agent:** H15 (worktree `3oxa6xao/h15`, branch `perf-h15-reset`, off `main` `b9a91e4`).
-- **Bottleneck investigated:** where a reset's 341 ms actually goes, phase by phase, with the pre-existing `DM6_RESET_TRACE` (engine split), `ACOS_ART_INPUT_TRACE` (launcher stages + the guest's own `ACOSLAUNCH MARK` chain with host receipt times) and two new trace-only instruments (the guest's `in_touch_mode` probe field; `P10_PROBE_ANIM_TRACE=1` names the ANIMATION-queue callbacks via `AnimationHandler`'s callback list).
+- **Bottleneck investigated:** where a reset's 341 ms actually goes, phase by phase, with the pre-existing `DM6_RESET_TRACE` (engine split), `RAYDO_ART_INPUT_TRACE` (launcher stages + the guest's own `RAYDOLAUNCH MARK` chain with host receipt times) and two new trace-only instruments (the guest's `in_touch_mode` probe field; `P10_PROBE_ANIM_TRACE=1` names the ANIMATION-queue callbacks via `AnimationHandler`'s callback list).
 - **Baseline (p50/p95, main `b9a91e4`, low load):** M6 strict **343.1 / 358.6 ms**, M6 fast **211.1 / 226.4 ms** (3 reps × 8 resets, load1 0.71–2.43); under load1 2.9–7.7 the same strict arm measured 344–392 ms. Loop: N=1 1437.6 ms/task, N=5 1441.0; animations off 490.8 / 518.3; verified rate 1.000, 0 false passes.
 - **Hypothesis + proposed solution:** the reset is dominated by per-phase fixed costs that can be overlapped or skipped (D-M6 had blamed a 150 ms quiet window, a 60 ms PNG encode, a 200 ms guest sleep and a 50 ms stop poll — all of which have since been removed, so the split had to be re-measured). Candidate wins: overlap the old guest's teardown with the new launcher's setup; stop re-probing per-launch host constants; tighten the strict bind.
 - **Result — the split (strict, animations on, rep-median):** stop **13 ms**; relaunch **185–188 ms** = bwrap+cgroup+`execve`+ART boot to first Java line **77**, `AndroidRuntime` **3**, overlays/binder-looper/attach **9**, `Application.onCreate` **46**, `LAUNCH_ACTIVITY`+first traversal/frame **18**, live probe+first sample **15**, ready line **~18**; strict frame bind **142 ms** = a framework animator run that keeps drawing **117 ms** (7 × 16.7 ms frames) + the 24 ms confirmation window (+30–41 ms including sample quantisation). `13 + 186 + 142 = 341`, observed 341 — nothing unaccounted.
 - **Finding 1 — the 117 ms is a real animator run, and it draws nothing.** `AnimationHandler$1` pumps `RippleAnimationSession` ValueAnimators (80 ms enter, 450/7000 ms exit) and a `Button` `StateListAnimator` on every fresh Activity in touch mode (`in_touch_mode true`, no input). Each frame increments the guest's `draw_seq`, so the strict rule ("the same draw stayed newest for 24 ms") waits the run out. Four PNGs captured inside the window are **byte-identical** to the frame 1 s later (`sha 629611df…`, 9 545 882 bytes) — the picture never changes. With `animations: off` the same bind is **50 ms**. So the strict rule as written measures redraw cadence, not visible change.
 - **Finding 2 — the 186 ms boot is cold-boot, not overhead.** 77 ms to the first Java line (systemd scope + bwrap + ART runtime init + boot-image map), 46 ms `BIND_APPLICATION`, 18 ms first traversal. A zygote/warm pool is the only lever and was declined by the owner (H3); the H13 shared image changes it by ≤ 10 ms (203 → 190 ms) for +3.6 s on a serve's first launch.
 - **Finding 3 — 7 ms/launch was pure waste.** `RunCgroup::prepare` ran two `systemd-run --user --scope … true` capability probes on *every* guest start (4.2–4.9 + 2.2–2.8 ms measured) for per-boot constants.
-- **Implementation + commits:** (a) **shipped**: `cgroup.rs` caches that capability (in-process `OnceLock` + a `<ACOS_ART_DATA>/cgroup-capability.json` stamp keyed by the kernel boot id, `publish_atomic`, boot-id/garbage/missing-key unit test; a stale positive still cannot create an unbounded run because `confirm()` reads back `memory.max`/`memory.swap.max`/`pids.max` before the guest continues), `launch.rs` points the cache at the resolved `ArtRoot`; (b) **diagnostics kept, inert by default**: the guest's `in_touch_mode` field and `P10_PROBE_ANIM_TRACE` animator naming (`LaunchMain.java`, `launch.rs` trace-once plumbing). Nothing else changed: no overlap handshake, no strict-rule change, no zygote.
-- **Benchmark method + environment + host load:** real ART, release, AMD Ryzen 9 9950X (32 threads, 61 GiB), `fixtures/build/apps/counter.apk`, one `run-exclusive.sh --task H15` + `guarded.sh --mem 8G` acquisition per arm (all < 10 min), interleaved base/fixed arms in the same window; M6 = 3 reps × 8 resets per arm with `DM6_RESET_TRACE` + `ACOS_ART_INPUT_TRACE` on; loop = `tools/bench/acos-bench.sh --phases loop1,loop5`, 3 reps, 0 false passes. Load1 per arm recorded (0.71–2.43 for the headline window; 2.78–7.72 for the cross-check). `MemAvailable` ≥ 45 GiB throughout.
-- **Before/after (M6, animations on, 24 resets/arm):** strict **343.1 / 358.6 → 341.1 / 347.8** (−0.6 % p50, p95 −3.0 %, inside rep noise); fast **211.1 / 226.4 → 202.9 / 213.0** (−3.9 % p50, −5.9 % p95) in the low-load window — but the fast effect is **mixed across four windows** (−8.6, −8.2, −15.9, −0.4 ms; pooled 96 resets/arm: **211.1 → 208.2 p50, p95 231.0 → 213.3**, −1.4 % p50), so the honest claim is the *mechanism* (two `systemd-run` probes ≈ 7 ms removed per launch; standalone launcher 166 → 151 ms), not a flat percentage. `acos` (engine) is byte-identical between arms (`fc53a8bc…`); only `acos-art` differs, which is exactly the change. Animations off: strict 238.7 → 224.7 (−5.9 %), fast 181.6 → 181.2 (tie). Loop: on N=1 **1437.6 → 1421.9** (−1.1 %), on N=5 **1441.0 → 1424.6** (−1.1 %), off N=1 490.8 → 501.7 (+2.2 %, inside the ±5 % threshold and inside the rep ranges), off N=5 518.3 → 516.9 (−0.3 %); `verified_rate` **1.000** in all 8 cohorts, 0 false passes.
+- **Implementation + commits:** (a) **shipped**: `cgroup.rs` caches that capability (in-process `OnceLock` + a `<RAYDO_ART_DATA>/cgroup-capability.json` stamp keyed by the kernel boot id, `publish_atomic`, boot-id/garbage/missing-key unit test; a stale positive still cannot create an unbounded run because `confirm()` reads back `memory.max`/`memory.swap.max`/`pids.max` before the guest continues), `launch.rs` points the cache at the resolved `ArtRoot`; (b) **diagnostics kept, inert by default**: the guest's `in_touch_mode` field and `P10_PROBE_ANIM_TRACE` animator naming (`LaunchMain.java`, `launch.rs` trace-once plumbing). Nothing else changed: no overlap handshake, no strict-rule change, no zygote.
+- **Benchmark method + environment + host load:** real ART, release, AMD Ryzen 9 9950X (32 threads, 61 GiB), `fixtures/build/apps/counter.apk`, one `run-exclusive.sh --task H15` + `guarded.sh --mem 8G` acquisition per arm (all < 10 min), interleaved base/fixed arms in the same window; M6 = 3 reps × 8 resets per arm with `DM6_RESET_TRACE` + `RAYDO_ART_INPUT_TRACE` on; loop = `tools/bench/raydo-bench.sh --phases loop1,loop5`, 3 reps, 0 false passes. Load1 per arm recorded (0.71–2.43 for the headline window; 2.78–7.72 for the cross-check). `MemAvailable` ≥ 45 GiB throughout.
+- **Before/after (M6, animations on, 24 resets/arm):** strict **343.1 / 358.6 → 341.1 / 347.8** (−0.6 % p50, p95 −3.0 %, inside rep noise); fast **211.1 / 226.4 → 202.9 / 213.0** (−3.9 % p50, −5.9 % p95) in the low-load window — but the fast effect is **mixed across four windows** (−8.6, −8.2, −15.9, −0.4 ms; pooled 96 resets/arm: **211.1 → 208.2 p50, p95 231.0 → 213.3**, −1.4 % p50), so the honest claim is the *mechanism* (two `systemd-run` probes ≈ 7 ms removed per launch; standalone launcher 166 → 151 ms), not a flat percentage. `raydo` (engine) is byte-identical between arms (`fc53a8bc…`); only `raydo-art` differs, which is exactly the change. Animations off: strict 238.7 → 224.7 (−5.9 %), fast 181.6 → 181.2 (tie). Loop: on N=1 **1437.6 → 1421.9** (−1.1 %), on N=5 **1441.0 → 1424.6** (−1.1 %), off N=1 490.8 → 501.7 (+2.2 %, inside the ±5 % threshold and inside the rep ranges), off N=5 518.3 → 516.9 (−0.3 %); `verified_rate` **1.000** in all 8 cohorts, 0 false passes.
 - **Why it worked / why it cannot work further:** the shipped change removes a constant 7 ms from a `fast` reset that is 100 % launch, so it shows there (−8.2 ms); the strict reset is 42 % frame bind, so 7 ms is inside its noise. The remaining 25 % target (85 ms) lives in the 117 ms animator block (§Finding 1) — it is only removable by changing the documented strict rule (content-stable confirmation instead of draw-counter stability; prize −117 ms = −34 % strict M6 and −8 %/−22 % loop, cost = an async content hash because `capture_composite` is 10–30 ms) or by letting the *agent loop's* reset step use `settle: fast` (harness change, −142 ms/task, the next strict step is what backs the verdict). Both are owner decisions, not silent edits. Zygote/warm pool would cut the 186 ms boot and is declined.
 - **Trade-offs / regressions:** none measured. `strict` p95 improved slightly; the animations-off N=1 loop +2.2 % is noise (overlapping rep ranges, and no code on that path does more work). One one-off `GUEST_EXITED` on `negative/offscreen-pager-wait` (`LOOPER_THREW: Adding window failed`) did not reproduce in 3 further fixed runs or 3 base runs — a fail-closed, named code, same family as the open R2a crash class.
-- **Gates:** v2-art-counter, w22-counter-reset, w54-dialog-pixels, w42-back-frame, w15-dialog-menu, form-validation, suite/T03-render-good, v1-offscreen-pager, p11-background, p11-delay1000, p12-progress-anim-off **pass**; suite/T03-render-wrong `ASSERTION_FAILED`; negative/offscreen-pager-visible `ELEMENT_OFFSCREEN`; negative/offscreen-pager-wait and p11-progress-timeout `TIMEOUT`. `cargo test --release --offline -p acos-cli -p acos-verify -p acos-art` green (343 tests; new cgroup test included).
+- **Gates:** v2-art-counter, w22-counter-reset, w54-dialog-pixels, w42-back-frame, w15-dialog-menu, form-validation, suite/T03-render-good, v1-offscreen-pager, p11-background, p11-delay1000, p12-progress-anim-off **pass**; suite/T03-render-wrong `ASSERTION_FAILED`; negative/offscreen-pager-visible `ELEMENT_OFFSCREEN`; negative/offscreen-pager-wait and p11-progress-timeout `TIMEOUT`. `cargo test --release --offline -p raydo-cli -p raydo-verify -p raydo-art` green (343 tests; new cgroup test included).
 - **Fidelity / evidence:** `art-reference` (real ART, release), MEASURED; `results/bench/H15.md` (tables, budget, options, risks) and `.cache/h15/` (per-arm `profile.json`/`dm6.jsonl`/`trace.log`, the four probe scripts, the 8 H6 loop artifacts, gate JSONs, both binaries).
 
 ## E2.16 — H4: an idle session now wakes only on events — 98 % fewer wakeups and 72 % less idle CPU — MEASURED (accepted)
 
 - **Experiment ID / name:** H4 — per-session periodic timers/wakeups on the idle path (B2 measured 161.7 wakeups/s and 5.28 % of one core at N=10, 0.53 %/session).
 - **Responsible agent:** H4 (worktree `3oxa6xao/h4`, branch `perf-h4-idle-cpu`, off `main` `f87818e` + T1 merge `030f7d5`).
-- **Bottleneck investigated:** S3/B2 attribution of the idle wakeup budget per session: `acos` serve 50 ms `poll` (20 s⁻¹), `acos-art` launcher ~77 s⁻¹ (7 × ~20 s⁻¹ timers + 2 × 9.6 s⁻¹), guest binder loopers 2 × 50 s⁻¹ (20 ms `pthread_cond_timedwait`), the 250 ms probe fallback (8 s⁻¹), guest main probe samples 4 s⁻¹.
+- **Bottleneck investigated:** S3/B2 attribution of the idle wakeup budget per session: `raydo` serve 50 ms `poll` (20 s⁻¹), `raydo-art` launcher ~77 s⁻¹ (7 × ~20 s⁻¹ timers + 2 × 9.6 s⁻¹), guest binder loopers 2 × 50 s⁻¹ (20 ms `pthread_cond_timedwait`), the 250 ms probe fallback (8 s⁻¹), guest main probe samples 4 s⁻¹.
 - **Hypothesis + proposed solution:** every one of those is a *polled* timeout whose condition is also signalled (socket readability, child exit, transaction broadcast, view-dirty probe events), so the timeouts are only liveness bounds and can be replaced by event waits with a long bound. Replace them: event-driven serve/launch idle loops, untimed binder-looper `pthread_cond_wait`, probe fallback 250 ms → 5 s, serve `poll` 50 ms → ≤ 1 s.
 - **Implementation + commits:** `8b3eb0c` (`LaunchMain.java` probe fallback 5 s; `launch.rs` `ServeEvent` loop + `waitid(WNOWAIT)` child watch + 1 s peer timeout; `logd.rs` 1 s; `binder_driver.c` untimed looper wait; `serve.rs` ≤ 1 s idle poll), plus the **required** `launch.rs` fix in the final commit: `wait_for_event_settled` never advanced `last_requested_seq` when a probe sample arrived, so the host stopped asking and the 5 s fallback turned that into a deterministic `w42-back-frame` strict `TIMEOUT`. The fix records the arriving sequence and resets `last_wake`, keeping G3b's 50 ms probe floor. `watchdog.rs` names the RSS sampler thread (attribution only).
-- **Benchmark method + environment + host load:** real ART, release, AMD Ryzen 9 9950X (32 threads, 61 908 MiB), `tools/bench/acos-bench.sh --groups "a:memory,latency:16G:620"`, **interleaved base/fixed arms** (base rep1, fixed rep1, base rep2, fixed rep2, base rep3, fixed rep3), 3 reps × N=1/5/10 over a 60 s idle window (`memory` phase) plus latency (3 reps × 8 samples) and an N=1 agent-loop arm. Every acquisition under `run-exclusive.sh --task H4` + `guarded.sh`. load1: base 0.80/0.68/1.11, fixed 0.78/0.74/0.69 (memory phases; loop 1.07–2.48); `MemAvailable` 46.5–47.1 GiB; no rep flagged noisy. Base binaries `acos 7fb5e560…` / `acos-art 568658342b…`; fixed `acos 740d8e54…` / `acos-art 71c1f10f…` (the same source as `df1d6088…`, which is the same release build under a different cargo feature unification; the whole fixed arm ran on one binary and `w42-back-frame` proves it carries the probe fix).
+- **Benchmark method + environment + host load:** real ART, release, AMD Ryzen 9 9950X (32 threads, 61 908 MiB), `tools/bench/raydo-bench.sh --groups "a:memory,latency:16G:620"`, **interleaved base/fixed arms** (base rep1, fixed rep1, base rep2, fixed rep2, base rep3, fixed rep3), 3 reps × N=1/5/10 over a 60 s idle window (`memory` phase) plus latency (3 reps × 8 samples) and an N=1 agent-loop arm. Every acquisition under `run-exclusive.sh --task H4` + `guarded.sh`. load1: base 0.80/0.68/1.11, fixed 0.78/0.74/0.69 (memory phases; loop 1.07–2.48); `MemAvailable` 46.5–47.1 GiB; no rep flagged noisy. Base binaries `raydo 7fb5e560…` / `raydo-art 568658342b…`; fixed `raydo 740d8e54…` / `raydo-art 71c1f10f…` (the same source as `df1d6088…`, which is the same release build under a different cargo feature unification; the whole fixed arm ran on one binary and `w42-back-frame` proves it carries the probe fix).
 - **Before/after (idle, p50 of 3 interleaved reps; per-rep p50s in `results/bench/H4.md`):** wakeups/s **34.06 / 90.22 / 160.52 → 1.21 / 2.06 / 3.08** at N=1/5/10 (**−96.4 / −97.7 / −98.1 %**); idle CPU **0.614 / 2.543 / 4.915 % → 0.166 / 0.743 / 1.394 %** of one core (**−73.0 / −70.8 / −71.6 %**), i.e. **0.491 → 0.139 %** per session at N=10 (−71.7 %). Every row is reproduced in all three reps with disjoint rep ranges. Memory is unchanged (M1 66.49 → 65.82 MiB, −1.0 %; M2 N=10 66.27 → 64.83 MiB, −2.2 %; both inside noise).
 - **Latency A/B (same interleaved window, 3 reps × 8 samples, animations on):** M4 strict 309.29 → 309.25 (−0.0 %), M4 fast 174.06 → 159.33 (−8.5 %), M5 24.69 → 24.40 (−1.2 %), M6 strict 322.81 → 325.99 (**+1.0 %**), M6 fast 190.83 → 189.90 (−0.5 %), M7 strict 41.12 → 41.20 (+0.2 %), M8 counter strict 952.90 → 950.53 (−0.2 %), M8 form strict 944.65 → 945.76 (+0.1 %), M8 fast +0.3…+0.6 %, tap ack 5 ms (tie), teardown 11 ms (tie). Largest regression **+1.0 %**, inside the ±5 % threshold and inside the overlapping rep ranges. Agent loop N=1: **1422.02 → 1406.18 ms/task (−1.1 %)**, 0.661 → 0.669 tasks/s, page-cache 278.95 → 284.61 tasks/GiB-min (+2.0 %), anon+shmem 910.77 → 890.91 (−2.2 %, noise), **verified rate 1.000 in all 6 cohorts (21/21 tasks each), 0 false passes**.
-- **Gates + tests (final tree):** 15/15 expected gate outcomes (`v2-art-counter`, `w22-counter-reset`, `w54-dialog-pixels`, `w42-back-frame`, `w15-dialog-menu`, `form-validation`, `suite/T03-render-good`, `v1-offscreen-pager`, `p11-background`, `p11-delay1000`, `p12-progress-anim-off` pass; `suite/T03-render-wrong` `ASSERTION_FAILED`; `negative/offscreen-pager-visible` `ELEMENT_OFFSCREEN`; `negative/offscreen-pager-wait` and `p11-progress-timeout` `TIMEOUT`), 0 false passes; `cargo test --release --offline -p acos-art` 149/0, `-p acos-cli` 146/0 (5 ignored), `-p acos-verify` 66/0 — 361 passed, 0 failed.
-- **Why it worked / what is left:** each removed timer polled a condition that is also signalled, so the change is a pure polling→event conversion with a long liveness bound. The remaining per-session idle wakeups are the 50 ms memory watchdog (~40 s⁻¹; two threads that disappear under measurement-only `ACOS_ART_RSS_MAX=0`) and stock ART daemons (~1 s⁻¹); the watchdog period bounds launcher RSS overshoot and has no event source, so it is left alone.
+- **Gates + tests (final tree):** 15/15 expected gate outcomes (`v2-art-counter`, `w22-counter-reset`, `w54-dialog-pixels`, `w42-back-frame`, `w15-dialog-menu`, `form-validation`, `suite/T03-render-good`, `v1-offscreen-pager`, `p11-background`, `p11-delay1000`, `p12-progress-anim-off` pass; `suite/T03-render-wrong` `ASSERTION_FAILED`; `negative/offscreen-pager-visible` `ELEMENT_OFFSCREEN`; `negative/offscreen-pager-wait` and `p11-progress-timeout` `TIMEOUT`), 0 false passes; `cargo test --release --offline -p raydo-art` 149/0, `-p raydo-cli` 146/0 (5 ignored), `-p raydo-verify` 66/0 — 361 passed, 0 failed.
+- **Why it worked / what is left:** each removed timer polled a condition that is also signalled, so the change is a pure polling→event conversion with a long liveness bound. The remaining per-session idle wakeups are the 50 ms memory watchdog (~40 s⁻¹; two threads that disappear under measurement-only `RAYDO_ART_RSS_MAX=0`) and stock ART daemons (~1 s⁻¹); the watchdog period bounds launcher RSS overshoot and has no event source, so it is left alone.
 - **Trade-offs / regressions:** none measured. Risks: the 5 s probe fallback is only safe together with the host `last_requested_seq` fix (`w42-back-frame` is the canary — it fails deterministically without it), and the binder-looper untimed wait is correct by construction (broadcast under `g.mu`) but not separately gate-proven (reverting only that file reproduces the same w42 timeout).
 - **Fidelity / evidence:** `art-reference` (real ART, release), MEASURED; `results/bench/H4.md` (method, tables, attribution, risks), `results/handoff/H4.md` (pre-fix state), `.cache/h4/results/{ab,loop}/` merged JSON/MD + raw per-rep phase files, `.cache/h4/logs/` gate and test transcripts.
 
@@ -2401,7 +2401,7 @@ semantics vs AOSP, uid escape analysis) before any merge.
 - **Finding (proven vs hypothesis):** proven — a reset can be scoped to one child of a persistent
   zygote, with a provable fresh state and siblings untouched. Not measured (no claim): any
   tasks/min or tasks/GiB-min number for this reset; the Z7 loop was not re-run, and the keeper is
-  not yet owned by `acos serve`, so the flag-on gate/RefApp runs are not possible yet.
+  not yet owned by `raydo serve`, so the flag-on gate/RefApp runs are not possible yet.
 - **Fidelity / evidence:** MEASURED on real ART, `real-ART` fidelity.
   `results/art-runtime/ZPROD1.md`, `results/art-runtime/ZPROD1/{reset-n2.json,zygote.log,
   session-0.log,session-1.log}`; design `docs/decisions/2026-11-14-zygote-prod.md`; driver
@@ -2411,8 +2411,8 @@ semantics vs AOSP, uid escape analysis) before any merge.
   session's first frame. 0 false passes. Two real defects found and fixed on the way: a zygote host
   that inherited the guest Landlock guard could not write its own contract dir (`EACCES`), and a
   silent `writeText` hid it.
-- **Conclusion / next:** keep the mechanism; **P2** wires the keeper into `acos serve`
-  (`ACOS_ART_ZYGOTE=on`), adds the per-child cgroup memory limit (F3) and then runs the Z7 loop for
+- **Conclusion / next:** keep the mechanism; **P2** wires the keeper into `raydo serve`
+  (`RAYDO_ART_ZYGOTE=on`), adds the per-child cgroup memory limit (F3) and then runs the Z7 loop for
   the ≥25 % gate. Exact commands and acceptance: `results/handoff/ZPROD1.md`.
 
 ## E2.18 — ZPROD2/ZPROD3/ZPROD3b: the persistent zygote's host half, its engine wiring and the flag-on probe path — MEASURED (unit/gateway level + real-ART gates, flag off and on)
@@ -2424,14 +2424,14 @@ semantics vs AOSP, uid escape analysis) before any merge.
 - **Question / goal:** P2 of `results/handoff/ZPROD1.md`: make the persistent zygote a *library* the
   engine can own — keeper launcher, plan dir, command FIFO, `spawn`/`kill`/`boot_epoch`/`reset`
   with file-based acks, every failure a structured `ZYGOTE_DEAD` — before any product path depends
-  on it. (Step 2 of the same task, wiring it into `acos serve`, was not reached.)
+  on it. (Step 2 of the same task, wiring it into `raydo serve`, was not reached.)
 - **Method:** a Rust port of `research/zygote-proto/z4/reset.py` steps 1–4 into
-  `crates/acos-art/src/zygote_prod.rs`, tested two ways: (a) pure functions/paths (key naming, Z4
+  `crates/raydo-art/src/zygote_prod.rs`, tested two ways: (a) pure functions/paths (key naming, Z4
   contract parsing, run-root wipe, `binds`), (b) a **mock keeper** — a `sh` script that speaks the
   exact file protocol (`<plan>/ready`, `<plan>/<tag>/{spawned,reaped,pid}`, `cmd` FIFO) with no ART,
   so the host half is proven deterministically at 0.1 s instead of 8 s per ART boot.
-- **Result:** 7/7 new tests green; `cargo test -p acos-art` 107 lib + all integration targets green
-  (0 failed, the cgroup-conditional test green when run alone with `--exact`); `-p acos-cli` 147
+- **Result:** 7/7 new tests green; `cargo test -p raydo-art` 107 lib + all integration targets green
+  (0 failed, the cgroup-conditional test green when run alone with `--exact`); `-p raydo-cli` 147
   passed / 0 failed (that crate was not modified, so this is the flag-off baseline). Proven in the
   mock-keeper test: `spawn` → child pid 101; `reset` → `previous 101`, fresh child **102**, the old
   run root wiped, **boot epoch and zygote pid unchanged**; `shutdown` leaves no keeper process.
@@ -2446,25 +2446,25 @@ semantics vs AOSP, uid escape analysis) before any merge.
 - **Fidelity / evidence:** `real-ART` not exercised in this increment (mock keeper only);
   `results/handoff/ZPROD2.md` has the exact commands, the test table and the remaining task list.
 - **Regression / false pass:** none; the only code added to the product path is a new module and one
-  `acos_art::Error::Zygote` variant — no engine line changed, so the flag-off path is untouched by
-  construction (and `-p acos-cli` 147/0 confirms it). 0 false passes; nothing is claimed at gate
+  `raydo_art::Error::Zygote` variant — no engine line changed, so the flag-off path is untouched by
+  construction (and `-p raydo-cli` 147/0 confirms it). 0 false passes; nothing is claimed at gate
   level.
 - **ZPROD3 (step 2, same number — orchestrator decision 2026-11-14): engine wiring landed.**
-  `crates/acos-cli/src/engine/zygote_host.rs` is the daemon's owner of the keepers
+  `crates/raydo-cli/src/engine/zygote_host.rs` is the daemon's owner of the keepers
   (`ZygoteHost`: one keeper per `ZygoteKey`, `prepare`/`wait_contract_and_spawn`/`kill`/
   `boot_epoch`/`shutdown_all`, `Mutex`-interior so the engine's `&self` verbs work).
   `ArtSession::start_with_zygote` adds the hook to the existing launch body and keeps
-  `start_with_options` byte-identical (it delegates with no zygote); with `ACOS_ART_ZYGOTE=on` the
-  order is prepare → launcher with `ACOS_ZYGOTE_SESSION`/`ACOS_ZYGOTE_PROBE` → `argv`+`binds` →
+  `start_with_options` byte-identical (it delegates with no zygote); with `RAYDO_ART_ZYGOTE=on` the
+  order is prepare → launcher with `RAYDO_ZYGOTE_SESSION`/`RAYDO_ZYGOTE_PROBE` → `argv`+`binds` →
   `spawn <tag>` → ready line. `reset` = old launcher group down → `kill <tag>` → fresh launcher for
   the **same** tag → `spawn`, and the reply gains `isolation:"fresh-zygote-child"`, `child_pid`,
   `previous_child_pid`, `run_root`, `zygote_boot_epoch`, `zygote_tag` and
   `memory_scope:"shared-scope (per-child accounting deferred, F3)"`. Those fields appear on the
-  reset reply, `acos_launch` and `acos_status` and **only** for a real zygote child (F3 is deferred,
+  reset reply, `raydo_launch` and `raydo_status` and **only** for a real zygote child (F3 is deferred,
   so no reply may imply a per-child limit). `ErrorCode::ZygoteDead` (`host_guard`, retryable) is the
   only outcome of a keeper failure: the launcher is killed and no exec-path session is substituted
   (§6, 0 silent fallbacks). `ServeEngine::shutdown` calls `ZygoteHost::shutdown_all`, and
-  `close`/`reset` also `kill` their own child. New `-p acos-cli` tests (mock keeper, no ART):
+  `close`/`reset` also `kill` their own child. New `-p raydo-cli` tests (mock keeper, no ART):
   flag-off touches no zygote (no keeper, no directory), reply fields exist only with a zygote child,
   dead keeper → `ZYGOTE_DEAD` + `details.zygote.fallback:"none"` + registry empty, and
   `shutdown_all` leaves no keeper pid and no child behind while the reset refork reuses the tag and
@@ -2474,10 +2474,10 @@ semantics vs AOSP, uid escape analysis) before any merge.
   boot_ms=14`), forks a child (`ZP1 forked tag=0 child=8`), serves frames and a `tap` that changes
   pixels, then the post-tap `assert_text` never gets a fresh probe sample (`capture: strict settle
   timed out (probe-floor)`, `probe_seq=41`, `tree_age_ms=1639`). Two real defects were found by
-  checking zygote facts instead of only `status=pass`: `acos verify` did not use the zygote at all
+  checking zygote facts instead of only `status=pass`: `raydo verify` did not use the zygote at all
   (fixed: one `ZygoteHost` per run) and the keeper did not export the guest seams, so the child
-  published no probe (fixed: `ACOSLAUNCH_INTERACTIVE`/`LIVE_PROBE`/`FRAME_WAIT_SECS`/
-  `ACOS_INPUT_ACK_MS`/`ACOS_ZYGOTE_PROBE` on the keeper). No flag-on claim is made; the exact
+  published no probe (fixed: `RAYDOLAUNCH_INTERACTIVE`/`LIVE_PROBE`/`FRAME_WAIT_SECS`/
+  `RAYDO_INPUT_ACK_MS`/`RAYDO_ZYGOTE_PROBE` on the keeper). No flag-on claim is made; the exact
   evidence and the next probe-floor diagnostic are in `results/handoff/ZPROD3.md`.
 - **ZPROD3b (same number, same branch, orchestrator decision 2026-11-14): the flag-on probe path —
   PASS.** Root cause, proven not hypothesised: the guest's demand probe is its **stdin**
@@ -2496,7 +2496,7 @@ semantics vs AOSP, uid escape analysis) before any merge.
   Fifo}` sends the wake there; the exec path keeps its own stdin pipe unchanged. Strict settle was
   **not** touched (a stale sample still cannot back a pass). 3 new unit tests (wakes delivered in
   order, vanished reader cannot `EPIPE`/break the next wake, guest source installs the FIFO before
-  its sandbox) green; `-p acos-cli` and `-p acos-art` suites green (`CLI_RC=0`, `ART_RC=0`).
+  its sandbox) green; `-p raydo-cli` and `-p raydo-art` suites green (`CLI_RC=0`, `ART_RC=0`).
   **Flag ON PASS**: `v2-art-counter`, `w22-counter-reset`, `refapp-home` pass (the post-tap
   `04-assert_text` that used to time out now passes; tap `strict-event`, `pixels_changed=true`),
   `suite/T03-render-wrong` and `negative/refapp-home-wrong` fail `ASSERTION_FAILED`; every run is a
@@ -2535,7 +2535,7 @@ semantics vs AOSP, uid escape analysis) before any merge.
   `only_use_system_oat_files_`, so ART aborts with `Registering a non /system oat file:
   /data/img/boot.oat` (the documented F11 in `results/art-runtime/ZS-security-review.md`, Z1
   §5.2; the zygote arm had only ever run on the pre-merge `lz4` default). Fix: `ZygoteHost::
-  prepare` pins `ACOS_ART_BOOT_IMAGE=lz4` for the keeper unless the caller chose one explicitly
+  prepare` pins `RAYDO_ART_BOOT_IMAGE=lz4` for the keeper unless the caller chose one explicitly
   (an explicit value is passed through and still fails closed). After the fix **flag ON PASS**:
   `v2-art-counter`, `w22-counter-reset`, `refapp-home` pass and both negatives fail
   `ASSERTION_FAILED`, with real zygote evidence (`ready epoch=17206167546`, `probe_stdin=on`,
@@ -2545,8 +2545,8 @@ semantics vs AOSP, uid escape analysis) before any merge.
   teardown 12.0 ms p50, 12 samples), the ON arm produced **no** metric: every reference launch
   failed `ZYGOTE_DEAD: argv 0 was not acked within 180002 ms` though the keeper itself boots
   (`mode=lz4`, `Z3 zygote guest …/zprod4-build`) — the session launcher never published
-  `<plan>/0/argv` under `acos-bench`'s `serve` cohort (the flag-on path had never been driven
-  through that path; `acos verify` on the same binary/APK is green). No ON number is claimed.** — the OFF arm's first rep ran, the ON rep was void by
+  `<plan>/0/argv` under `raydo-bench`'s `serve` cohort (the flag-on path had never been driven
+  through that path; `raydo verify` on the same binary/APK is green). No ON number is claimed.** — the OFF arm's first rep ran, the ON rep was void by
   construction (the regression above), the chain was stopped, and the disk then reached the
   standing 85 % stop line; no latency number is claimed (`.cache/zprod4/ab/ab.log`,
   `results/handoff/ZPROD4.md`).
@@ -2557,13 +2557,13 @@ semantics vs AOSP, uid escape analysis) before any merge.
   cgroups.
 - **ZPROD5 (same number, same branch): the serve/daemon `argv 0` stall — ROOT CAUSE, FIX, live
   proof.** ZPROD4's open defect is closed: an `AF_UNIX` `sun_path` overflow, not the keeper.
-  *Measured* (one `acos_launch` against a warm `serve` daemon with `ACOS_ART_ZYGOTE=on`,
+  *Measured* (one `raydo_launch` against a warm `serve` daemon with `RAYDO_ART_ZYGOTE=on`,
   `.cache/zprod5/repro/run1.log`): the **session launcher** — not the keeper — exited in ~0.2 s
-  after `acos-art: io: path must be shorter than SUN_LEN`, so `<plan>/0/argv` was never written
+  after `raydo-art: io: path must be shorter than SUN_LEN`, so `<plan>/0/argv` was never written
   and `ZygoteHost::wait_contract` polled it for the full 180 s. A zygote session's directory
   *carries its sockets* (the forked child bind-mounts `<plan>/<tag>/sock` as `/dev/socket` and
-  `<plan>/<tag>/sock/peer.sock` as `/data/acos-launch.sock`), and `sun_path` is 108 bytes
-  including its NUL: `acos verify`'s artifacts root (`out/<scenario>`, ≈80 bytes) fit, the
+  `<plan>/<tag>/sock/peer.sock` as `/data/raydo-launch.sock`), and `sun_path` is 108 bytes
+  including its NUL: `raydo verify`'s artifacts root (`out/<scenario>`, ≈80 bytes) fit, the
   daemon's (`…/r1-a/latency/sessions/zygote/zygote/<45-char key>/plan/0`, ≈128) did not. The flag-
   on path had only ever run through `verify`, which is exactly why the gates were green while
   every bench launch failed. *Second defect, why it cost 180 s and no diagnosis:* the contract
@@ -2571,7 +2571,7 @@ semantics vs AOSP, uid escape analysis) before any merge.
   while the launcher's one-line cause was drained into a tail created only *after* the wait.
   Fix: (1) `ZygoteHost::for_artifacts` keeps `<artifacts>/zygote` when a worst-case session socket
   fits and otherwise relocates the plan tree to a short runtime root it owns
-  (`ACOS_ART_ZYGOTE_ROOT` → `/run/user/<uid>/z<pid>` → `/dev/shm/z<pid>`; host-side only, bound
+  (`RAYDO_ART_ZYGOTE_ROOT` → `/run/user/<uid>/z<pid>` → `/dev/shm/z<pid>`; host-side only, bound
   into the zygote as `/sessions`, the W43 argument) — `verify`'s layout is unchanged; (2)
   `prepare` fails closed with the lengths and the knob when the **exact** session path cannot fit,
   *before* a keeper boots, and `wait_contract_with`/`wait_contract_and_spawn(peer_gone)` follow the
@@ -2582,7 +2582,7 @@ semantics vs AOSP, uid escape analysis) before any merge.
   next start. 4 new tests (mock keeper, no ART): a launcher dying before `argv` fails in <10 s
   naming `exit status: 3` and `path must be shorter than SUN_LEN`; a too-deep root is refused
   with `keeper_count()==0`; a deep artifacts root is displaced while a short one is kept and an
-  explicit root wins; 8/8 `zygote_host::tests` green. **Live `acos serve` proof**
+  explicit root wins; 8/8 `zygote_host::tests` green. **Live `raydo serve` proof**
   (`.cache/zprod5/live/proof.json`): launch `isolation=fresh-zygote-child child_pid=8
   epoch=20612077173`, tap `inc` → tree count **1**, `reset` → count **0** (`state_reset`,
   `data_cleared`) with child **8→35** and the **same epoch**, `destroy` `teardown_ms=307
@@ -2609,7 +2609,7 @@ semantics vs AOSP, uid escape analysis) before any merge.
   | M8 tap form strict / fast | 948.3 / 45.6 ms | 942.0 / 47.5 ms | −0.7 % / +4.0 % (parity) |
   | M5 screenshot | 24.1 ms | 24.9 ms | +3.1 % (parity) |
   | tap ack | 5.0 ms | 5.0 ms | 0 |
-  | teardown (`acos_destroy`) | **12.5 ms** (wall 18.0) | 307.0 ms (wall 316.7) | +2356 % |
+  | teardown (`raydo_destroy`) | **12.5 ms** (wall 18.0) | 307.0 ms (wall 316.7) | +2356 % |
 
   Load1 before/after per acquisition: OFF 0.93→1.70 and 1.10→0.83; ON 1.70→1.10 and 0.83→1.26;
   MemAvailable 32.3–32.6 GiB throughout; no phase was flagged noisy; every arm `ok=True`, 0
@@ -2622,10 +2622,10 @@ semantics vs AOSP, uid escape analysis) before any merge.
   two reported reps had no failure. A chain-script naming bug overwrote that pair's raw JSON, so
   it is not pooled.) Reading: the zygote **wins the launch metric it exists for** (−16 to −26 %)
   and **loses reset** (+72 %: `reset` = kill the old child, keep the epoch, re-fork through the
-  launcher's contract) and **teardown** (+295 ms: `acos_destroy` kills the child's process group
+  launcher's contract) and **teardown** (+295 ms: `raydo_destroy` kills the child's process group
   and reaps it). Both regressions are named follow-ups, not corrected here.
 - **ZPROD6 (same number, same branch; merge of `main` `9affc93` first, both sides of the
-  `acos-art` `Error` enum kept): the reset and teardown regressions are located and FIXED —
+  `raydo-art` `Error` enum kept): the reset and teardown regressions are located and FIXED —
   both were one 300 ms lifecycle grace spent on a process that has no lifecycle.** The task
   named `refork through the launcher's contract` (reset) and `kill-by-group + reap` (teardown)
   as the causes. Phase timestamps say otherwise: the refork is *cheap* on the zygote arm, and
@@ -2646,7 +2646,7 @@ semantics vs AOSP, uid escape analysis) before any merge.
   | `reset.bind_ms` (first strict tree) | 142 | 142 | 0 |
   | `reset.engine_total_ms` | 342 | 566 | +224 |
   | `stop`: `path` / `exit_ms` / `reaped_before_deadline` | `lifecycle` / 13.5 / true | **`killed` / 300 / false** | — |
-  | `acos_destroy` `teardown_ms` | 13 | 307 | +294 |
+  | `raydo_destroy` `teardown_ms` | 13 | 307 | +294 |
 
   The whole ON regression is one phase: `stop`. `relaunch` is already **70 ms faster** on the
   zygote (no exec-path launcher ART boot), and `bind` is identical. So the named causes are wrong
@@ -2667,7 +2667,7 @@ semantics vs AOSP, uid escape analysis) before any merge.
   kernel says a member exists, adaptive 1→10 ms poll) must show the group empty, or
   `PROCESS_TREE_DIRTY` still fails the destroy. The app child (and its bwrap) is signalled and
   proven by the keeper's `reaped` ack, fetched by `close`/`reset` immediately after the stop.
-  `ACOS_ART_TEARDOWN_GRACE_MS` still overrides both arms, so the old bound stays reproducible.
+  `RAYDO_ART_TEARDOWN_GRACE_MS` still overrides both arms, so the old bound stays reproducible.
   Nothing about `survivors`, `data_cleared`, `state_reset` or the reset refork changed, and the
   flag stays opt-in (ADR-0026 #1).
   *Why not the AOSP USAP pool (decision).* Pre-forking the next child while the current one runs
@@ -2689,16 +2689,16 @@ semantics vs AOSP, uid escape analysis) before any merge.
   | `reset.bind_ms` | 142 | 142 | 0 |
   | `reset.engine_total_ms` | 341.7 | **276.7** | **−19 %** |
   | `stop`: `path` / `grace_ms` / `stop_ms` | `lifecycle` / 300 / 13.5 | `killed` / **0** / 7.5 | — |
-  | `acos_destroy` `teardown_ms` p50 | 13 | **7** | −6 |
-  | `acos_launch` (warm daemon, 2nd rep) | 297.0 / 312.8 | **265.8 / 273.8** | −9 % |
+  | `raydo_destroy` `teardown_ms` p50 | 13 | **7** | −6 |
+  | `raydo_launch` (warm daemon, 2nd rep) | 297.0 / 312.8 | **265.8 / 273.8** | −9 % |
 
   Every ON stop now reads `path=killed grace_ms=0 stop_ms=7..11 reaped_before_deadline=false` and
   every arm ended with `survivors=[]`, `session_leftovers=[]`, `verified=true`; `count=0` after
   every reset and the reset kept its `previous_child_pid` → new child with the **same**
   `zygote_boot_epoch`. The zygote is now faster than the shipped default on **all three** metrics
   the task named (launch, reset, teardown), which was the precondition for making it the default.
-  *The bench A/B (acceptance C, the ZPROD5 method: `tools/bench/acos-bench.sh --reps 1 --groups
-  "a:latency:8G:300" --latency-reps 12 --no-build`, `ACOS_BENCH_TASK=ZPROD6`, arms interleaved
+  *The bench A/B (acceptance C, the ZPROD5 method: `tools/bench/raydo-bench.sh --reps 1 --groups
+  "a:latency:8G:300" --latency-reps 12 --no-build`, `RAYDO_BENCH_TASK=ZPROD6`, arms interleaved
   `off on off on`, same binary `sha256 daf1693e…`).* p50 over 12 samples per metric, both arms
   `ok=true`, `noisy_phases=[]`:
 
@@ -2708,7 +2708,7 @@ semantics vs AOSP, uid escape analysis) before any merge.
   | M4 launch fast | 170.4 ms | **123.8 ms** | −27.3 % | −25.9 % (unchanged) |
   | M6 reset strict | 319.7 ms | **272.2 ms** | **−14.9 %** | +72.1 % |
   | M6 reset fast | 180.7 ms | **133.4 ms** | **−26.2 %** | +123.5 % |
-  | teardown (`acos_destroy`) | 12.0 ms | **6.5 ms** | **−46 %** | +2356 % |
+  | teardown (`raydo_destroy`) | 12.0 ms | **6.5 ms** | **−46 %** | +2356 % |
   | M5 screenshot | 24.4 ms | 23.5 ms | parity | parity |
   | M8 tap counter strict / fast | 959.7 / 49.3 ms | 961.4 / 44.7 ms | parity | parity |
 
@@ -2719,12 +2719,12 @@ semantics vs AOSP, uid escape analysis) before any merge.
   ZPROD5 the arms do not run the same boot image (OFF `shared-fixed`, ON `lz4` — F11), which is
   the honest limit of the delta; (c) the flag stays **off by default**; nothing in this increment
   changes the default.
-  *Tests (goal 1 of the acceptance).* Two new `acos-cli` tests, mock ART, ~0.35 s:
+  *Tests (goal 1 of the acceptance).* Two new `raydo-cli` tests, mock ART, ~0.35 s:
   `only_the_exec_path_pays_the_lifecycle_grace` (the arm decides; the operator knob still wins on
   both) and `a_zygote_session_signals_and_proves_instead_of_waiting_the_grace` — a launcher shim
   that ignores `close` and stays alive costs the **exec** arm its full bound (asserted ≥ 250 ms,
   `path=killed`) and the **zygote** arm **< 100 ms**, still with an empty, verified group.
-  *Live `acos serve` proof (acceptance B: the ZPROD5 live proof, unchanged harness
+  *Live `raydo serve` proof (acceptance B: the ZPROD5 live proof, unchanged harness
   `.cache/zprod5/live_serve.py`, re-run on this tree) — **13/13 PASS**, `RESULT PASS []`: launch
   `isolation=fresh-zygote-child child_pid=8 epoch=44075745284`, tap → count **1**, reset → count
   **0** with `state_reset`/`data_cleared` and child **8→35** in the **same** epoch, destroy
@@ -2733,10 +2733,10 @@ semantics vs AOSP, uid escape analysis) before any merge.
   launch boots a **new** keeper (`epoch 44075745284→44081672917`, child 62→8), and after serve
   exit no keeper/launcher/bwrap/daemon survives (the SIGTERM plan-root residue is still swept by
   the next daemon).
-  *Suites (acceptance A).* `cargo test --release -p acos-cli --no-fail-fast -- --test-threads=1`:
+  *Suites (acceptance A).* `cargo test --release -p raydo-cli --no-fail-fast -- --test-threads=1`:
   16 test binaries, **173 passed, 0 failed**, including all 8 `zygote_host::tests` and both new
   tests (`.cache/zprod6/cli-suite.log`).
-  *Gates (acceptance D), `--engine art`, animations on, same binary, `ACOS_ART_DATA` per arm:*
+  *Gates (acceptance D), `--engine art`, animations on, same binary, `RAYDO_ART_DATA` per arm:*
   **flag OFF — 3/3 pass** (`v2-art-counter`, `w22-counter-reset`, `form-validation`). **Flag ON —
   2/3 pass** (`v2-art-counter`, `w22-counter-reset`); `form-validation` fails deterministically at
   **step 5 `assert_log`** with an **empty** guest log buffer (`actual: []`, expected
@@ -2787,16 +2787,16 @@ semantics vs AOSP, uid escape analysis) before any merge.
     time (`INVALID_SCENARIO` at `steps[i].<kind>.expect_change`, for tap/type/key)
     because a fast frame may be mid-animation and never backs a pass (ADR-0026
     decision 5). A non-bool is a parse error;
-  * the same flag is on the serve/MCP input tools (`acos_tap`, `acos_key`,
-    `acos_text`) with the same fast rejection before any input is injected and
+  * the same flag is on the serve/MCP input tools (`raydo_tap`, `raydo_key`,
+    `raydo_text`) with the same fast rejection before any input is injected and
     the same measured-fact rule.
-- **Tests (green):** `cargo test -p acos-protocol` (3 new: bool+default, non-bool
+- **Tests (green):** `cargo test -p raydo-protocol` (3 new: bool+default, non-bool
   rejected for `yes`/`1`/`"true"`/`[true]`, fast rejected for tap/type/key with
-  the stable path); `cargo test -p acos-verify` (4 new end-to-end on the
+  the stable path); `cargo test -p raydo-verify` (4 new end-to-end on the
   vertical-slice backend: changed→pass with `settle.pixels_changed:true`,
   unchanged→`ASSERTION_FAILED` with the full details and frame refs, flag absent
   →the P12 pass with `pixels_changed:false`, no settle record→
-  `UNSUPPORTED_ASSERTION`). `acos-cli`, `acos-services` and `acos-art` green (the
+  `UNSUPPORTED_ASSERTION`). `raydo-cli`, `raydo-services` and `raydo-art` green (the
   `sandbox_s5` order flake run alone with `--exact`, as documented).
 - **Gates (measured, one lock acquisition per batch, `--engine art`, animations
   on):** new `scenarios/se1-expect-change-tap.yaml` **pass** (5 steps, counter
@@ -2840,8 +2840,8 @@ semantics vs AOSP, uid escape analysis) before any merge.
 - **Bisect (targeted A/B on the same binary):**
   - default (`carve`): probe prints `status=0`, decor `[0,128][1080,2337]` → the
     gate failure (`.cache/w7b/gates/w7-insets-report.json`).
-  - `ACOS_WM_INSETS=report`: probe passes, `status=128`, decor `[0,0][1080,2400]`.
-  - `ACOS_WM_INSETS=report` + `ACOSLAUNCH_APP_FLAGS=0x10808044` (the exact
+  - `RAYDO_WM_INSETS=report`: probe passes, `status=128`, decor `[0,0][1080,2400]`.
+  - `RAYDO_WM_INSETS=report` + `RAYDOLAUNCH_APP_FLAGS=0x10808044` (the exact
     pre-`8e54710` ApplicationInfo flag set, i.e. no
     `FLAG_SUPPORTS_SCREEN_DENSITIES`): **also passes**. The density hunk does
     not change the insets read; B4/S3c are bench-only by file scope. **Root
@@ -2849,13 +2849,13 @@ semantics vs AOSP, uid escape analysis) before any merge.
     default was `carve`.** Under AOSP `WindowLayout.computeFrames` +
     `InsetsState.calculateInsets`, a carved window frame excludes the bar
     sources, so the calculation is zero; the density flag only feeds
-    `CompatibilityInfo` scaling, and ACOS's guest always binds
+    `CompatibilityInfo` scaling, and Raydo's guest always binds
     `DEFAULT_COMPATIBILITY_INFO` (no translator), so it cannot move the rows.
     AOSP refs: `PackageParser.java:2500`, `CompatibilityInfo.java:295`,
     `ActivityThread.java:7218`, `ViewRootImpl.java:1407/2098`.
 - **Change:** `DEFAULT_INSETS_MODE = Report` (and the enum default). New
-  validated scenario field `insets: carve|report` threaded through `acos verify`
-  (precedence CLI > scenario > `ACOS_WM_INSETS` > default; the resolved value is
+  validated scenario field `insets: carve|report` threaded through `raydo verify`
+  (precedence CLI > scenario > `RAYDO_WM_INSETS` > default; the resolved value is
   installed in the env before launch and published in the verdict). The two W7
   scenarios pin their model; the negative also asserts the carved frame first,
   then fails the report contract at `status=128` (without the pin it would
@@ -2879,13 +2879,13 @@ semantics vs AOSP, uid escape analysis) before any merge.
   settings/search/lesson pass (14/22/33/22/28 steps), the five negatives fail
   `ASSERTION_FAILED`. Evidence `.cache/w7b/gates/`, `.cache/w7b/refapp/`,
   `results/handoff/W7B.md`.
-- **Tests:** `cargo test --release --offline -p acos-apk -p acos-cli
-  -p acos-verify -p acos-services` green (the services carve wire-golden tests
+- **Tests:** `cargo test --release --offline -p raydo-apk -p raydo-cli
+  -p raydo-verify -p raydo-services` green (the services carve wire-golden tests
   now pin `ServiceHost::standard_with_insets(Carve)`; DisplayInfo is built with
   the same explicit mode, so the display service can no longer disagree with the
-  WMS). `acos-art`: skip the order-dependent cgroup test with
+  WMS). `raydo-art`: skip the order-dependent cgroup test with
   `--test-threads=1 --skip refuses_to_run_when_no_cgroup_can_be_created` (green),
-  then that test alone in a **fresh** lock acquisition (fresh `ACOS_ART_DATA`,
+  then that test alone in a **fresh** lock acquisition (fresh `RAYDO_ART_DATA`,
   green). Same-acquisition rerun reuses the cached `scope_ok=true` and fails.
 - **Regression / false pass:** none; 0 false passes. The negative that would
   have false-passed without a model pin is now pinned. `report` changes the
@@ -2903,35 +2903,35 @@ semantics vs AOSP, uid escape analysis) before any merge.
 - **Date / commit:** 2026-11-14; branch `perf-h13b-shared-image` off `main`
   `d934273`; worktree `/home/user/.paseo/worktrees/3oxa6xao/h4`. Host: Ryzen 9
   9950X, 62 GiB (load1 7.89 → 5.66 during the A/B; recorded in
-  `results/bench/H13b.md`). Binaries: `acos-art 03e9832c…`, `acos 9905ccbf…`.
+  `results/bench/H13b.md`). Binaries: `raydo-art 03e9832c…`, `raydo 9905ccbf…`.
 - **Question.** ADR-0026 §4 makes the shared uncompressed image the default and
   gives up image ASLR. H13 measured the cost that blocked it: **+3.6 s on every
   serve's first launch** (one `dex2oat64` build, ~173 MiB). Can the build be
   cached on disk so every serve after the first pays ~0, and can that cache be
   atomic, concurrent-safe and corruption-detecting?
-- **Change.** `crates/acos-art/src/boot_image.rs`: unset
-  `ACOS_ART_BOOT_IMAGE` = `shared-fixed`; `<cache>/fixed-<input-hash>/` entries
+- **Change.** `crates/raydo-art/src/boot_image.rs`: unset
+  `RAYDO_ART_BOOT_IMAGE` = `shared-fixed`; `<cache>/fixed-<input-hash>/` entries
   with `manifest.json` (input hash, image-format version, per-file size and a
   sampled FNV-1a checksum of the first/last 4 KiB); atomic publish (temp dir on
   the same fs, `fsync`, `rename`, `fsync` dir); exclusive `flock` around
-  check+build+publish so two serves build once; the input hash covers the ACOS
+  check+build+publish so two serves build once; the input hash covers the Raydo
   image-format version, the `dex2oat64` flags, the boot-classpath environ text
   and the identity (path, size, mtime) of every sysroot boot jar (37 here) and
   of `dex2oat64`/`dalvikvm64`/`libart.so`/`libartbase.so`/`libnativehelper.so`.
-  Cache root `ACOS_BOOT_IMAGE_CACHE` → `ACOS_CACHE_DIR` →
-  `$XDG_CACHE_HOME/acos` → `~/.cache/acos`, then `art/boot-images` (0700/0444,
+  Cache root `RAYDO_BOOT_IMAGE_CACHE` → `RAYDO_CACHE_DIR` →
+  `$XDG_CACHE_HOME/raydo` → `~/.cache/raydo`, then `art/boot-images` (0700/0444,
   never `/tmp`). New reply field `boot_image: {mode, cache, reason, dir,
   input_hash, base, prep_ms}` in `LaunchResult`, the interactive ready line,
-  `acos verify`'s `engine.timing.boot_image` and `acos serve`'s launch reply +
-  session list. `acos-cli` prewarm warms the entry named by `current.json`.
+  `raydo verify`'s `engine.timing.boot_image` and `raydo serve`'s launch reply +
+  session list. `raydo-cli` prewarm warms the entry named by `current.json`.
 - **Failure policy (decided here).** Explicit `shared-fixed` fails closed;
   the *default* falls back to the sysroot LZ4 image with
   `cache: "fallback"` + `reason` in the reply and the log. Justification: the
   default must not be less available than `lz4` was (a machine without
   `dex2oat64` or with a full disk would otherwise fail every launch), and the
   fallback is reported, not silent, so a benchmark and a gate can assert on it.
-- **Method.** Cold: `ACOS_BOOT_IMAGE_CACHE=.cache/h13b/cache2` empty, one
-  `acos verify scenarios/v2-art-counter.yaml --engine art`; warm: two more runs.
+- **Method.** Cold: `RAYDO_BOOT_IMAGE_CACHE=.cache/h13b/cache2` empty, one
+  `raydo verify scenarios/v2-art-counter.yaml --engine art`; warm: two more runs.
   A/B: one lock acquisition, alternating `lz4` / `shared-fixed` (3 reps each,
   one process per sample). Goldens: no assertion or scenario touched. Gates
   11/11 and RefApp 5 flows + 5 negatives through `.cache/h13b/run_suite.sh`.
@@ -2956,9 +2956,9 @@ semantics vs AOSP, uid escape analysis) before any merge.
   `scenarios/refapp-{home,tabs,settings,search,lesson}.yaml` 5/5 pass,
   `scenarios/negative/refapp-*-wrong.yaml` 5/5 `ASSERTION_FAILED`. 0 false
   passes. `w7-insets-report` is main-side red (W7B), excluded.
-  `cargo test --release -p acos-art` (the order-dependent
+  `cargo test --release -p raydo-art` (the order-dependent
   `sandbox_s5::refuses_to_run_when_no_cgroup_can_be_created` run separately and
-  passing), `-p acos-cli`, `-p acos-services`, `-p acos-verify`: green.
+  passing), `-p raydo-cli`, `-p raydo-services`, `-p raydo-verify`: green.
 - **Cache unit tests (14 in `boot_image::tests`).** Cold miss builds; second run
   hits without calling the builder; a changed input set is a new entry; a
   truncated file (size mismatch, file named) and a same-size corruption
@@ -2966,19 +2966,19 @@ semantics vs AOSP, uid escape analysis) before any merge.
   one build (`Built` + `Hit`); a failed/empty build is a structured error and
   leaves no entry; pruning keeps 2 entries.
 - **H13C follow-up (serve path + memory/loop rows, same branch `ece581e`).**
-  The handoff's "`acos serve` dies `GUEST_EXITED` 134 on both arms" was the probe
-  fixture, not the serve path: `fixtures/build/apps/acos-counter.apk` is a 47 MB
+  The handoff's "`raydo serve` dies `GUEST_EXITED` 134 on both arms" was the probe
+  fixture, not the serve path: `fixtures/build/apps/raydo-counter.apk` is a 47 MB
   **Flutter** app that SIGABRTs in its `1.raster` thread (`__android_log_assert`
   through `/data/shim/libartshim.so`, logcat `tid 19 name 1.raster >>> …
   dalvikvm64 <<<`) on main `d934273` **and** on this branch, while the plain
-  `counter.apk` — the fixture every scenario and `acos_bench.py` uses — serves
+  `counter.apk` — the fixture every scenario and `raydo_bench.py` uses — serves
   and launches `first_frame` on both arms. A second probe mistake set
   `XDG_RUNTIME_DIR` to a private dir, which breaks `systemd-run --user --scope`
   (the mandatory cgroup) → `MEMORY_CGROUP_UNAVAILABLE`. No code change; the
   proof and the abort evidence are in `results/bench/H13b/serve/`.
 - **Serve reply proof.** `boot_image: {mode:shared-fixed, cache:built,
   prep_ms:3628, input_hash:4b0adb4f56cff1ad, base:0x70000000, reason:"no usable
-  manifest…"}` in the `acos_launch` reply and in the `session list` row for
+  manifest…"}` in the `raydo_launch` reply and in the `session list` row for
   `s_cli`; the next serve reports `cache:"hit"` in both.
 - **M1/M2 + N=10 loop, interleaved 3 reps, `--groups "ml:memory,loop10:16G:600"`,
   animations on, load1 1.2–1.9, MemAvail 51.4–52.3 GiB.** cgroup anon+shmem
@@ -2997,41 +2997,41 @@ semantics vs AOSP, uid escape analysis) before any merge.
   Raw evidence: `.cache/h13b/{cache2,boot-images,art,out,ab,suite}`,
   `results/bench/H13b.md`, `results/handoff/H13B.md`.
 
-## E13.14 — PHONE-REF-1: real-device reference (moto g35, API 35) vs ACOS — MEASURED: fixtures match step-for-step, RefApp blocked by a build mismatch, rotation unsupported
+## E13.14 — PHONE-REF-1: real-device reference (moto g35, API 35) vs Raydo — MEASURED: fixtures match step-for-step, RefApp blocked by a build mismatch, rotation unsupported
 
 - **Date / commit:** 2026-11-14, base `d934273` on `main` (branch `phone-ref-1`; `main` moved to `79f996a` mid-track, not merged here)
-- **Question / goal:** the owner connected a real phone. Does an agent running the same scenario observe the same thing on the phone as on ACOS — texts, resource ids, enabled/checked state, dialogs, log order, screen identity — and how many of the differences are ACOS bugs?
-- **Method:** new `tools/phone/replay_scenario.py` replays a scenario YAML on the phone through `agent-device` (selector resolved against the accessibility snapshot, action dispatched at the resolved node, screenshot + tree per step) and emits the same per-step observation JSON as a normalizer over `acos verify --artifacts DIR`; `tools/phone/compare_observations.py` diffs the two. Phone work under `flock .cache/phone.lock`; only `com.refapp` + `dev.acos.fixtures.*`; `pm clear` only; phone left on its home screen. ACOS runs through `art-runtime/run-exclusive.sh` with `guarded.sh --mem 10G --time 600`.
-- **Inputs:** phone `motorola/manila_g/manila:15/VUOA35.116-151/a43dc2:user/release-keys`, API 35, 1080x2400 @400 dpi, arm64. ACOS scenario display 1080x2400 @420 dpi, API 34, x86_64. RefApp: phone `versionCode 12 / versionName 0.1.0` installed 2026-11-12 20:07 IST vs ACOS `refapp-dev-f344272-x86_64-release-unsigned.apk` sha256 `e04c7ffc…` from refapp `f344272` (2026-11-12 21:12 IST) — **different builds**. Fixtures identical both sides (`form-validation` sha256 `d8c277d7…`, `todo-list` `1d94c4c9…`, `hello-views` `25d06157…`, `multi-activity` `986dbb18…`).
-- **Result:** `form-validation` 28/28 steps, same status on both sides, same texts, same `AcosForm` log lines (`onCreate/onStart/onResume`, `validation_failed reason=name|email|email_format`, `validation_ok name=Ada email=ada@example.com`), same `Submitted: Ada` dialog (`android:id/message`); differences are 17 pixel-bounds rows only. `todo-list` 22 comparable steps identical until ACOS reports `UNSUPPORTED_BACKEND input.rotate` at step 22; the phone rotates, recreates and restores the list from SharedPreferences (the remaining 6 steps the phone exercised have no ACOS observation). `hello-views` the same at step 16; `multi-activity` the same at step 14. `refapp-home` matches on launch + the first `Set up RefApp` tap, then the phone has **no `Skip` node** (its onboarding is the older coach-mark tour) while ACOS has `Skip` at `[498,2163][582,2209]` → 10 `missing-on-phone` rows; the other four RefApp scenarios share those first steps and were not replayed. Negative twin `negative/form-wrong-error` is false on the phone too (no `error` node before Submit), so the twin is really wrong. `assert_region` (pixel hashes calibrated to ACOS frame geometry) recorded `not_compared`.
-- **Finding:** no (a) ACOS bug found on any flow where both sides ran the same APK. Every difference classified: (c) RefApp build mismatch (blocks the RefApp reference until an arm64 `f344272` build is installed); (b) density 400 vs 420 dpi + API 35 edge-to-edge insets for every bounds row; (b) tool scope (the phone's accessibility snapshot exposes only the dialog window when an `AlertDialog` is up, ACOS keeps app + dialog); (b) `verify` artifacts carry no tree/frame for `launch` and `assert_log` steps (an artifact-reading agent cannot diff the first screen); (b) real-phone IME covers the list across a rotation, offscreen ACOS has no IME window; (b) `input.rotate` unsupported on the ART backend, honestly reported; (d) none/timing for the dialog frame and for lifecycle log slicing after a recreate. Three candidate ACOS bugs were checked and rejected (the tap reply *does* contain the dialog it opened — `tree/31.json`; the inline error sequence is identical; the dialog card is the same card shifted by density/insets).
+- **Question / goal:** the owner connected a real phone. Does an agent running the same scenario observe the same thing on the phone as on Raydo — texts, resource ids, enabled/checked state, dialogs, log order, screen identity — and how many of the differences are Raydo bugs?
+- **Method:** new `tools/phone/replay_scenario.py` replays a scenario YAML on the phone through `agent-device` (selector resolved against the accessibility snapshot, action dispatched at the resolved node, screenshot + tree per step) and emits the same per-step observation JSON as a normalizer over `raydo verify --artifacts DIR`; `tools/phone/compare_observations.py` diffs the two. Phone work under `flock .cache/phone.lock`; only `com.refapp` + `dev.acos.fixtures.*`; `pm clear` only; phone left on its home screen. Raydo runs through `art-runtime/run-exclusive.sh` with `guarded.sh --mem 10G --time 600`.
+- **Inputs:** phone `motorola/manila_g/manila:15/VUOA35.116-151/a43dc2:user/release-keys`, API 35, 1080x2400 @400 dpi, arm64. Raydo scenario display 1080x2400 @420 dpi, API 34, x86_64. RefApp: phone `versionCode 12 / versionName 0.1.0` installed 2026-11-12 20:07 IST vs Raydo `refapp-dev-f344272-x86_64-release-unsigned.apk` sha256 `e04c7ffc…` from refapp `f344272` (2026-11-12 21:12 IST) — **different builds**. Fixtures identical both sides (`form-validation` sha256 `d8c277d7…`, `todo-list` `1d94c4c9…`, `hello-views` `25d06157…`, `multi-activity` `986dbb18…`).
+- **Result:** `form-validation` 28/28 steps, same status on both sides, same texts, same `RaydoForm` log lines (`onCreate/onStart/onResume`, `validation_failed reason=name|email|email_format`, `validation_ok name=Ada email=ada@example.com`), same `Submitted: Ada` dialog (`android:id/message`); differences are 17 pixel-bounds rows only. `todo-list` 22 comparable steps identical until Raydo reports `UNSUPPORTED_BACKEND input.rotate` at step 22; the phone rotates, recreates and restores the list from SharedPreferences (the remaining 6 steps the phone exercised have no Raydo observation). `hello-views` the same at step 16; `multi-activity` the same at step 14. `refapp-home` matches on launch + the first `Set up RefApp` tap, then the phone has **no `Skip` node** (its onboarding is the older coach-mark tour) while Raydo has `Skip` at `[498,2163][582,2209]` → 10 `missing-on-phone` rows; the other four RefApp scenarios share those first steps and were not replayed. Negative twin `negative/form-wrong-error` is false on the phone too (no `error` node before Submit), so the twin is really wrong. `assert_region` (pixel hashes calibrated to Raydo frame geometry) recorded `not_compared`.
+- **Finding:** no (a) Raydo bug found on any flow where both sides ran the same APK. Every difference classified: (c) RefApp build mismatch (blocks the RefApp reference until an arm64 `f344272` build is installed); (b) density 400 vs 420 dpi + API 35 edge-to-edge insets for every bounds row; (b) tool scope (the phone's accessibility snapshot exposes only the dialog window when an `AlertDialog` is up, Raydo keeps app + dialog); (b) `verify` artifacts carry no tree/frame for `launch` and `assert_log` steps (an artifact-reading agent cannot diff the first screen); (b) real-phone IME covers the list across a rotation, offscreen Raydo has no IME window; (b) `input.rotate` unsupported on the ART backend, honestly reported; (d) none/timing for the dialog frame and for lifecycle log slicing after a recreate. Three candidate Raydo bugs were checked and rejected (the tap reply *does* contain the dialog it opened — `tree/31.json`; the inline error sequence is identical; the dialog card is the same card shifted by density/insets).
 - **Fidelity / evidence:** `physical-device` reference; report `results/phone/PHONE-REF-1.md`, per-flow tables + paired ≤540 px screenshots + both `observations.json` under `results/phone/evidence/<flow>/`.
 - **Regression / false pass:** none — the tool never converts a missing element into a pass, log steps that do not match are recorded `pass_with_failure` and never counted, and `assert_region` is `not_compared` rather than assumed.
-- **Conclusion / next:** (1) install an arm64 build of refapp `f344272` on the phone and re-run `refapp-{home,tabs,settings,search,lesson}` — that is the only thing standing between this track and a full RefApp parity result; (2) add tree/frame evidence for `launch`/`assert_log` steps in `verify` artifacts (small, unblocks artifact-level diffing); (3) decide whether `input.rotate` is in scope for the ART backend (rotation is a gate step in three fixture scenarios and currently unverifiable on ACOS); (4) keep `tools/phone/replay_scenario.py` in the per-change check once (1) lands.
+- **Conclusion / next:** (1) install an arm64 build of refapp `f344272` on the phone and re-run `refapp-{home,tabs,settings,search,lesson}` — that is the only thing standing between this track and a full RefApp parity result; (2) add tree/frame evidence for `launch`/`assert_log` steps in `verify` artifacts (small, unblocks artifact-level diffing); (3) decide whether `input.rotate` is in scope for the ART backend (rotation is a gate step in three fixture scenarios and currently unverifiable on Raydo); (4) keep `tools/phone/replay_scenario.py` in the per-change check once (1) lands.
 
-## E13.15 — PHONE2: arm64 RefApp `f344272` on the real phone vs ACOS — MEASURED: 6/9 RefApp flows match step-for-step, a text field's accessible name is an ACOS-only affordance (false-pass class), the Anki branch is device state
+## E13.15 — PHONE2: arm64 RefApp `f344272` on the real phone vs Raydo — MEASURED: 6/9 RefApp flows match step-for-step, a text field's accessible name is an Raydo-only affordance (false-pass class), the Anki branch is device state
 
 - **Date / commit:** 2026-11-14, base `int-nhp` = `a510693` (`main` + NET1 + H13B + PHONE-REF-1) on branch `phone-ref-2`. Closes PHONE-REF-1's blocker (E13.14).
-- **Question / goal:** PHONE-REF-1 could not compare RefApp on the phone because the phone ran a different build than ACOS tests. Build RefApp `dev` `f344272` for arm64 exactly as ACOS's x86_64 build was made, install it, and re-run every RefApp scenario on both sides. Does an agent observe the same screen, texts and element states on a real phone as on ACOS?
-- **Method:** build in the existing clone `/home/user/acos/.cache/refapp/src-dev` (at `f344272`; `/home/user/Projects/refapp` never written), `./gradlew assembleRelease -PreactNativeArchitectures=arm64-v8a --max-workers=4 --no-daemon` under `guarded.sh --mem 12G --time 1500`, signed with a fresh debug keystore (`apksigner` v3). Phone side: `tools/phone/replay_scenario.py` per scenario under `flock .cache/phone.lock`, `pm clear com.refapp` per run. ACOS side: the same 9 positive scenarios + 9 negatives through `art-runtime/run-exclusive.sh --task PHONE2 -- guarded.sh --mem 10G --time 600 -- acos verify … --engine art --artifacts`, normalized with `replay_scenario.py --source acos` and diffed with `compare_observations.py`.
-- **Inputs:** phone `motorola/manila_g/manila:15/VUOA35.116-151/a43dc2:user/release-keys`, API 35, 1080x2400 @400 dpi, arm64. ACOS scenario display 1080x2400 @400 dpi, API 34, x86_64. **RefApp is now the same build on both sides:** arm64 APK sha256 `e0d491cf…` (112,483,404 B, versionCode 12 / versionName 0.1.0), unsigned `130678ce…`; with `assets/index.android.bundle` sha256 `3c5428ea05ac2e9a90ccfef42a3c47e850656fd4744b0febaadde747d6d2300b` in the arm64 APK, a rebuilt x86_64 APK, **and** ACOS's x86_64 APK `e04c7ffc…` — the JS is byte-identical, so both sides execute the same app code.
-- **Result:** 6 of 9 positive scenarios are **step-for-step identical in status** (`refapp-home` 14/14, `refapp-settings` 33/33, `refapp-support` 27/27, `refapp-kanji` 33/33, `refapp-recognition` 33/33 on both sides; `refapp-tabs` 21/22 vs 22/22). The remaining differences are all bounds rows (ACOS reference density 420 vs the phone's 400, G4b) plus exactly three classes below. The nine positive ACOS runs all returned `pass` (25/25 for `refapp-backstack`), so no ACOS verdict itself moved. All 9 `negative/refapp-*-wrong` twins fail on the phone too: six fail at the identical step ACOS fails them, and the three whose positive twin hits the text-field/Anki classes fail *earlier* on the phone — none turns into a pass.
-- **Finding:** (a) **one false-pass class confirmed**: `content_desc: "Search Japanese dictionary"` and `content_desc: "Personal access token"` are resolved by ACOS and **do not exist in the device's tree** — the real accessibility bridge gives a text field its *placeholder* as the accessible name (`猫, ねこ, neko...`, `Paste your token`), while ACOS's tree carries the RN `accessibilityLabel` **and** the placeholder as `text`. `refapp-search` collapses from step 7 (9 steps) and the token field fails in `refapp-lesson`/`refapp-backstack`; a scenario that names a field by its label passes on ACOS and cannot be reproduced on a phone. (b) **phone-only, device state**: the owner's phone has AnkiDroid installed (`com.ichi2.anki`), so RefApp shows `Anki, Permission needed, Grant access` / *"Allow RefApp to read collection statistics"* where the scenarios assert the not-installed branch (`Anki is not installed.` / `Download Anki`); this costs `refapp-tabs` step 12 and, in `refapp-lesson`, step 7 plus the 12 steps after it (the `back` at step 12 then exits the app, so the rest of the run reads an empty tree). (c) phone-only, accessibility shape: a Fabric container merges descendant labels into one `content_desc`, so `text contains "Accuracy"` resolves to the whole-screen container on the device and to the leaf on ACOS. (d) two harness bugs, both fixed: a dozing display made every node `visible=false` (whole runs of `ELEMENT_NOT_FOUND`), and `assert_visible` was unimplemented (`unsupported_step` on `refapp-kanji`/`refapp-recognition`/`refapp-support`).
-- **Fidelity / evidence:** `physical-device` reference. Report `results/handoff/PHONE2.md`; per-scenario `results/phone/refapp-f344272/<scenario>/{phone,acos}/observations.json` + `DIFF.md` + ≤360 px screenshots (27 MB total for 19 scenarios); raw ACOS artifacts in `.cache/phone2/acos/`.
-- **Regression / false pass:** the phone harness never turns a missing element into a pass. **The false pass found is on the ACOS side and it is a tree-provenance one, not a wrong selector verdict**: ACOS honestly reports the node it has; the node does not exist on a device. Fix: either expose the hint the way the platform does, or name the field by its placeholder in the scenario.
-- **Conclusion / next:** (1) decide the text-field naming rule (ACOS tree vs scenario) — the only thing that can make `refapp-search` green on both sides; (2) make the Anki steps device-state-agnostic (both branches) or run them on a device without AnkiDroid; (3) G4b (ACOS reference density 420 vs the scenario's 400) is what produces every bounds-only difference; (4) teach `compare_observations.py` the merged-container case so those rows read as tree granularity rather than element state.
+- **Question / goal:** PHONE-REF-1 could not compare RefApp on the phone because the phone ran a different build than Raydo tests. Build RefApp `dev` `f344272` for arm64 exactly as Raydo's x86_64 build was made, install it, and re-run every RefApp scenario on both sides. Does an agent observe the same screen, texts and element states on a real phone as on Raydo?
+- **Method:** build in the existing clone `/home/user/raydo/.cache/refapp/src-dev` (at `f344272`; `/home/user/Projects/refapp` never written), `./gradlew assembleRelease -PreactNativeArchitectures=arm64-v8a --max-workers=4 --no-daemon` under `guarded.sh --mem 12G --time 1500`, signed with a fresh debug keystore (`apksigner` v3). Phone side: `tools/phone/replay_scenario.py` per scenario under `flock .cache/phone.lock`, `pm clear com.refapp` per run. Raydo side: the same 9 positive scenarios + 9 negatives through `art-runtime/run-exclusive.sh --task PHONE2 -- guarded.sh --mem 10G --time 600 -- raydo verify … --engine art --artifacts`, normalized with `replay_scenario.py --source raydo` and diffed with `compare_observations.py`.
+- **Inputs:** phone `motorola/manila_g/manila:15/VUOA35.116-151/a43dc2:user/release-keys`, API 35, 1080x2400 @400 dpi, arm64. Raydo scenario display 1080x2400 @400 dpi, API 34, x86_64. **RefApp is now the same build on both sides:** arm64 APK sha256 `e0d491cf…` (112,483,404 B, versionCode 12 / versionName 0.1.0), unsigned `130678ce…`; with `assets/index.android.bundle` sha256 `3c5428ea05ac2e9a90ccfef42a3c47e850656fd4744b0febaadde747d6d2300b` in the arm64 APK, a rebuilt x86_64 APK, **and** Raydo's x86_64 APK `e04c7ffc…` — the JS is byte-identical, so both sides execute the same app code.
+- **Result:** 6 of 9 positive scenarios are **step-for-step identical in status** (`refapp-home` 14/14, `refapp-settings` 33/33, `refapp-support` 27/27, `refapp-kanji` 33/33, `refapp-recognition` 33/33 on both sides; `refapp-tabs` 21/22 vs 22/22). The remaining differences are all bounds rows (Raydo reference density 420 vs the phone's 400, G4b) plus exactly three classes below. The nine positive Raydo runs all returned `pass` (25/25 for `refapp-backstack`), so no Raydo verdict itself moved. All 9 `negative/refapp-*-wrong` twins fail on the phone too: six fail at the identical step Raydo fails them, and the three whose positive twin hits the text-field/Anki classes fail *earlier* on the phone — none turns into a pass.
+- **Finding:** (a) **one false-pass class confirmed**: `content_desc: "Search Japanese dictionary"` and `content_desc: "Personal access token"` are resolved by Raydo and **do not exist in the device's tree** — the real accessibility bridge gives a text field its *placeholder* as the accessible name (`猫, ねこ, neko...`, `Paste your token`), while Raydo's tree carries the RN `accessibilityLabel` **and** the placeholder as `text`. `refapp-search` collapses from step 7 (9 steps) and the token field fails in `refapp-lesson`/`refapp-backstack`; a scenario that names a field by its label passes on Raydo and cannot be reproduced on a phone. (b) **phone-only, device state**: the owner's phone has AnkiDroid installed (`com.ichi2.anki`), so RefApp shows `Anki, Permission needed, Grant access` / *"Allow RefApp to read collection statistics"* where the scenarios assert the not-installed branch (`Anki is not installed.` / `Download Anki`); this costs `refapp-tabs` step 12 and, in `refapp-lesson`, step 7 plus the 12 steps after it (the `back` at step 12 then exits the app, so the rest of the run reads an empty tree). (c) phone-only, accessibility shape: a Fabric container merges descendant labels into one `content_desc`, so `text contains "Accuracy"` resolves to the whole-screen container on the device and to the leaf on Raydo. (d) two harness bugs, both fixed: a dozing display made every node `visible=false` (whole runs of `ELEMENT_NOT_FOUND`), and `assert_visible` was unimplemented (`unsupported_step` on `refapp-kanji`/`refapp-recognition`/`refapp-support`).
+- **Fidelity / evidence:** `physical-device` reference. Report `results/handoff/PHONE2.md`; per-scenario `results/phone/refapp-f344272/<scenario>/{phone,raydo}/observations.json` + `DIFF.md` + ≤360 px screenshots (27 MB total for 19 scenarios); raw Raydo artifacts in `.cache/phone2/raydo/`.
+- **Regression / false pass:** the phone harness never turns a missing element into a pass. **The false pass found is on the Raydo side and it is a tree-provenance one, not a wrong selector verdict**: Raydo honestly reports the node it has; the node does not exist on a device. Fix: either expose the hint the way the platform does, or name the field by its placeholder in the scenario.
+- **Conclusion / next:** (1) decide the text-field naming rule (Raydo tree vs scenario) — the only thing that can make `refapp-search` green on both sides; (2) make the Anki steps device-state-agnostic (both branches) or run them on a device without AnkiDroid; (3) G4b (Raydo reference density 420 vs the scenario's 400) is what produces every bounds-only difference; (4) teach `compare_observations.py` the merged-container case so those rows read as tree granularity rather than element state.
 
-## E13.17 — TREE1: a node's text/content_desc/hint now comes from the framework's own `AccessibilityNodeInfo`, and PHONE2's "ACOS-only field name" was a phone-harness mapping bug — PARTIAL (root cause + fix + tests + sweeps for the 3 flows; two RN label-placement differences left open)
+## E13.17 — TREE1: a node's text/content_desc/hint now comes from the framework's own `AccessibilityNodeInfo`, and PHONE2's "Raydo-only field name" was a phone-harness mapping bug — PARTIAL (root cause + fix + tests + sweeps for the 3 flows; two RN label-placement differences left open)
 
 - **Date / commit:** 2026-11-14, branch `tree1-a11y-fidelity` from `phone-ref-2` (`3127601` = `main` + PHONE2). Worktree `/home/user/.paseo/worktrees/3oxa6xao/h4`.
-- **Question / goal:** PHONE2 §5.1 reported a confirmed false-pass class: a React Native `TextInput` had an accessible name on ACOS (`content_desc: "Search Japanese dictionary"`, `"Personal access token"`) that a real phone does not expose. Where do ACOS's per-node `text`/`content_desc`/`hint` come from, what does a device really expose for an `EditText`, and how should ACOS's tree be derived?
-- **Method:** read the guest walk (`crates/acos-art/guest/java/dev/acos/art/LaunchMain.java::appendViewJson`, the only place that emits tree nodes) and AOSP API 34 (`TextView.onInitializeAccessibilityNodeInfoInternal` 14029–14036, `getTextForAccessibility` 14838, `AccessibilityNodeInfo`). Measured the device directly: `adb shell uiautomator dump` of RefApp's home screen (`/tmp/tree1.xml` in this window) plus `agent-device snapshot --json` raw node fields for the same screen. Implemented the field derivation on `View.createAccessibilityNodeInfo()` (which runs RN's `ReactAccessibilityDelegate`), fixed the phone harness to read the same object, added a golden mapping test, then re-ran the 3 affected flows on ACOS (one `run-exclusive --task TREE1` session) and on the phone (`tools/phone/replay_scenario.py`, `flock .cache/phone.lock`).
-- **Inputs:** moto g35 `motorola/manila_g/manila:15/VUOA35.116-151/a43dc2`, API 35, 1080×2400 @400 dpi; RefApp `f344272` (same JS bundle as PHONE2 §2); ACOS API 34 x86_64, display 1080×2400 @400 dpi.
-- **Result — what a device exposes for an `EditText` (measured, not inferred):** `uiautomator dump` prints `<node text="猫, ねこ, neko..." class="android.widget.EditText" content-desc="Search Japanese dictionary" .../>`, i.e. **`text` = `getText()` ?: `getHint()`** (`TextView.getTextForAccessibility`), **`content-desc` = `getContentDescription()`** (the RN `accessibilityLabel`), **hint** = `getHintText()`. So the device exposes **both** the placeholder and the RN label; ACOS's pre-existing tree already carried both. **PHONE2 §5.1 is refuted as an ACOS defect:** the phone tree in that track came from `agent-device snapshot`, whose `label` is a *computed accessible name* (text, else description, else merged descendant labels) while the real fields are `contentDescription`/`placeholder`; `replay_scenario.py:node_view()` read `n["text"]` (absent → `""`) and `n["content_desc"] or n["label"]` (the camelCase key was dropped), so the description vanished and the placeholder stood in — which moved every text node into `content_desc` and made the field's `content_desc` its placeholder. With the harness fixed, `refapp-search` step 7 **passes on the phone** with `text = 猫, ねこ, neko...` and `content_desc = Search Japanese dictionary`, identical to ACOS's node for the same step.
-- **Result — the ACOS change:** `appendViewJson` now reads `info.getText()`, `info.getHintText()`, `info.getContentDescription()`, `info.isPassword()` from `v.createAccessibilityNodeInfo()` (View-field fallback only when no node can be created), and publishes `password`. **A redaction of password text was tried and rejected on evidence**: it broke `refapp-lesson` (`expected text exactly "not-a-real-token", got text ""`) and AOSP does not redact either — but the node's text for a password field is `mTransformed`, i.e. **the mask** (`expected "not-a-real-token", got text "••••••••••••••••"`), which the old View-field read leaked as the raw characters. That leak was itself an ACOS-only affordance: `refapp-lesson`'s typed-token assertion (`text: {exact: "not-a-real-token"}`) is now `^[•*]{16}$` in both `refapp-lesson` and its negative twin (twin still fails at its own mutation, step 27 `Anki is installed`).
-- **Fidelity / evidence:** `results/handoff/TREE1.md` (per-node before/after table, remaining differences, follow-ups); ACOS artifacts `.cache/tree1/suite/three-*-art/` (`tree/<n>.json` node fields, `steps/*.json`); phone `.cache/tree1/phone/<scenario>/observations.json`; raw sweep logs `.cache/tree1/phases.log`, `.cache/tree1/final.log`, `.cache/tree1/lesson.log`.
-- **Regression / false pass:** gates 15/15 as specified (10 pass; `suite/T03-render-wrong`, `w7-insets-carve-negative`, `negative/se1-expect-change-noop` → `ASSERTION_FAILED`; `negative/offscreen-pager-visible` → `ELEMENT_OFFSCREEN`; `p11-progress-timeout` → `TIMEOUT`), 5 owner flows, 5 negatives (all `ASSERTION_FAILED`), GR4 4 flows + 4 negatives. No ACOS verdict improved because of a weakened assertion; the one scenario edit replaces an ACOS-only assertion with the device-exposed one and keeps the twin's intended failure.
-- **Conclusion / next:** (1) two RN label-placement differences remain (the word card's label is `text` on the device and `content_desc` on ACOS; the token field's device `content-desc` is `WaniKani personal access token` where ACOS says `Personal access token`) — both sides now read the same API, so the next step is to compare the API 34 guest against an API 35 dump of the same node before re-pointing those selectors (`refapp-search` 13, `refapp-backstack` 13/15); (2) `refapp-backstack` step 7 `content_desc exact "Analytics"` is device-incompatible (`text exact "Analytics"` is what a device exposes) — one-line edit after (1); (3) if ACOS evidence must not carry a password's mask, add an explicit `redact_passwords` tree option rather than an implicit rule; (4) `agent-device snapshot`'s computed `label` should never be used as a node field again (kept only as a fallback).
+- **Question / goal:** PHONE2 §5.1 reported a confirmed false-pass class: a React Native `TextInput` had an accessible name on Raydo (`content_desc: "Search Japanese dictionary"`, `"Personal access token"`) that a real phone does not expose. Where do Raydo's per-node `text`/`content_desc`/`hint` come from, what does a device really expose for an `EditText`, and how should Raydo's tree be derived?
+- **Method:** read the guest walk (`crates/raydo-art/guest/java/dev/acos/art/LaunchMain.java::appendViewJson`, the only place that emits tree nodes) and AOSP API 34 (`TextView.onInitializeAccessibilityNodeInfoInternal` 14029–14036, `getTextForAccessibility` 14838, `AccessibilityNodeInfo`). Measured the device directly: `adb shell uiautomator dump` of RefApp's home screen (`/tmp/tree1.xml` in this window) plus `agent-device snapshot --json` raw node fields for the same screen. Implemented the field derivation on `View.createAccessibilityNodeInfo()` (which runs RN's `ReactAccessibilityDelegate`), fixed the phone harness to read the same object, added a golden mapping test, then re-ran the 3 affected flows on Raydo (one `run-exclusive --task TREE1` session) and on the phone (`tools/phone/replay_scenario.py`, `flock .cache/phone.lock`).
+- **Inputs:** moto g35 `motorola/manila_g/manila:15/VUOA35.116-151/a43dc2`, API 35, 1080×2400 @400 dpi; RefApp `f344272` (same JS bundle as PHONE2 §2); Raydo API 34 x86_64, display 1080×2400 @400 dpi.
+- **Result — what a device exposes for an `EditText` (measured, not inferred):** `uiautomator dump` prints `<node text="猫, ねこ, neko..." class="android.widget.EditText" content-desc="Search Japanese dictionary" .../>`, i.e. **`text` = `getText()` ?: `getHint()`** (`TextView.getTextForAccessibility`), **`content-desc` = `getContentDescription()`** (the RN `accessibilityLabel`), **hint** = `getHintText()`. So the device exposes **both** the placeholder and the RN label; Raydo's pre-existing tree already carried both. **PHONE2 §5.1 is refuted as an Raydo defect:** the phone tree in that track came from `agent-device snapshot`, whose `label` is a *computed accessible name* (text, else description, else merged descendant labels) while the real fields are `contentDescription`/`placeholder`; `replay_scenario.py:node_view()` read `n["text"]` (absent → `""`) and `n["content_desc"] or n["label"]` (the camelCase key was dropped), so the description vanished and the placeholder stood in — which moved every text node into `content_desc` and made the field's `content_desc` its placeholder. With the harness fixed, `refapp-search` step 7 **passes on the phone** with `text = 猫, ねこ, neko...` and `content_desc = Search Japanese dictionary`, identical to Raydo's node for the same step.
+- **Result — the Raydo change:** `appendViewJson` now reads `info.getText()`, `info.getHintText()`, `info.getContentDescription()`, `info.isPassword()` from `v.createAccessibilityNodeInfo()` (View-field fallback only when no node can be created), and publishes `password`. **A redaction of password text was tried and rejected on evidence**: it broke `refapp-lesson` (`expected text exactly "not-a-real-token", got text ""`) and AOSP does not redact either — but the node's text for a password field is `mTransformed`, i.e. **the mask** (`expected "not-a-real-token", got text "••••••••••••••••"`), which the old View-field read leaked as the raw characters. That leak was itself an Raydo-only affordance: `refapp-lesson`'s typed-token assertion (`text: {exact: "not-a-real-token"}`) is now `^[•*]{16}$` in both `refapp-lesson` and its negative twin (twin still fails at its own mutation, step 27 `Anki is installed`).
+- **Fidelity / evidence:** `results/handoff/TREE1.md` (per-node before/after table, remaining differences, follow-ups); Raydo artifacts `.cache/tree1/suite/three-*-art/` (`tree/<n>.json` node fields, `steps/*.json`); phone `.cache/tree1/phone/<scenario>/observations.json`; raw sweep logs `.cache/tree1/phases.log`, `.cache/tree1/final.log`, `.cache/tree1/lesson.log`.
+- **Regression / false pass:** gates 15/15 as specified (10 pass; `suite/T03-render-wrong`, `w7-insets-carve-negative`, `negative/se1-expect-change-noop` → `ASSERTION_FAILED`; `negative/offscreen-pager-visible` → `ELEMENT_OFFSCREEN`; `p11-progress-timeout` → `TIMEOUT`), 5 owner flows, 5 negatives (all `ASSERTION_FAILED`), GR4 4 flows + 4 negatives. No Raydo verdict improved because of a weakened assertion; the one scenario edit replaces an Raydo-only assertion with the device-exposed one and keeps the twin's intended failure.
+- **Conclusion / next:** (1) two RN label-placement differences remain (the word card's label is `text` on the device and `content_desc` on Raydo; the token field's device `content-desc` is `WaniKani personal access token` where Raydo says `Personal access token`) — both sides now read the same API, so the next step is to compare the API 34 guest against an API 35 dump of the same node before re-pointing those selectors (`refapp-search` 13, `refapp-backstack` 13/15); (2) `refapp-backstack` step 7 `content_desc exact "Analytics"` is device-incompatible (`text exact "Analytics"` is what a device exposes) — one-line edit after (1); (3) if Raydo evidence must not carry a password's mask, add an explicit `redact_passwords` tree option rather than an implicit rule; (4) `agent-device snapshot`'s computed `label` should never be used as a node field again (kept only as a fallback).
 
 ## E5.10 — NET1: `IConnectivityManager` callbacks (the RN NetInfo wall) — MEASURED (Joplin 3/3, gates pending)
 
@@ -3039,7 +3039,7 @@ semantics vs AOSP, uid escape analysis) before any merge.
 `RNCNetInfo` → `IConnectivityManager` code 42 `requestNetwork` →
 `UnsupportedOperationException` → `JniException` → SIGABRT on the JS thread
 (3/3, identical logd, `results/compat/K5.md`). The connectivity state machine
-that `70e0459` (T-38/T-39) added answered queries only. Can ACOS serve the
+that `70e0459` (T-38/T-39) added answered queries only. Can Raydo serve the
 `NetworkCallback` protocol AOSP serves, without inventing a network it cannot
 back?
 
@@ -3063,7 +3063,7 @@ through `run-exclusive.sh --task NET1` + `guarded.sh --mem 8G`.
    `getNetworkInfoForUid` (code 6) and the app died on the refusal. Implementing
    it is what moved `application_on_create` from false to true.
 3. *`VALIDATED`.* Kept unset: AOSP sets it after a captive-portal probe reached
-   the internet; ACOS cannot probe, so claiming it would be a false success.
+   the internet; Raydo cannot probe, so claiming it would be a false success.
    Apps see `isConnected` true, `isInternetReachable` false.
 
 **Measurement** (`results/compat/NET1/run{1,2,3}`, `.cache/net1/runs-r{1,2,3}`).
@@ -3075,9 +3075,9 @@ through `run-exclusive.sh --task NET1` + `guarded.sh --mem 8G`.
 | 3 | ✓ | ✓ | 1821.2 ms | ✓ | ✓ | empty |
 
 All three: `activity_resumed: true`, `guest_crash: null`, no SIGABRT.
-`cargo test -p acos-services --test net1_connectivity`: 10/10, including a scan of the image's own `writeToParcel` for all four classes (`NetworkRequest` and `NetworkInfo` full-match).
+`cargo test -p raydo-services --test net1_connectivity`: 10/10, including a scan of the image's own `writeToParcel` for all four classes (`NetworkRequest` and `NetworkInfo` full-match).
 
-**Interpretation.** The wall was ACOS policy, not RN: the framework's
+**Interpretation.** The wall was Raydo policy, not RN: the framework's
 `NetworkCallback` machinery works unchanged against a declared network. The
 callback path provably ran in the app (the pre-fix run's `session-exit.json`
 carries `NetworkCallbackConnectivityReceiver.updateAndSend` in its stack), and
@@ -3091,14 +3091,14 @@ corpus. A non-null `getActiveNetwork` is the one plausible regression vector
 so the corpus diff is required before this is called accepted.
 
 **Found in passing.** `parcelable::write_dynamic`/`read_dynamic` put a length
-word after `VAL_PARCELABLE`; API 34's `Parcel.writeValue` does not. ACOS is
+word after `VAL_PARCELABLE`; API 34's `Parcel.writeValue` does not. Raydo is
 self-consistent but not framework-compatible for a `Bundle` containing a
 parcelable. The callback messages avoid the shared path
 (`write_parcelable_bundle`), and the defect is reported rather than silently
 changed inside this track.
 
-**Files.** `crates/acos-services/src/{connectivity.rs,parcelable.rs,declared.rs,
-registry.rs,lib.rs}`, `crates/acos-services/tests/net1_connectivity.rs`,
+**Files.** `crates/raydo-services/src/{connectivity.rs,parcelable.rs,declared.rs,
+registry.rs,lib.rs}`, `crates/raydo-services/tests/net1_connectivity.rs`,
 `results/compat/NET1.md`, `results/handoff/NET1.md`.
 
 ## E5.10b — NET1 verification (crate suites, gates, RefApp, guest logd) — MEASURED
@@ -3118,10 +3118,10 @@ shared the whole window (queue waits of 30–170 s per acquisition).
 
 | check | result |
 |---|---|
-| `acos-services` (41 binaries) | 312 passed, 0 failed |
-| `acos-verify` (3) | 66 passed, 0 failed |
-| `acos-art` (14 + 1 alone) | 150 passed, 0 failed |
-| `acos-cli` (15) | 60 passed, 0 failed, 5 pre-existing ignored |
+| `raydo-services` (41 binaries) | 312 passed, 0 failed |
+| `raydo-verify` (3) | 66 passed, 0 failed |
+| `raydo-art` (14 + 1 alone) | 150 passed, 0 failed |
+| `raydo-cli` (15) | 60 passed, 0 failed, 5 pre-existing ignored |
 | gates, 8 positive | pass 8/8 |
 | gates, 3 negative | `ASSERTION_FAILED` (T03-render-wrong), `ELEMENT_OFFSCREEN` (offscreen-pager-visible), `TIMEOUT` (p11-progress-timeout) — 3/3 as designed |
 | RefApp flows | 5/5 pass (`home`, `tabs`, `settings`, `search`, `lesson`), ~67 s each; `refapp-home` is the K4-era red and is green here |
@@ -3137,18 +3137,18 @@ corpus's job (§E5.10c).
 
 **Found in passing (harness).** `tools/compat/k1-run.py` threw the guest logd
 away with the guest, so no app-side evidence survived a run. It now calls
-`acos_logs` before destroy and writes `06-logs.json` (bounded by
+`raydo_logs` before destroy and writes `06-logs.json` (bounded by
 `--logs-limit`, default 3000, `--no-logs` to skip). Joplin's release bundle
 does not log NetInfo, so the JS `isConnected` value is still not quoted; the logd
 proves instead that the JS bundle evaluated past the module init that aborted on
 `main`, and that no connectivity call was refused.
 
-**Found in passing (flake recipe).** The documented `acos-art` recipe (skip
+**Found in passing (flake recipe).** The documented `raydo-art` recipe (skip
 `sandbox_s5::refuses_to_run_when_no_cgroup_can_be_created` in the batch, then run
 it alone `--exact`) fails on a warm host: `RunCgroup::prepare` reads a per-boot
-capability stamp under `ACOS_ART_DATA` (H15), so the fake-`systemd-run` probe the
+capability stamp under `RAYDO_ART_DATA` (H15), so the fake-`systemd-run` probe the
 test installs is never consulted and `prepare` returns `Ok(cg:"")`. Running it
-with a cold `ACOS_ART_DATA` exercises the intended path and passes. The recipe
+with a cold `RAYDO_ART_DATA` exercises the intended path and passes. The recipe
 should say so.
 
 ## E5.10c — NET1 2×42-app corpus, round 1 — MEASURED (accepted at integration on round 1; round 2 stopped at 6/42, all 6 reproduced round 1)
@@ -3197,7 +3197,7 @@ stopped at the window close to release the shared ART queue) — see
 `results/compat/NET1.md` §7.5.
 ## E2.19 — S3ab: the S3 reset/relaunch defects — S3b class A fixed, class B mitigated (retry proven to fire), S3a hardened without a reproduction
 
-**Date:** 2026-11-14. **Branch:** `fix-s3ab-reset` off `main` `80ed2b7`. **Binary:** `acos` sha256
+**Date:** 2026-11-14. **Branch:** `fix-s3ab-reset` off `main` `80ed2b7`. **Binary:** `raydo` sha256
 `6a758637203350e9b981aa8c0caf6fb9145193a8b9c4ceac59917b05471dfd98`.
 **Report:** `results/bench/S3ab.md`; evidence `results/bench/S3ab-evidence/`.
 
@@ -3257,11 +3257,11 @@ S3a is **hardened, unproven end-to-end**.
 `tools/bench/s3perf_probe.py`.
 
 **Finding 1 — the skip path is the normal path, not a stale reason.** A per-launch probe
-(sequential single-session counter launches, guest `ACOSLAUNCH MARK` lines teed via
-`ACOSLAUNCH_GUEST_STDOUT_FILE`) shows **7 of 8** `int-s3ab` launches take `awaitFirstTraversal`'s
+(sequential single-session counter launches, guest `RAYDOLAUNCH MARK` lines teed via
+`RAYDOLAUNCH_GUEST_STDOUT_FILE`) shows **7 of 8** `int-s3ab` launches take `awaitFirstTraversal`'s
 new draw-evidence branch, always with `traversal:view_not_visible` (main: 0, it has no gate).
 AOSP explains it exactly: `ViewRootImpl.mAppVisible` defaults true (:520) but `setView` overwrites
-it from the add reply's `ADD_FLAG_APP_VISIBLE` bit (:1606), which ACOS does not set (E2.15 §2.4),
+it from the add reply's `ADD_FLAG_APP_VISIBLE` bit (:1606), which Raydo does not set (E2.15 §2.4),
 so the first traversal is invisible, skips the draw (`mLastPerformTraversalsSkipDrawReason =
 "view_not_visible"`, :4059) after `mFirst` is already false (:4015), and the host's oneway
 `dispatchAppVisibility(true)` arrives afterwards and draws at the next frame. The probe shows
@@ -3271,7 +3271,7 @@ posted readiness check. So `int-s3ab` waits for a draw main never waited for —
 **Finding 2 — removing the forced redraw is not enough (candidate A).** Patch (kept as
 `variant-a-no-forced-redraw.diff`, not committed): on a skipped traversal record `draw_skip` and
 wait for the next OnDraw only — no `dispatchAppVisibility` replay, no
-`requestLayout()`/`invalidate()`. Interleaved A/B, 3 reps/arm, `acos-bench.sh --reps 1 --groups
+`requestLayout()`/`invalidate()`. Interleaved A/B, 3 reps/arm, `raydo-bench.sh --reps 1 --groups
 "a:latency:8G:300"`:
 
 | metric | main p50 med | candidate A p50 med | Δ |
@@ -3297,7 +3297,7 @@ implemented and A/B'd next. Do not re-try `ADD_FLAG_APP_VISIBLE` (regresses T03)
 ## E2.21 — S3PERF2: the readiness gate moves off the ready path (guest publishes skip evidence, the no-frame path bounds it) — ACCEPTED (probe main-identical; interleaved A/B 3 reps: M4 strict −0.2 %, M4 fast −8.7 %, M6 strict +0.8 %, M8 strict −0.3 %; integration verify in results/bench/INT-SH-AB.md)
 
 **Date:** 2026-11-14. **Branch:** `fix-s3ab-perf` off `int-s3ab` (`a2d35ca`), commit `9d047d0`.
-**Binaries:** fix `acos` sha256 `f53c8771…`, `acos-art` `bf59ef19…`; main arm `acos`
+**Binaries:** fix `raydo` sha256 `f53c8771…`, `raydo-art` `bf59ef19…`; main arm `raydo`
 `5a2ea97d…` (unchanged from E2.16). **Report:** `results/handoff/S3PERF.md`; evidence
 `results/bench/S3PERF-evidence/` (`probe-main.json`, `probe-fix.json`, `probe-fix2.json`,
 `ab/`); probe `tools/bench/s3perf_probe.py`.
@@ -3310,16 +3310,16 @@ readiness is replaced by draw-skip *evidence*:
   next `OnDraw`. No `requestLayout()`/`invalidate()`, no `dispatchAppVisibility(true)` replay
   (the replay is deleted, not disabled). The skipped draw is published as
   `draw_skip=<reason>` and `first_traversal=traversed=true app_visible=… skip=…` in the
-  `activity-resumed.marker` and the `ACOSLAUNCH MARK activity-resumed` line. The old
+  `activity-resumed.marker` and the `RAYDOLAUNCH MARK activity-resumed` line. The old
   `activity-not-ready` failure keeps its `draw_skip=` for the no-traversal-at-all timeout.
-* **Engine (`acos-art` interactive startup loop)** — reads the marker's `draw_skip`. When the
+* **Engine (`raydo-art` interactive startup loop)** — reads the marker's `draw_skip`. When the
   guest reported a skip and no live C1 frame (`c1_generation == 0`) arrives within
   `SKIPPED_TRAVERSAL_NO_FRAME_BUDGET` = **2000 ms** (named const, documented as two 60 Hz frames
   and `<= sResumeReadyMs`), it kills the guest and answers
   `{"ok":false,"code":"POST_RESUME_NOT_READY","draw_skip":"…","first_traversal":"…"}` instead of
   waiting out the 60 s `NO_LIVE_FRAME` budget. A launch still requires `c1_generation > 0`; a
   skipped draw is never certified ready. `POST_RESUME_NOT_READY` now maps to
-  `NoFreshFrame` in `acos-cli/src/failure.rs` (it was an unregistered code).
+  `NoFreshFrame` in `raydo-cli/src/failure.rs` (it was an unregistered code).
 * S3AB's other parts (bounded relaunch retry + classifier in `engine/art.rs`,
   `display_events.rs` spawn retry, `guarded.sh` TasksMax, `c1_state_summary`) are unchanged.
 
@@ -3336,7 +3336,7 @@ readiness is replaced by draw-skip *evidence*:
 the launch count. The marker evidence is present on every measured launch. p50 is back to main
 (315.5 vs 315.5 ms, +0.01 %; `int-s3ab` was +3.0 %).
 
-**Tests (green):** `cargo test -p acos-art --lib skipped_traversal` — 6 tests: the budget fires at
+**Tests (green):** `cargo test -p raydo-art --lib skipped_traversal` — 6 tests: the budget fires at
 2000 ms and not at 1999 ms, a live frame (`c1_generation > 0`) and a no-skip marker never expire,
 the budget is >= 2 frames and <= 2 s, marker fields parse (`draw_skip=`/`first_traversal=`,
 including values with spaces), the reply is `POST_RESUME_NOT_READY` + `draw_skip=`, and a source
@@ -3346,7 +3346,7 @@ redraw", while publishing the evidence.
 
 **A/B and gate sweep: IN PROGRESS at the 60-minute checkpoint.** Host was saturated (5–7 ART
 waiters; every acquisition queued 4–8 min). The interleaved chain
-`.cache/s3perf2/run_ab2.sh` is running `acos-bench.sh --reps 1 --groups "a:latency:8G:300"
+`.cache/s3perf2/run_ab2.sh` is running `raydo-bench.sh --reps 1 --groups "a:latency:8G:300"
 --latency-reps 12` alternating main (`5a2ea97d…`) and fix, three reps per arm, writing
 `results/bench/S3PERF-evidence/ab/{main,fix}-r{1,2,3}.json` (extract with
 `results/bench/S3PERF-evidence/ab/extract.py`). Crate tests, the 11-gate sweep and the N=10
@@ -3357,8 +3357,8 @@ reliability smoke remain. No acceptance claim is made for them here.
 Central objective: verified agent tasks per second per GiB (tasks/GiB-min).
 
 **Rows are current main `4958703` restated by B2 (E3.2): 3 repetitions of
-`tools/bench/acos-bench.sh`, release, animations **on** (the product default),
-`ACOS_STRICT_SETTLE` at the tree default (event-only, P12), early GC on (H2).
+`tools/bench/raydo-bench.sh`, release, animations **on** (the product default),
+`RAYDO_STRICT_SETTLE` at the tree default (event-only, P12), early GC on (H2).
 The pre-H2 rows they replace are in `results/bench/baseline-pre-h2.json` and
 §3 of `results/bench/B2.md`.** Memory rows state their type: **cgroup
 anon+shmem** (job scope + guest scopes, sampler charged back) and **ΣPss** are
@@ -3432,9 +3432,9 @@ faithful "notification post is recorded, not rejected" behaviour.
 
 | Area | Before | After |
 |---|---|---|
-| `acos-runtime` (31 binaries) | 15+ failures, `counter`/`m2`/`wms` no first frame | **119 pass / 2 fail / 4 ignored** |
-| `acos-vm` (31 binaries) | `render_views` unbounded hang; `inflate_layout` fail | **210 pass / 1 fail**; render_views 10.2 s |
-| `acos-framework-natives` (8) | `theme_resolution` fail | **40 pass / 0 fail** |
+| `raydo-runtime` (31 binaries) | 15+ failures, `counter`/`m2`/`wms` no first frame | **119 pass / 2 fail / 4 ignored** |
+| `raydo-vm` (31 binaries) | `render_views` unbounded hang; `inflate_layout` fail | **210 pass / 1 fail**; render_views 10.2 s |
+| `raydo-framework-natives` (8) | `theme_resolution` fail | **40 pass / 0 fail** |
 | Whole workspace (22 other crates) | arm64/protocol/native-loader/mcp/jni failures | only **jni + mcp Flutter-pointer** (same root) and the 2 app-matrix cases |
 | ART gates | — | v2-counter, w22, form-validation, T03-good pass; T03-wrong `ASSERTION_FAILED` |
 
@@ -3474,18 +3474,18 @@ acquisition per batch; APK read-only `e04c7ffc…`; scratch `.cache/se2`.
     content-stable (`TIMEOUT`, correctly).
   * **window** = same signature across at least **2 traversals** spanning
     **≥ 300 ms** (`ContentWindow`; floor 300 ms, configurable upward with
-    `ACOS_CONTENT_SETTLE_WINDOW_MS`). A different signature resets both the span
+    `RAYDO_CONTENT_SETTLE_WINDOW_MS`). A different signature resets both the span
     and the traversal count, so A→B→A never settles. The step's
     `settle_timeout_ms` (default 10 s) bounds it; expiry is `TIMEOUT`,
     `details.reason:"content-not-stable"`, with the last signature — never a
     pass.
   * **surface**: scenario `tap`/`type`/`key`/`launch`; serve/MCP
-    `acos_observe`, `acos_observe_tree`, `acos_launch`, `acos_reset`,
-    `acos_tap`/`acos_text`/`acos_key`/`acos_action`. `acos_assert` needs no
+    `raydo_observe`, `raydo_observe_tree`, `raydo_launch`, `raydo_reset`,
+    `raydo_tap`/`raydo_text`/`raydo_key`/`raydo_action`. `raydo_assert` needs no
     argument after a content step: it evaluates the content-settled bound tree
     (no strict re-traversal that would only time out).
   * **pixels fail closed**: content stability never proves pixels. In
-    `acos verify`, `assert_screenshot`/`assert_region` bound to a content-settled
+    `raydo verify`, `assert_screenshot`/`assert_region` bound to a content-settled
     frame fail with `ASSERTION_FAILED`, `details.reason:"content_settle_pixel"`,
     `pixel_evidence:false` and the content record, before any capture. In serve,
     `pixels:true` + `settle:"content"` is `INVALID_ARGUMENT` (same as fast). A
@@ -3509,7 +3509,7 @@ acquisition per batch; APK read-only `e04c7ffc…`; scratch `.cache/se2`.
     publishing. A content `launch` binds its first content frame via the normal
     skeleton retry, then the content window; its frame is
     `pixel_evidence:false` and claims no PNG.
-- **Unit tests (green in `cargo test --release --offline -p acos-verify -p acos-cli`):**
+- **Unit tests (green in `cargo test --release --offline -p raydo-verify -p raydo-cli`):**
   `settle::tests` — same tree → same signature (different node ids/frame
   seq/pixels → same), every text/bounds/checked/selected/enabled/focused/
   content-desc/hint change → different, child structure and order → different,
@@ -3519,8 +3519,8 @@ acquisition per batch; APK read-only `e04c7ffc…`; scratch `.cache/se2`.
   `assert_screenshot` fail closed with the structured reason, a text assertion
   is allowed, `fast` still never backs a pass, content+`expect_change` is
   `INVALID_SCENARIO`, and `settle: content` parses on launch/tap/type/key.
-  87 acos-cli bin tests + 56 acos-verify lib tests green; `acos-protocol` green
-  after `UPDATE_SCHEMA=1` (schema `scenario.json` refreshed); `acos-art` green
+  87 raydo-cli bin tests + 56 raydo-verify lib tests green; `raydo-protocol` green
+  after `UPDATE_SCHEMA=1` (schema `scenario.json` refreshed); `raydo-art` green
   with the cgroup-test split (`--test-threads=1 --skip
   refuses_to_run_when_no_cgroup_can_be_created`, 14 suites, 0 failed,
   `art-tests.log` RC=0).
@@ -3547,9 +3547,9 @@ acquisition per batch; APK read-only `e04c7ffc…`; scratch `.cache/se2`.
 - **Latency:** strict default path untouched (no extra traversal, no extra
   field on the strict path; the only added work is a `None`-check and the
   content-mode branch, which is never taken by a strict step). Interleaved A/B
-  (main arm `/home/user/acos/.cache/wt-abmain2`, target
+  (main arm `/home/user/raydo/.cache/wt-abmain2`, target
   `.cache/ab-target`, never built there; branch arm `.cache/k5-target`),
-  `ACOS_BENCH_TASK=SE2 acos-bench.sh --reps 1 --groups "a:latency:8G:300"
+  `RAYDO_BENCH_TASK=SE2 raydo-bench.sh --reps 1 --groups "a:latency:8G:300"
   --latency-reps 12 --no-build`, 3 interleaved rounds, strict p50 per round:
 
   | metric | main p50 (r1,r2,r3) | branch p50 (r1,r2,r3) | Δ p50 |
@@ -3607,7 +3607,7 @@ that same staleness.
   `a_reply_without_probe_seq_fails_closed`,
   `a_repeated_probe_sample_does_not_count_as_a_distinct_traversal`,
   `the_next_floor_is_the_last_consumed_sample` (PASS).
-- **2 (HIGH) `acos_assert` served a stale cached tree.** Serve's content branch
+- **2 (HIGH) `raydo_assert` served a stale cached tree.** Serve's content branch
   used `ensure_bound_tree()` (the cache). Now a content-mode assert runs a
   **new** content settle (`assert_needs_fresh_content_settle`) and only then
   reads the traversal it just completed; `begin_input`/`capture_frame` clear
@@ -3645,7 +3645,7 @@ that same staleness.
   "content_settle_geometry"`, the same shape as the pixel rule. Test:
   `executor::content_settle_tests::geometry_claims_are_refused_on_content_settle`
   (PASS). The old stability of `bounds` was an artefact of finding 1.
-- **6 (LOW) `acos_reset{settle:"content"}` was silently strict.** Now a
+- **6 (LOW) `raydo_reset{settle:"content"}` was silently strict.** Now a
   structured `INVALID_ARGUMENT` (`serve::reset_bind`), plus a `debug_assert` in
   `set_reset_bind` so no future caller can coerce it. Test:
   `engine::serve::tests::reset_refuses_a_content_settle_instead_of_silently_binding_strict`
@@ -3703,9 +3703,9 @@ that same staleness.
   `ASSERTION_FAILED`) ran on the immediately preceding binary whose only later
   delta is content-mode-only.
 - **Latency, 5 interleaved rounds** (main arm
-  `/home/user/acos/.cache/wt-abmain2`, target `.cache/ab-target`, never
+  `/home/user/raydo/.cache/wt-abmain2`, target `.cache/ab-target`, never
   built there; branch arm `.cache/s3ab-target`),
-  `ACOS_BENCH_TASK=SE2b acos-bench.sh --reps 1 --groups "a:latency:8G:300"
+  `RAYDO_BENCH_TASK=SE2b raydo-bench.sh --reps 1 --groups "a:latency:8G:300"
   --latency-reps 12 --no-build`; rounds 4–5 reversed the arm order because the
   first three showed an ordering effect (main always ran first):
 
@@ -3771,8 +3771,8 @@ review of the landed SE2b tree (Opus, no memory of the first review) returned
   not hashed, that a rectangle in *either* position is refused on a
   content-settled frame, and which steps resolve instead of claiming.
 - **Test-infra fix (environmental, not a product change):** in this worktree
-  (`.../t3/worktrees/acos/<long-id>`) the W50 serve test's socket path lands on
-  exactly 108 characters, one over `sun_path`'s limit, so `acos serve` exits
+  (`.../t3/worktrees/raydo/<long-id>`) the W50 serve test's socket path lands on
+  exactly 108 characters, one over `sun_path`'s limit, so `raydo serve` exits
   with `path must be shorter than SUN_LEN` and
   `an_unknown_session_is_not_routed_to_the_frozen_rust_vm` could not start a
   daemon. `tests/w50_serve_art.rs` now falls back to a shorter socket name
@@ -3792,7 +3792,7 @@ review of the landed SE2b tree (Opus, no memory of the first review) returned
   `ASSERTION_FAILED`; `negative/offscreen-pager-visible` `ELEMENT_OFFSCREEN`;
   `p11-progress-timeout` `TIMEOUT`), 5 RefApp flows **pass 5/5**, their 5
   negatives **`ASSERTION_FAILED` 5/5**; `cargo test --release --offline -p
-  acos-verify -p acos-cli -p acos-protocol` green (77 + 118 unit, every
+  raydo-verify -p raydo-cli -p raydo-protocol` green (77 + 118 unit, every
   integration suite 0 failed, schemas unchanged so no `UPDATE_SCHEMA`).
 - **Conclusion / next:** with the selector position guarded, the rule can no
   longer be turned into a pass by 1 px of drift in either direction; with the
@@ -3806,15 +3806,15 @@ review of the landed SE2b tree (Opus, no memory of the first review) returned
 - **Date / commit:** 2026-11-14; branch `hyg1-tests-parcel` off `main` `79f996a`
   (worktree `/home/user/.paseo/worktrees/3oxa6xao/s3ab`). Reported in
   `results/handoff/HYG1.md`.
-- **Question / goal:** (1) make `acos-art`'s
+- **Question / goal:** (1) make `raydo-art`'s
   `sandbox_s5::refuses_to_run_when_no_cgroup_can_be_created` independent of test
   order and host warmth, without changing production behaviour; (2) make
   `parcelable::write_dynamic`/`read_dynamic` match API 34's
   `Parcel.writeValue` for every `VAL_*` type the module writes, with byte-layout
   goldens and AOSP citations, and prove no caller depended on a wrong layout.
-- **Method:** reproduce first (`cargo test -p acos-art --test sandbox_s5 --
+- **Method:** reproduce first (`cargo test -p raydo-art --test sandbox_s5 --
   refuses_… --exact` under one ART-lock acquisition with the **warm**
-  productised `ACOS_ART_DATA=.cache/art/data`), then read
+  productised `RAYDO_ART_DATA=.cache/art/data`), then read
   `.cache/aosp/base/core/java/android/os/Parcel.java` (android-14.0.0_r75) for
   `writeValue`/`readValue`/`isLengthPrefixed`/`writeMap`/`writeParcelable`,
   confirm the shipped image carries the same method
@@ -3822,12 +3822,12 @@ review of the landed SE2b tree (Opus, no memory of the first review) returned
   suite plus the ART gates and RefApp flows.
 - **Inputs:** API-34 image `.cache/boot/android-34` (framework.jar + dex),
   RefApp APK `.cache/refapp/refapp-dev-f344272-x86_64-release-unsigned.apk`,
-  release `acos`/`acos-art` from `.cache/s3ab-target/release`. Scratch
+  release `raydo`/`raydo-art` from `.cache/s3ab-target/release`. Scratch
   `.cache/hyg1/`.
 - **Result:**
   - *Cause of (1):* `RunCgroup::prepare` → `host_scope_capability()` answers
     from a per-process `OnceLock` and the per-boot stamp
-    `<ACOS_ART_DATA>/cgroup-capability.json` before probing, so the test's fake
+    `<RAYDO_ART_DATA>/cgroup-capability.json` before probing, so the test's fake
     failing `systemd-run` was never consulted (`RunCgroup { cg: "" }`).
   - *Fix (1):* the two `OnceLock`s became one `Mutex<CapabilityCache>` plus a
     `#[doc(hidden)] set_capability_test_seam(data_root, probe_dir)`; the S5 test
@@ -3837,8 +3837,8 @@ review of the landed SE2b tree (Opus, no memory of the first review) returned
     refusal and that the per-boot cache still works in production.
   - *Cause of (2):* `VAL_PARCELABLE` **is** length-prefixed in API 34
     (`Parcel.writeValue` 2458-2481 backpatches `end - start`;
-    `isLengthPrefixed` 4908-4926; `readValue` 4529-4546) and ACOS already wrote
-    that word correctly. `VAL_MAP` is length-prefixed too and ACOS did **not**
+    `isLengthPrefixed` 4908-4926; `readValue` 4529-4546) and Raydo already wrote
+    that word correctly. `VAL_MAP` is length-prefixed too and Raydo did **not**
     write or read it, so a real framework client would take `writeMap`'s size as
     the byte count and the first key's type tag as the entry count — the
     `LIST_config` reply's `value` `HashMap` is exactly that path, and the
@@ -3849,7 +3849,7 @@ review of the landed SE2b tree (Opus, no memory of the first review) returned
     a body/length mismatch where AOSP only `Slog.wtfStack`s; a null class name
     in `VAL_PARCELABLE` now decodes as null (AOSP `readParcelableCreatorInternal`
     5081-5085). No other `VAL_*` type got a length word.
-  - *Tests:* `crates/acos-services/tests/parcel_dynamic_golden.rs` (16 golden
+  - *Tests:* `crates/raydo-services/tests/parcel_dynamic_golden.rs` (16 golden
     byte-layout tests, one or more per `VAL_*` type written, plus teeth: legacy
     length-less map refused, length/body mismatch refused, length beyond the
     parcel refused) and `gate1_bounds.rs` updated to the API-34 layout (hostile
@@ -3857,11 +3857,11 @@ review of the landed SE2b tree (Opus, no memory of the first review) returned
 
 | suite / run | result |
 |---|---|
-| `acos-art` default (parallel) | **rc=0, 151 passed, 0 failed** |
-| `acos-art --test-threads=1` | **rc=0, 151 passed, 0 failed** |
+| `raydo-art` default (parallel) | **rc=0, 151 passed, 0 failed** |
+| `raydo-art --test-threads=1` | **rc=0, 151 passed, 0 failed** |
 | S5 refusal test alone, warm host, twice | **1 passed**, **1 passed** |
-| `acos-services` | **rc=0, 41 binaries, 319 passed, 0 failed** |
-| `acos-cli` / `acos-verify` | **147 passed / 66 passed**, rc=0 both |
+| `raydo-services` | **rc=0, 41 binaries, 319 passed, 0 failed** |
+| `raydo-cli` / `raydo-verify` | **147 passed / 66 passed**, rc=0 both |
 | gates (11) | 8 pass (`v2-art-counter`, `w22-counter-reset`, `w54-dialog-pixels`, `w42-back-frame`, `w15-dialog-menu`, `form-validation`, `suite/T03-render-good`, `v1-offscreen-pager`); `suite/T03-render-wrong` → `ASSERTION_FAILED`; `negative/offscreen-pager-visible` → `ELEMENT_OFFSCREEN`; `p11-progress-timeout` → `TIMEOUT` |
 | RefApp flows / negatives | 5/5 pass (`home`, `tabs`, `settings`, `search`, `lesson`); 5/5 negatives `ASSERTION_FAILED` |
 
@@ -3869,7 +3869,7 @@ review of the landed SE2b tree (Opus, no memory of the first review) returned
   the H15 cache is correct and is still proven by the new unit test. The parcel
   defect was real but not where the brief put it — the length word belongs on
   `VAL_MAP` (and was already right on `VAL_PARCELABLE`); the old layout was
-  self-consistent between ACOS' writer and reader, which is why only a byte
+  self-consistent between Raydo' writer and reader, which is why only a byte
   golden (not a round trip) could see it. Gates and RefApp are unchanged, so the
   binder-path change is behaviour-neutral for every currently verified flow.
 - **Fidelity / evidence:** measured, logs under `.cache/hyg1/`
@@ -3898,7 +3898,7 @@ denominator is now the per-task **boot/relaunch transient**, not steady state.
 | S3b | **Reset relaunch guest exits 1 in 133–301 ms — two unrelated classes.** **Class A (fixed):** the guarded scope's `TasksMax=512` was exhausted (`EAGAIN` in the hosted vsync thread → `DisplayEventReceiver -ENODEV` → `Choreographer` throw → exit 1; `results/bench/S3ab-evidence/repro-n40-thread-eagain/`). `guarded.sh` now defaults `TasksMax=8192`; `display_events.rs` retries the thread spawn 20 × 10 ms and names it. **Class B (mitigated, root cause open):** the guest cannot parse the `addToDisplayAsUser` reply (`ipcSetDataReference: unsupported type object (7209057)`, `Unknown exception code: -1040187388`, `Adding window failed`). Reset retries **once** only for named host-transport strings, preserving the first attempt's evidence under `relaunch-retry-1/` and stating the retry in the reply; an app wall is never retried. Retry proven by a committed synthetic test **and** by 2 natural occurrences in 3 000 resets (both recovered). Leading root-cause lead: InputChannel name bytes in the binder object table (`peer.rs::frame_from_parcel`) — **not fixed** | loop verified rate at N≥10 | back to 100 % | high (class A proven) / medium (class B mitigated) | done (A) / medium (B root cause) | low | **A fixed, B mitigated (root cause open), E2.15; 3 000/3 000 verified, 0 false passes** |
 | S3c | **The bench's anon+shmem and Pss sampling undercounts churn.** `WarmSampler` rediscovers guest cgroups every 1 s, so guests that live < 1 s (every animations-off task, every short compat app) are missing from most samples: the anon+shmem GiB-min integral is inflated 5–10× on the off arm and ~1.4× on the on arm (E3.3's 5–8.7× off-arm ratio is this bias; the true ratio is 2.7–2.9×). `session_pss()` sums the serve's *current* children, so during a relaunch burst it sees launchers without guests (off N=20 read 2.7 / 0.0 / 51.5 MiB per session). | tasks/GiB-min, M2 | trustworthy GiB metric | high (measured both arms) | low (discover on change; Pss per session id) | low (metric only) | **open, found by S3 (E3.4)** |
 | H15 | **Measured: the reset's 341 ms is 13 stop + 186 cold boot + 142 strict bind, and 117 ms of that bind is a framework animator run (`RippleAnimationSession`/`StateListAnimator`) that redraws byte-identical pixels for 7 frames.** Implemented (in the worktree, uncommitted): the per-boot cgroup capability cache (≈7 ms/launch; pooled fast reset −1.4 %, p95 −7.7 %). Strict reset does not move outside noise without a rule/architecture change | M6, loop | −150–200 ms/task → −10…14 % loop (on), −30…40 % (off) | high (split measured) | medium | medium | **done 2026-11-13, E2.14: strict −0.6 % (noise), fast −3.9 %, loop −1.1 % both modes, 0 false passes.** The 25 % target needs an owner decision: (A) content-stable strict confirmation (prize −117 ms = −34 % M6 strict, loop −8 %/−22 %; cost an async C1 content hash — `capture_composite` is 10–30 ms), or (B) let the agent loop's reset step use `settle: fast` (harness, −142 ms/task; the next strict step still backs the verdict). Zygote (C) would cut the 186 ms boot and is declined (H3) |
-| H13 | **Memory per session (now 65–67 MiB with H2) is the GiB denominator.** B3's shared uncompressed image is implemented as `ACOS_ART_BOOT_IMAGE=lz4|shared-fixed|shared-aslr`; `shared-aslr` relocates once per serve (16-bit base) and saves 10–12 MiB/session at N=5/10 | M2, tasks/GiB-min | −10–12 MiB/session (shared image); zygote CoW still −25–60 % at N≥5 | high (shared image) / medium (zygote) | low (shared image) / medium | medium (fixed image address for `shared-fixed`; +3.6 s first launch) | **done as the default, E2.15 (ADR-0026 §4): `shared-fixed` is unset's value and is served from a content-addressed disk cache — cold build 3.58 s once per machine, every later serve `cache: hit` at 153–161 ms (`session_start_ms`, same as lz4 173 ms median). H13's per-serve +3.6 s is gone. Next: M1/M2 + N=10 loop rows** |
+| H13 | **Memory per session (now 65–67 MiB with H2) is the GiB denominator.** B3's shared uncompressed image is implemented as `RAYDO_ART_BOOT_IMAGE=lz4|shared-fixed|shared-aslr`; `shared-aslr` relocates once per serve (16-bit base) and saves 10–12 MiB/session at N=5/10 | M2, tasks/GiB-min | −10–12 MiB/session (shared image); zygote CoW still −25–60 % at N≥5 | high (shared image) / medium (zygote) | low (shared image) / medium | medium (fixed image address for `shared-fixed`; +3.6 s first launch) | **done as the default, E2.15 (ADR-0026 §4): `shared-fixed` is unset's value and is served from a content-addressed disk cache — cold build 3.58 s once per machine, every later serve `cache: hit` at 153–161 ms (`session_start_ms`, same as lz4 173 ms median). H13's per-serve +3.6 s is gone. Next: M1/M2 + N=10 loop rows** |
 | H14 | **Strict tap 956 ms with the framework press/elevation animator.** Adopted the P12 `animations:off` switch as the agent-facing functional-check mode: 7.34×/8.35× taps, 2.71–2.84× loop, 5–8.7× tasks/GiB-min (anon+shmem), 0 false passes. Defaults unchanged | M8, loop | measured | high | low | medium (verification semantics: fast never backs an assertion) | **done: mode available, E3.3; use it for functional checks** |
 | H17 | **N=10 verified loop: fixed.** Two shared-input races: `<data>/seccomp/landlock.plan` rewritten in place by every launch and read by the guard at start (`ERR landlock=plan-missing`, exit 126/1), and the shared `<data>/app/<apk>` truncated by `fs::copy` while ART had it mapped (SIGBUS, exit 135). Atomic `publish_atomic` + per-run APK. 428/450 → **600/600** verified over 12 after-reps, 0 false passes; N=5 75/75, N=20 40/40 | loop verified rate at N≥8 | 100 % | high | done | low | **done 2026-11-13, E2.13** |
 | H17b | **The M6 bench harness ignored its launch result** (H17 follow-up): a failed launch became 20 fast reset refusals and `ok=True`; P5/s3_scale also admitted failed-task latency and always exited 0, and per-task PNGs grew without bound. Fixed by checking every step, excluding failed tasks from latency, exiting non-zero on harness failures, capping screenshots and porting all harnesses to `ChurnSampler` with coverage. Negative proof: main 20+20 fast samples (0.009–0.010 ms), `ok=true`, exit 0 → after 0 latency values, 170 coded failures, exit 1; N=5 45/45 verified, p50 1431.8 → 1448.9 ms (noise). | harness integrity | no false good numbers | high (measured) | done | low | **done 2026-11-13, E3.6** |
@@ -3915,19 +3915,19 @@ denominator is now the per-task **boot/relaunch transient**, not steady state.
 | K5b | **Software keystore security/correctness fix list (advisor Q1):** `KeyInfo` software security level; honour/reject purposes, modes, padding, validity, randomized-encryption; import `ProtectionParameter`; explicit attestation refusal; propagate persistence failures; generated RSA/EC certificate chains; key-file retention policy + 0600; reset/restart/crash/SIGKILL/concurrent-session/identical-alias tests; label evidence "software-keystore compatibility" only | keystore compat | element/dot.gallery without lying about security | high | medium | medium | **open (K5b). Not implemented this hour; provider is default-off** |
 | K5c | **RedReader `PackageInfo.signatures` ART decode:** Rust framing passes the real `PackageInfo.CREATOR` in the VM and the reply bytes are byte-exact, but the ART guest still raises `OPENSSL_internal:DECODE_ERROR`. Test: replay the captured reply through the guest transport, compare the received byte range to `.cache/k5/pmsreply.bin`; check >2 KiB peer-pipe delivery | compat first frame | redreader onCreate | high | low | low | **open (E5.10). Smallest next action: instrument the guest's received `PackageInfo` byte range against the captured reply** |
 | K3b | K2 PMS error class (`NameNotFoundException`) and `checkService` null for unknown names | compat | +2 apps (vlc, fdroid) | high | low | low | **accepted `b02a40c` (E5.5): both leave the wall; vlc → `ConstraintLayout` inflate (R2), fdroid → `getSystemAvailableFeatures`** |
-| K3c | K2 app provider delivery (androidx.startup/WorkManager `InitializationProvider`) | compat | +element, feeders | medium | high | medium | **implemented + measured `c12a50c` (E5.6), OFF by default (`ACOS_ART_APP_PROVIDERS=on`); blocked by K3d/K3e** |
-| K3d | manifest `<meta-data>` → `Bundle` in every `PackageItemInfo` reply under `GET_META_DATA`, plus the guest-openable `sourceDir` | compat | +editor full ladder, +joplin/unitto/antennapod/streetcomplete first frame; unblocks K3c | high (K3 measured the failure) | medium | low | **accepted K4 (E5.8): parsed in `acos-apk` (`parseMetaData` transcription), carried on the typed PMS records, gated on `0x80`, plus `sourceDir` = `/data/app/<name>.apk`; K3c delivery is now the default** |
+| K3c | K2 app provider delivery (androidx.startup/WorkManager `InitializationProvider`) | compat | +element, feeders | medium | high | medium | **implemented + measured `c12a50c` (E5.6), OFF by default (`RAYDO_ART_APP_PROVIDERS=on`); blocked by K3d/K3e** |
+| K3d | manifest `<meta-data>` → `Bundle` in every `PackageItemInfo` reply under `GET_META_DATA`, plus the guest-openable `sourceDir` | compat | +editor full ladder, +joplin/unitto/antennapod/streetcomplete first frame; unblocks K3c | high (K3 measured the failure) | medium | low | **accepted K4 (E5.8): parsed in `raydo-apk` (`parseMetaData` transcription), carried on the typed PMS records, gated on `0x80`, plus `sourceDir` = `/data/app/<name>.apk`; K3c delivery is now the default** |
 | K3e | app-published `IContentProvider` binder in `publishContentProviders` fails to marshal (`BinderProxy.transactNative` "Unknown error", joplin) | compat | unblocks K3c for joplin | medium | medium | medium | **accepted K4 (E5.9): not a marshal bug — the userspace driver cut a `BR_*` command at libbinder's 256-byte read buffer (`*** BAD COMMAND`); `flush_pend` now copies whole commands only. joplin: no start rung → first frame 1269 ms + tree + screenshot** |
-| T1 | **Legacy frozen-VM test health (mostly done, E9.1):** the 15 failure reports were three shared wire bugs (SurfaceControl body read short by 40 bytes; KCM native payload format; `render_views` non-reentrant mutex double-lock in `pp_can_morph`) plus two stale goldens (PMS `app.flags=0x3000_0046`; framework bool true `0xFFFF_FFFF`). Fixed; `acos-runtime` 119/2/4, `acos-vm` 210/1, `acos-framework-natives` 40/0. `render_views` now 10.2 s with a 180 s HostGuard. Remaining real failures split into T1a–T1e | test-suite health | `cargo test --workspace` green; no hang | high | done | low | **done 2026-11-13 (E9.1)**; remaining real failures T1a–T1e |
+| T1 | **Legacy frozen-VM test health (mostly done, E9.1):** the 15 failure reports were three shared wire bugs (SurfaceControl body read short by 40 bytes; KCM native payload format; `render_views` non-reentrant mutex double-lock in `pp_can_morph`) plus two stale goldens (PMS `app.flags=0x3000_0046`; framework bool true `0xFFFF_FFFF`). Fixed; `raydo-runtime` 119/2/4, `raydo-vm` 210/1, `raydo-framework-natives` 40/0. `render_views` now 10.2 s with a 180 s HostGuard. Remaining real failures split into T1a–T1e | test-suite health | `cargo test --workspace` green; no hang | high | done | low | **done 2026-11-13 (E9.1)**; remaining real failures T1a–T1e |
 | T1a | app-matrix `dialogs_alert_opens_and_cancel_dismisses`: `AlertDialog` button-bar `Button` inflation raises `Resources$NotFoundException: Resource ID #0x0` from `AnimatorInflater.loadStateListAnimator`; dialog never reaches the tree | dialog compat | AlertDialog opens/cancels | high (deterministic) | medium | low | **open (T1, E9.1)** |
 | T1b | app-matrix `list_scroll_button_moves_the_recycled_window`: the `Scroll to last` tap reports `state_changed` but the pumped tree still starts at Item 0 (smooth scroll not settled/observable) | list interaction | tail row visible after tap | high (deterministic) | medium | low | **open (T1, E9.1)** |
-| T1c | `acos-vm --test inflate_layout`: real `MockContext.isRestricted()` throws `UnsupportedOperationException`; the test's `TestContext` override is present in the DEX but the framework `TextView.readTextAppearance` call still lands on `MockContext` (virtual-dispatch/context identity gap) | frozen-VM inflate coverage | TextView inflation succeeds | high (stack + DEX evidence) | medium | low | **open (T1, E9.1)** |
+| T1c | `raydo-vm --test inflate_layout`: real `MockContext.isRestricted()` throws `UnsupportedOperationException`; the test's `TestContext` override is present in the DEX but the framework `TextView.readTextAppearance` call still lands on `MockContext` (virtual-dispatch/context identity gap) | frozen-VM inflate coverage | TextView inflation succeeds | high (stack + DEX evidence) | medium | low | **open (T1, E9.1)** |
 | T1d | Flutter `flutter_hello_under_confinement` and MCP `flutter_launch_observe_tap_round_trip`: pointer packet never reaches `PlatformDispatcher.onPointerDataPacket`; engine logs `Failed to set raster task runner priority` | Flutter product path | tap reaches Dart | high (both tests) | high | medium | **open (T1, E9.1)** |
 | T1e | `render_views` pipeline coverage: `form-validation`/`text-input` hit `Settings$Config.getContentResolver` NPE; `widget-gallery` hits unsupported `PathParser.nInterpolatePathData` (test records `PIPELINE-FAIL`, does not false-pass) | render corpus coverage | 5/5 pipeline scenes | high | medium | low | **open (T1, E9.1)** |
 | H1 | Strict numbers drop after event settle; re-measure M3–M8 and take cheap wins | M4/M6/M7/M5 | — | — | — | — | **done (H6)**: M7 151→41, M4 440→309, M6 463→342 |
 | H2 | Early post-first-frame concurrent GC (Z7) on the exec path | M1/M2 | −23–30 MiB/session | high | low | low | **accepted: product default, E2.10** (H6 numbers are pre-H2; re-baseline) |
-| R2a | RefApp launch flake: SIGSEGV after first frame (~1/10). **Fixed (E13.8):** the fault is libc's GWP-ASan sampled-allocation backtrace (`android_unsafe_frame_pointer_chase+0x117`), enabled for 1 in 128 guest processes by libc's own lottery; the frame-pointer walk follows a guard page (`SEGV_ACCERR`) on frame-pointer-free guest code. Guests now get `GWP_ASAN_PROCESS_SAMPLING=0` (`ACOS_ART_GWP_ASAN=on|libc` are the seams). Forced-on: 4/4 SIGSEGV; default: 40/40 launches, 0 crash. Residual: one exit-1 `GUEST_EXITED` before the first frame in the 60-launch before-arm is a different, unnamed class | verified-launch stability | name the frame, then 10/10 | high | low | low | **done, E13.8/G3cd** (root cause named; one separate exit-1 class remains open) |
-| R2b | W6 `+1080 px` fragment offset: move `ACOSLAUNCH_GEOM_TRACE` to `application-created`, keep failing runs, n=20. Then a first-measure race vs a pager-translation source is decidable from `win_frame` vs `app_cfg` | layout correctness | catch + fix the root cause | medium | low | low | **next** (R2 §6) |
+| R2a | RefApp launch flake: SIGSEGV after first frame (~1/10). **Fixed (E13.8):** the fault is libc's GWP-ASan sampled-allocation backtrace (`android_unsafe_frame_pointer_chase+0x117`), enabled for 1 in 128 guest processes by libc's own lottery; the frame-pointer walk follows a guard page (`SEGV_ACCERR`) on frame-pointer-free guest code. Guests now get `GWP_ASAN_PROCESS_SAMPLING=0` (`RAYDO_ART_GWP_ASAN=on|libc` are the seams). Forced-on: 4/4 SIGSEGV; default: 40/40 launches, 0 crash. Residual: one exit-1 `GUEST_EXITED` before the first frame in the 60-launch before-arm is a different, unnamed class | verified-launch stability | name the frame, then 10/10 | high | low | low | **done, E13.8/G3cd** (root cause named; one separate exit-1 class remains open) |
+| R2b | W6 `+1080 px` fragment offset: move `RAYDOLAUNCH_GEOM_TRACE` to `application-created`, keep failing runs, n=20. Then a first-measure race vs a pager-translation source is decidable from `win_frame` vs `app_cfg` | layout correctness | catch + fix the root cause | medium | low | low | **next** (R2 §6) |
 | W7a | `report` is faithful (RefApp footer 0 px, SSIM 0.87960) but cannot become the default while `w42-back-frame` changes one AA row (G: 210→211). Decide: accept the changed pixel expectation as more faithful, or make strict capture tolerant of a single AA row without masking real moves. `refapp-home`'s forever-looping welcome also needs a strict-settle answer | verification semantics / default | `carve` → `report` default | high (measured) | low (owner decision) / medium (settle) | medium | **decided (ADR-0026 decision 6); implemented W7b (E13.9): `report` default, w42 re-blessed with a one-row pixel proof** |
 | R2c | Per-view canvas for the ART guest without a GPU: opt-in per-view nested `Bitmap` canvas + blit (R2 §4.3) vs a `libhwui`-shim `RenderNode`/`HardwareRenderer` | SVG/wordmark fidelity | `canvasIsViewPx=true` | medium | medium/high | medium (draw cost 1.5–3×) | **owner decision** (R2 §4) |
 | G3a | **Scenario input could not request the API's existing fast navigation settle**, so every tap on RefApp's 200 ms-retry onboarding pages was a strict `queue` timeout. Fixed: `settle: fast` on scenario `tap`/`type`/`key`, forwarded through `TrustGuard`; assertions still reject fast | reachable owner flow | 3/3 after the fix | high | low | low | **done, E13.7/GR3** |
@@ -3935,7 +3935,7 @@ denominator is now the per-task **boot/relaunch transient**, not steady state.
 | G3c | **First frame can be a near-empty tree** (1 node in GR3, **10 nodes in 34 % of 60 measured launches**, 243 two seconds later). Fixed (E13.8): `ArtSession::bind_first_frame` re-traverses while the tree is still the window skeleton (no text/content-desc/hint, ≤ 40 nodes) within 900 ms / 4 traversals; a retry that does not settle rolls the frame *and* its settle verdict back, so no launch turns into a TIMEOUT; a frame that never gains content is `first_frame.placeholder` + `meaningful:false` | first-frame predicate / RefApp first paint | launch frame is the app's content | medium | medium | medium | **done, E13.8** (34 % thin → 0/40; launch p50 2.336 → 2.433 s) |
 | G3d | **RefApp launch SIGSEGV** (1 of 6 `refapp-tabs` runs in GR3): `SIGSEGV code 2 (SEGV_ACCERR)`, thread 2 `com.refapp`, libc frame. Root cause named (E13.8): GWP-ASan's sampled-allocation backtrace, `android_unsafe_frame_pointer_chase+0x117` (`mov 0x8(%r12),%rcx`) reading a stack guard page; the only GOT consumer of that function in libc is `MaybeInitGwpAsan`. Fixed by keeping the sampled allocator out of guests | ART guest native fault | name the faulting frame, then 10/10 | high | low | low | **done, E13.8** (forced-on 4/4 crash reproduces it; default 40/40 clean) |
 | G3e | **No verification semantics for a screen that animates forever in a region that does not matter.** Options (stable tree content, region mask, navigation-only fast, explicit non-settle assertion) + false-pass analysis in `results/refapp/GR3.md` §4.3 | verify semantics | owner decision | — | — | — | **done, E13.16 (ADR-0026 #3): `settle: content`** — content-stable window backs UI/text assertions; pixel assertions fail closed; `fast` stays navigation-only |
-| G4a | **The tree reports `visible=false` for a node whose pixels the app painted** (GR4). `tree/18.json`: the bottom bar's active label `[512,2214][642,2251]` is `visible: false` because it lies below the root's `visible_bounds` bottom (`2209`) in a `insets: carve` session, while the bound frame `frames/18.png` paints its glyphs at png `y 2088–2122`, `x 513–640` (bounds − `display_origin.y` 128). AOSP's `View.getGlobalVisibleRect` intersects with the display and ancestor clips, not with the nav-bar band, so a real a11y tree reports it visible (a tap there would still land on the system bar, so fail-closed is defensible — the *classification* is what is inconsistent). Lowest layer: per-node `visible`/`visible_bounds` vs the carved visible frame, surfaced as `ELEMENT_OFFSCREEN` (`crates/acos-verify/src/native.rs`). Verification false-negative only, **never a false pass**. Worked around in scenarios: target the tab pressable's `content_desc`, never the label (`results/refapp/GR4.md` §2.2, §5) | node visibility vs frame | classification matches the pixels | high (tree + frame, same bound frame) | low (decide the policy, then align) | low | **open, found by GR4 (E13.9)** |
+| G4a | **The tree reports `visible=false` for a node whose pixels the app painted** (GR4). `tree/18.json`: the bottom bar's active label `[512,2214][642,2251]` is `visible: false` because it lies below the root's `visible_bounds` bottom (`2209`) in a `insets: carve` session, while the bound frame `frames/18.png` paints its glyphs at png `y 2088–2122`, `x 513–640` (bounds − `display_origin.y` 128). AOSP's `View.getGlobalVisibleRect` intersects with the display and ancestor clips, not with the nav-bar band, so a real a11y tree reports it visible (a tap there would still land on the system bar, so fail-closed is defensible — the *classification* is what is inconsistent). Lowest layer: per-node `visible`/`visible_bounds` vs the carved visible frame, surfaced as `ELEMENT_OFFSCREEN` (`crates/raydo-verify/src/native.rs`). Verification false-negative only, **never a false pass**. Worked around in scenarios: target the tab pressable's `content_desc`, never the label (`results/refapp/GR4.md` §2.2, §5) | node visibility vs frame | classification matches the pixels | high (tree + frame, same bound frame) | low (decide the policy, then align) | low | **open, found by GR4 (E13.9)** |
 | G4b | **Tree frame metadata reports `density: 420` for a `density_dpi: 400` run** (GR4): every `tree/*.json` frame record says 420 while `repro.json`/`verdict.json` echo the scenario's 400. Either the guest boots at the reference 420 on this path or the tree's `FrameMeta` is stamped from the reference default; not root-caused. Consequence: density-dependent geometry cannot be audited from tree metadata, which is exactly the density-fix area. Pixels are correct either way (116 px wordmark glyphs, GR4 §4) | tree/frame metadata integrity | metadata agrees with the launch spec | high (36 runs, all 420) | low (thread the launch density into the tree record) | low | **open, found by GR4 (E13.9)** |
 | G4c | **A scenario can pass 3/3 while proving nothing, and nothing in the harness notices** (GR4). A `tap` on a control that is already in the asserted state writes nothing — RefApp's Kanji reference `select()` returns early when `next === source`, and the guest's default was already the asserted value — so the post-tap assertions hold on state that never changed. The only evidence was pixel-level: the before/after bound captures were byte-identical (0 changed px) where the claim needs a change. Candidate: an explicit step (`expect_change` / `assert_frame_differs`) or a writer-side rule that a `capture` pair around a mutating tap must differ, so a vacuous flow fails instead of passing. Worked around in GR4 by asserting the hub label's *other* value is absent at each hop and by diffing the captures by hand (`results/refapp/GR4.md` §2.3) | verify semantics / false-pass class | no vacuous pass | high (reproduced + rewritten) | medium (new step + schema + provenance rule) | medium (a legitimate no-op must stay expressible) | **open, found by GR4 (E13.9)** |
 
@@ -3943,12 +3943,12 @@ denominator is now the per-task **boot/relaunch transient**, not steady state.
 
 | item | state |
 |---|---|
-| rotation geometry (`DisplaySpec::rotated`, `SystemBars::rotate_quarters`, `RectI::rotate_quarters`) | **done**, 5 unit tests in `crates/acos-wm/src/display.rs` (frame swap 1080x2400 → 2400x1080, bar rects rotated with the frame, app bounds/insets re-derived from where each bar hugs the new frame, density/refresh unchanged, dp size from the frame, round trip restores portrait) |
+| rotation geometry (`DisplaySpec::rotated`, `SystemBars::rotate_quarters`, `RectI::rotate_quarters`) | **done**, 5 unit tests in `crates/raydo-wm/src/display.rs` (frame swap 1080x2400 → 2400x1080, bar rects rotated with the frame, app bounds/insets re-derived from where each bar hugs the new frame, density/refresh unchanged, dp size from the frame, round trip restores portrait) |
 | the AOSP decision (`RotationRelaunch`: `configChanges & rotation_changes`) | **done**, unit-testable, mirrors `ActivityRecord.getRealConfigChanged()`: `orientation\|screenSize\|screenLayout\|smallestScreenSize` all change on a rotation, so only an Activity declaring all four keeps its instance |
 | protocol `{"cmd":"rotate"}` (host → guest), `ArtSession::rotate`, `InputAction::Rotate` wiring | **not done**: `input.rotate` still answers `UNSUPPORTED_BACKEND`/`input.rotate`. Nothing was flipped to "supported", so no run can claim a rotate pass |
 | guest side (ViewRootImpl-less session: real re-measure/layout at the rotated frame, real `Activity.onConfigurationChanged` or real `performSaveInstanceState` → `performDestroy` → `performCreate(state)` → `performStart` → `performResume`) | **not done**; the design is in `results/handoff/ROT1.md` §4 |
 | new gate scenario + negative control, 3/3 each | **not done** |
-| A/B latency check | not run (no behavioural change on non-rotating paths; `cargo test -p acos-wm` 53/53 and `cargo check -p acos-services -p acos-cli -p acos-verify` green) |
+| A/B latency check | not run (no behavioural change on non-rotating paths; `cargo test -p raydo-wm` 53/53 and `cargo check -p raydo-services -p raydo-cli -p raydo-verify` green) |
 
 Why it stopped: the 60-minute task rule. The measured geometry model and the manifest
 decision are the two halves of rotate that can be proven without a guest run; both landed
@@ -3963,18 +3963,18 @@ settles, and what it learned that changes the plan:
 
 | item | state |
 |---|---|
-| `android:configChanges` parsing (`acos-services::manifest_resolve`) | **done.** `PackageParser.parseActivity` rules: the attribute is one `int` bitmask in the binary XML (`ActivityInfo.CONFIG_*`), read into `LauncherActivity::config_changes`; an `<activity-alias>` inherits the target's value (`parseActivityAlias`: `info.configChanges = target.info.configChanges`, the alias schema has no such attribute); `getActivityConfigChanges(declared, 0)` is applied exactly (`declared \| (~recreateOnConfigChanges & CONFIG_MCC\|CONFIG_MNC)`). Three unit tests on synthetic AXML DOM fixtures: `orientation\|screenSize` → `0x480\|0x3` and `RotationRelaunch::missing() == screenLayout\|smallestScreenSize`; all four rotation bits → no relaunch; unset (every fixture APK) → `0x3` → relaunch; alias inherits. The fixtures' relaunch decision is unchanged from ROT1, which is what `counter.yaml`/`v1-recreate.yaml`/`multi-activity.yaml` `assert_log` blocks already expect |
-| carrying it to the guest | **done for the engine's path**: `acos-art launch` resolves it once from the APK and forwards `ACOSLAUNCH_CONFIG_CHANGES`; `LaunchMain.buildActivityInfoNamed` sets `ActivityInfo.configChanges` from it instead of a hardcoded `0`, which is the field `ActivityRecord.getRealConfigChanged()` compares. Inert until a configuration actually changes, so no measured path moved (11 gates + 5 RefApp flows + 5 negatives unchanged, §below) |
+| `android:configChanges` parsing (`raydo-services::manifest_resolve`) | **done.** `PackageParser.parseActivity` rules: the attribute is one `int` bitmask in the binary XML (`ActivityInfo.CONFIG_*`), read into `LauncherActivity::config_changes`; an `<activity-alias>` inherits the target's value (`parseActivityAlias`: `info.configChanges = target.info.configChanges`, the alias schema has no such attribute); `getActivityConfigChanges(declared, 0)` is applied exactly (`declared \| (~recreateOnConfigChanges & CONFIG_MCC\|CONFIG_MNC)`). Three unit tests on synthetic AXML DOM fixtures: `orientation\|screenSize` → `0x480\|0x3` and `RotationRelaunch::missing() == screenLayout\|smallestScreenSize`; all four rotation bits → no relaunch; unset (every fixture APK) → `0x3` → relaunch; alias inherits. The fixtures' relaunch decision is unchanged from ROT1, which is what `counter.yaml`/`v1-recreate.yaml`/`multi-activity.yaml` `assert_log` blocks already expect |
+| carrying it to the guest | **done for the engine's path**: `raydo-art launch` resolves it once from the APK and forwards `RAYDOLAUNCH_CONFIG_CHANGES`; `LaunchMain.buildActivityInfoNamed` sets `ActivityInfo.configChanges` from it instead of a hardcoded `0`, which is the field `ActivityRecord.getRealConfigChanged()` compares. Inert until a configuration actually changes, so no measured path moved (11 gates + 5 RefApp flows + 5 negatives unchanged, §below) |
 | `{"cmd":"rotate"}` / `ArtSession::rotate` / `InputAction::Rotate` | **still not done**, and **`input.rotate` still answers `UNSUPPORTED_BACKEND`/`input.rotate`**. Nothing was flipped to supported, so no run can claim a rotate pass |
 | D1's relaunch sequence in the guest | **not started**; the design note below is a correction of ROT1's target |
 | gate + negative, 3/3 | not done (impossible while rotate does not work) |
 | A/B | see §below |
 
 **Correction to ROT1's handoff, found while wiring the carry.** The engine's live path
-(`crates/acos-cli/src/engine/art.rs` → `acos-art launch --interactive`) runs
+(`crates/raydo-cli/src/engine/art.rs` → `raydo-art launch --interactive`) runs
 **`LaunchMain.java`**, not `SessionMain.java`: `launch.rs::GUEST_CLASS = dev.acos.art.LaunchMain`,
 and its interactive stdin accepts exactly one word, `PROBE` (`LaunchMain` reader thread). The
-JSON `dispatchCommand` loop ROT1 §2 pointed at belongs to `acos-art session`
+JSON `dispatchCommand` loop ROT1 §2 pointed at belongs to `raydo-art session`
 (`SessionMain`, `session.rs::SESSION_CLASS`, argv-driven, no `ActivityThread` transaction
 path). Consequences for the rotate design:
 
@@ -3992,12 +3992,12 @@ path). Consequences for the rotate design:
   `performStop` → `performDestroy` → `attach(newConfig)` → `performCreate(state)` →
   `performStart` → `callActivityOnRestoreInstanceState` → `performResume`, vs
   `onConfigurationChanged` when the manifest declares all four bits) — but that scenario only
-  exercises `acos-art session`, which the verify engine does not use, so it cannot back a
+  exercises `raydo-art session`, which the verify engine does not use, so it cannot back a
   `input.rotate` pass on its own.
 
 Verification of this pass (all on `art-rotate-1`, `CARGO_TARGET_DIR=.cache/h4-target`):
 
-* `cargo test --release --offline -p acos-services` → 84 lib tests + 2 integration files green,
+* `cargo test --release --offline -p raydo-services` → 84 lib tests + 2 integration files green,
   including the three new `config_changes_*` tests.
 * the 11 gates (`v2-art-counter`, `w22-counter-reset`, `w54-dialog-pixels`, `w42-back-frame`,
   `w15-dialog-menu`, `form-validation`, `suite/T03-render-good`, `v1-offscreen-pager` pass;
@@ -4013,8 +4013,8 @@ ROT2 gate list, none can be affected by `ActivityInfo.configChanges` (no session
 changes configuration), and `se1-*` names a step this base does not implement — recorded here so
 the next pass does not mistake them for rotate fallout.
 
-**A/B (latency arm), interleaved, 1 rep per arm** — `ACOS_BENCH_TASK=ROT2
-tools/bench/acos-bench.sh --reps 1 --groups "a:latency:8G:300" --latency-reps 12 --no-build`
+**A/B (latency arm), interleaved, 1 rep per arm** — `RAYDO_BENCH_TASK=ROT2
+tools/bench/raydo-bench.sh --reps 1 --groups "a:latency:8G:300" --latency-reps 12 --no-build`
 with the main arm read-only from `.cache/wt-abmain2` (target `.cache/ab-target`, never built
 here). 3 reps per arm **did not fit** the 60-minute rule (one rep ≈ 4.5–5 min under the ART
 lock); one rep each is recorded and is enough to see that the inert change did not move
@@ -4032,20 +4032,20 @@ Landed this pass: the WMS display rotation, the host `rotate` command and the gu
 
 | item | state |
 |---|---|
-| `WmsState::rotate(rotation)` (`acos-services/src/wms.rs`) | **done.** Rotates the live `DisplaySpec` (`DisplaySpec::rotated`), updates `DisplayFacts` width/height; every later `IWindowSession.relayout` reply therefore carries the new frame. `LiveHandles` now exposes the same `Arc<Mutex<WmsState>>` so a live session can drive it |
-| WMS `MergedConfiguration` for a rotated display (`acos-wm/src/wms.rs`) | **done**, unit-tested: landscape `orientation=2`, `screenWidthDp/HeightDp` 914x411, `smallestScreenWidthDp` unchanged (a display property that does not rotate), `windowConfiguration.bounds` swapped, `rotation`/`displayRotation` = display rotation, density unchanged; carve keeps the frozen 411x842 baseline only at rotation 0. 86 `acos-wm` + 84 `acos-services` lib tests green |
-| host `{"cmd":"rotate","rotation":n}` (`acos-art/src/launch.rs`) | **done.** Rotates the WMS display, writes `ROTATE <n>` on the guest stdin, and only answers `ok:true` with a probe sample **newer** than the request (else `NO_FRESH_TREE`, or `GUEST_EXITED`) — a stale sample can never back a rotate reply |
-| guest `ROTATE <quarters>` (`LaunchMain`, the engine's real guest class) | **done in code**: control thread posts to the main looper; new `Configuration` (orientation, dp size, `WindowConfiguration` bounds/appBounds) → real `ActivityThread.handleConfigurationChanged(config, 0)` → activity-level decision from `ActivityInfo.getRealConfigChanged()` against `orientation\|screenLayout\|screenSize\|smallestScreenSize` → `handleActivityConfigurationChanged` (manifest declares all four) or `scheduleRelaunchActivity` + `handleRelaunchActivity` (AOSP `handleRelaunchActivityInner` order: pause → stop(saveState) → destroy → launch(state restored)) → `ViewRootImpl.mForceNextWindowRelayout` + `requestLayout()` → one `ACOSPROBE` at the new size |
-| `ArtSession::rotate` / `SessionCapabilities{rotate}` / `InputAction::Rotate` | **not done.** `crates/acos-cli/src/engine/mod.rs:980` still answers `UNSUPPORTED_BACKEND`/`input.rotate`, so no scenario can claim a rotate pass |
-| `acos-wm` rotated input mapping, `scenarios/rot1-rotate.yaml` + negative, the 3 unsupported rotate scenarios | **not done** |
-| one live rotate run | **obtained, and it proves the window half only.** Interactive `ACOSLAUNCH_INTERACTIVE=1 acos-art launch --apk counter.apk`, stdin `tree` → `rotate rotation=1` → `tree` → `rotate rotation=0` → `tree`: both rotate replies are `ok:true` with a probe sample newer than the request, `24 rotation=1 2400x1080 probe_seq=13` / `rotation=0 1080x2400 probe_seq=19`, and the sample's root `DecorView` bounds are `[0,0][2400,1080]` then `[0,0][1080,2400]` — the window really relaid out at the rotated frame and back. **But the tree stayed a 1-node DecorView skeleton and the guest log has exactly one `onCreate/onStart/onResume`**, i.e. the Activity-level config-change/relaunch rung did not run (or failed silently): `ACOSLAUNCH MARK rotate…`/`rotate-failed…` goes to guest stdout, which the host consumes without echoing into the session trace, so the failing rung is not yet named. Not a rotate pass. Evidence: `.cache/rot3/run2/{stdout.txt,live-session.json}` (gitignored) |
+| `WmsState::rotate(rotation)` (`raydo-services/src/wms.rs`) | **done.** Rotates the live `DisplaySpec` (`DisplaySpec::rotated`), updates `DisplayFacts` width/height; every later `IWindowSession.relayout` reply therefore carries the new frame. `LiveHandles` now exposes the same `Arc<Mutex<WmsState>>` so a live session can drive it |
+| WMS `MergedConfiguration` for a rotated display (`raydo-wm/src/wms.rs`) | **done**, unit-tested: landscape `orientation=2`, `screenWidthDp/HeightDp` 914x411, `smallestScreenWidthDp` unchanged (a display property that does not rotate), `windowConfiguration.bounds` swapped, `rotation`/`displayRotation` = display rotation, density unchanged; carve keeps the frozen 411x842 baseline only at rotation 0. 86 `raydo-wm` + 84 `raydo-services` lib tests green |
+| host `{"cmd":"rotate","rotation":n}` (`raydo-art/src/launch.rs`) | **done.** Rotates the WMS display, writes `ROTATE <n>` on the guest stdin, and only answers `ok:true` with a probe sample **newer** than the request (else `NO_FRESH_TREE`, or `GUEST_EXITED`) — a stale sample can never back a rotate reply |
+| guest `ROTATE <quarters>` (`LaunchMain`, the engine's real guest class) | **done in code**: control thread posts to the main looper; new `Configuration` (orientation, dp size, `WindowConfiguration` bounds/appBounds) → real `ActivityThread.handleConfigurationChanged(config, 0)` → activity-level decision from `ActivityInfo.getRealConfigChanged()` against `orientation\|screenLayout\|screenSize\|smallestScreenSize` → `handleActivityConfigurationChanged` (manifest declares all four) or `scheduleRelaunchActivity` + `handleRelaunchActivity` (AOSP `handleRelaunchActivityInner` order: pause → stop(saveState) → destroy → launch(state restored)) → `ViewRootImpl.mForceNextWindowRelayout` + `requestLayout()` → one `RAYDOPROBE` at the new size |
+| `ArtSession::rotate` / `SessionCapabilities{rotate}` / `InputAction::Rotate` | **not done.** `crates/raydo-cli/src/engine/mod.rs:980` still answers `UNSUPPORTED_BACKEND`/`input.rotate`, so no scenario can claim a rotate pass |
+| `raydo-wm` rotated input mapping, `scenarios/rot1-rotate.yaml` + negative, the 3 unsupported rotate scenarios | **not done** |
+| one live rotate run | **obtained, and it proves the window half only.** Interactive `RAYDOLAUNCH_INTERACTIVE=1 raydo-art launch --apk counter.apk`, stdin `tree` → `rotate rotation=1` → `tree` → `rotate rotation=0` → `tree`: both rotate replies are `ok:true` with a probe sample newer than the request, `24 rotation=1 2400x1080 probe_seq=13` / `rotation=0 1080x2400 probe_seq=19`, and the sample's root `DecorView` bounds are `[0,0][2400,1080]` then `[0,0][1080,2400]` — the window really relaid out at the rotated frame and back. **But the tree stayed a 1-node DecorView skeleton and the guest log has exactly one `onCreate/onStart/onResume`**, i.e. the Activity-level config-change/relaunch rung did not run (or failed silently): `RAYDOLAUNCH MARK rotate…`/`rotate-failed…` goes to guest stdout, which the host consumes without echoing into the session trace, so the failing rung is not yet named. Not a rotate pass. Evidence: `.cache/rot3/run2/{stdout.txt,live-session.json}` (gitignored) |
 | gates / RefApp / A-B | not run (no behavioural change on non-rotating paths — the rotate command is only reachable from the interactive stdin, which no gate drives) |
 
 Also fixed during the run: the live probe used the Activity instance captured at launch, so
 after a relaunch it walked the destroyed decor; it now re-resolves `resumedActivity()` per
 sample.
 
-The smallest next action is to make the guest's `ACOSLAUNCH MARK rotate…`/`rotate-failed…`
+The smallest next action is to make the guest's `RAYDOLAUNCH MARK rotate…`/`rotate-failed…`
 line visible to the host (echo it into the session trace / stderr) and re-run the same three
 commands: that names whether `mActivities` lookup, `PendingTransactionActions`, or
 `handleRelaunchActivity` is the failing rung. Only after the content tree survives the rotate
@@ -4057,9 +4057,9 @@ Branch `art-rotate-1`, `main` merged at `7fda1d6`. This pass answers ROT3's open
 the rung it could not name, and flips `input.rotate` only after the end-to-end proof below.
 
 **1. The guest diagnostics are forwarded (ROT3's smallest next action).** In the interactive
-session every guest line starting `ACOSLAUNCH ` or `ACOSPROBE-STALL` is now echoed to the
-launcher's stderr unconditionally (`acos-art: guest: …`) and kept in a 64-line ring on
-`ProbeState`, in addition to the env-gated `ACOS_ART_INPUT_TRACE` sink it already reached. A
+session every guest line starting `RAYDOLAUNCH ` or `RAYDOPROBE-STALL` is now echoed to the
+launcher's stderr unconditionally (`raydo-art: guest: …`) and kept in a 64-line ring on
+`ProbeState`, in addition to the env-gated `RAYDO_ART_INPUT_TRACE` sink it already reached. A
 swallowed diagnostic was the reason the failing rung went unnamed; nothing about it is
 debug-only, so it is not gated.
 
@@ -4096,7 +4096,7 @@ the rotation's frame.
 on one rotate: `onPause → onStop → onSaveInstanceState count=2 → onDestroy → onCreate →
 restored count=2 → onStart → onResume` (`out/counter/logs/logcat.txt`, and
 `scenarios/counter.yaml`'s ordered `assert_log` block passes). Guest MARK:
-`ACOSLAUNCH MARK rotate rotation=1 relaunch=true via=ActivityRelaunchItem(ClientTransaction)
+`RAYDOLAUNCH MARK rotate rotation=1 relaunch=true via=ActivityRelaunchItem(ClientTransaction)
 handled=0x3 activity=dev.acos.fixtures.counter.MainActivity panel=2400x1080`.
 
 | item | state |
@@ -4104,7 +4104,7 @@ handled=0x3 activity=dev.acos.fixtures.counter.MainActivity panel=2400x1080`.
 | MARK forwarding (`launch.rs`) | **done** (unconditional stderr + 64-line ring); a hand-driven session now names every rung |
 | relaunch rung | **done**: `ActivityRelaunchItem` ClientTransaction; the guard that blocked ROT3 is named above |
 | `ArtSession::rotate` / `SessionCapabilities.rotate` / `InputAction::Rotate` | **done.** Capability `"rotate"` appears in the engine's supported list; the rotate reply's own probe must be newer than the request, then one strict traversal becomes the action's frame (so a stale sample can never back the step). A backend without the command (`rust_vm`, `fake`) answers a `rotate` step with `UNSUPPORTED_BACKEND` naming `input.rotate` (unit test `rotate_on_a_session_without_the_command_is_a_structured_unsupported`) |
-| `acos-wm` rotated input mapping | **no code change was needed**: ROT3's `WmsState::rotate` already moves the display the dispatcher maps into, and the rotate step's own traversal refreshes `window_offsets`. Proven empirically by the gate: after `rotate: landscape`, a tap on `{id: inc}` at its **landscape** bounds [105,219][336,345] increments 1 → 2 |
+| `raydo-wm` rotated input mapping | **no code change was needed**: ROT3's `WmsState::rotate` already moves the display the dispatcher maps into, and the rotate step's own traversal refreshes `window_offsets`. Proven empirically by the gate: after `rotate: landscape`, a tap on `{id: inc}` at its **landscape** bounds [105,219][336,345] increments 1 → 2 |
 | `scenarios/rot1-rotate.yaml` | **done, 3/3 pass.** inc → rotate landscape → landscape bounds of `inc`/`reset`/`count` on the 2400x1080 frame (window inset by the rotated nav bar: x +63) + count preserved → tap `inc` → 2 → rotate portrait → the exact portrait bounds + 2. Evidence `.cache/rot4/suite/rot-{1,2,3}.json`, `out/rot1-rotate/{tree,steps}` (`tree/5.json` frame 2400x1080, `tree/10.json` 1080x2400) |
 | `scenarios/negative/rot1-rotate-wrong.yaml` | **done, 3/3 `ASSERTION_FAILED`.** It demands the *portrait* bounds of `inc` after rotating to landscape: every run reports `expected bounds [42,368][273,494], got [105,219][336,345]` on the rotated frame (`.cache/rot4/suite/negrot-{1,2,3}.json`) |
 | the previously unsupported rotate scenarios | they **run** now. `v1-recreate`: rotate steps + both lifecycle `assert_log` blocks + restored text pass; it fails later at an unrelated `back` settle `TIMEOUT` (`no-draw-after-action`). `counter`: the rotate step, the lifecycle `assert_log` and the portrait assertions pass; its landscape `count` baseline was re-blessed to the measured `[105,168][126,219]` (rotated-bar geometry). `hello-views`: same class of stale landscape baseline (`input` expected `[170,282][2358,400]`, measured `[105,219][2230,337]`) — recorded, not re-blessed |
@@ -4121,12 +4121,12 @@ Verification of this pass (all on `art-rotate-1`, `CARGO_TARGET_DIR=.cache/g3f1-
   `.cache/rot4/run_suite.sh` (gitignored).
 * **5 RefApp flows pass** (`refapp-home/tabs/settings/search/lesson`) and **5 RefApp negatives**
   `ASSERTION_FAILED` (`.cache/rot4/suite/{scenarios,neg}-*.json`).
-* **Crate tests**: `cargo test --release --offline -j 8 -p acos-wm -p acos-services -p acos-cli
-  -p acos-verify` green except the known environmental
+* **Crate tests**: `cargo test --release --offline -j 8 -p raydo-wm -p raydo-services -p raydo-cli
+  -p raydo-verify` green except the known environmental
   `w50_serve_art::an_unknown_session_is_not_routed_to_the_frozen_rust_vm` (this worktree's
-  AF_UNIX path exceeds 108 bytes; unmodified test). `acos-art`: `--test-threads=1 --skip
+  AF_UNIX path exceeds 108 bytes; unmodified test). `raydo-art`: `--test-threads=1 --skip
   refuses_to_run_when_no_cgroup_can_be_created` → 163 passed, 0 failed; that test alone in a
-  **fresh** lock acquisition (`--test sandbox_s5`, fresh `ACOS_ART_DATA`) → 7 passed.
+  **fresh** lock acquisition (`--test sandbox_s5`, fresh `RAYDO_ART_DATA`) → 7 passed.
 * **Regression**: the source guard `the_guest_ready_path_has_no_forced_traversal…` was scoped
   to the ready path (`awaitFirstTraversal`) instead of the whole file. ROT3's rotate path
   already contained `requestLayout()`, so the whole-file guard was latently red; forcing a
@@ -4148,7 +4148,7 @@ that `DisplaySpec::rotated` models, which is what the gate pins.
 
 **Question.** Can a *provider-level* guard enforce AndroidKeyStore key
 characteristics (purposes, validity, randomized IV) the way keystore2 does, given
-that ACOS's keys are ordinary JCA objects rather than keymaster handles?
+that Raydo's keys are ordinary JCA objects rather than keymaster handles?
 
 **Experiment 1 — hidden-API reachability.** Reflection on
 `android.security.keystore.KeyInfo`'s 22-argument `@hide` constructor and on
@@ -4192,7 +4192,7 @@ own public key, for RSA and EC (`fidelity.chain.verifies`, `fidelity.chain.ec`).
 **Result.** `fidelity` 30/30 checks pass on real ART
 (`results/compat/K5B-evidence/fidelity.jsonl`). The cross-session phase reaches
 A's `create.*` checks but the driver cannot find A's material after the guest
-exits (`acos-art run` removes its run root at teardown); it must copy the
+exits (`raydo-art run` removes its run root at teardown); it must copy the
 app-data out from inside the locked shell while A is alive.
 
 ### K5c — the JCA-fallback trap is solved by AOSP opacity, not by throwing `Error` (2026-11-14)
@@ -4246,20 +4246,20 @@ plain `SecretKeySpec` op performed by `AndroidOpenSSL` — i.e. the measurement
 would see Conscrypt if Conscrypt had done the work: it did not.
 
 **Cross-session (was K5b-open).** `create` holds ~30 s, so the driver copies A's
-`app-data` (private file + `acos-keystore/entries.properties`) out of
-`$ACOS_ART_DATA/runs/*` **inside the locked shell while A is alive**, then runs B
+`app-data` (private file + `raydo-keystore/entries.properties`) out of
+`$RAYDO_ART_DATA/runs/*` **inside the locked shell while A is alive**, then runs B
 concurrently: A live during B (`yes`), copy rc `0`, A keystore mode `600`, and
 B reports `k_a absent` plus all four paths unreadable while its own controls
 pass — **8/8 PASS**.
 
-**Default off.** Unchanged: `env -u ACOS_ART_KEYSTORE acos launch` still logs
+**Default off.** Unchanged: `env -u RAYDO_ART_KEYSTORE raydo launch` still logs
 `java.security.KeyStoreException: AndroidKeyStore not found` and no
 AndroidKeyStore provider (2/2 PASS).
 
 **Not measured this hour:** the gate matrix and the
-`acos-services`/`acos-art`/`acos-aidl`/`acos-cli`/`acos-verify` suites — the
+`raydo-services`/`raydo-art`/`raydo-aidl`/`raydo-cli`/`raydo-verify` suites — the
 host ART lock's two slots were held by other tracks and both attempts spent
-their timeout in the queue (`acos-apk --lib` 18/18 was re-run and is green).
+their timeout in the queue (`raydo-apk --lib` 18/18 was re-run and is green).
 Evidence `results/compat/K5C-evidence/`; report `results/compat/K5.md` (K5c).
 
 ### K5d — two review findings, and what the first real run of the fail-closed keystore taught us (2026-11-14)
@@ -4267,7 +4267,7 @@ Evidence `results/compat/K5C-evidence/`; report `results/compat/K5.md` (K5c).
 Two small fixes from the K5 review, nothing else. Track K5D,
 branch `compat-k5-keystore`.
 
-**F1 (host memory DoS, `acos-apk`).** `META-INF/*.RSA|DSA|EC` blocks that pair
+**F1 (host memory DoS, `raydo-apk`).** `META-INF/*.RSA|DSA|EC` blocks that pair
 with a `.SF` were each capped at 1 MiB (ratio ≤ 200) but the *number* was
 uncapped: a ~50 MB APK with ~10k pairs made ingest read ~10 GB into host
 memory. New caps in `signing.rs`, checked **before any block is read**: at most
@@ -4278,13 +4278,13 @@ cannot get past it. A violation is a structured `APK_SIGNING_MALFORMED` in
 `signing_certificates_error`, reading stops, and no partial signer set is parsed
 (a subset could change which signer wins). Tests: 17 blocks → error, 5×900 KiB
 → total-cap error, one real `.SF`+`.RSA` pair → the same signer as the direct
-uncapped v1 parse. `cargo test --release -p acos-apk`: **21/21 lib** (18 + 3)
+uncapped v1 parse. `cargo test --release -p raydo-apk`: **21/21 lib** (18 + 3)
 plus all integration suites green.
 
 **F2 (fail-open reflection, `SoftwareKeyStore`).** `specMethod()`/`call()`
 returned `null` on any reflection failure, silently dropping validity-window,
 attestation, purposes and randomized-encryption checks. A lookup/access failure
-now throws `ProviderException("ACOS keystore: cannot read
+now throws `ProviderException("Raydo keystore: cannot read
 KeyGenParameterSpec.<name>: …")`. **The first live run of that change failed
 fidelity and was right to:** `getDigests` threw
 `IllegalStateException("Digests not specified")` — AOSP's documented way of
@@ -4313,7 +4313,7 @@ smallest follow-up.
 - **Date / commit:** 2026-11-15; branch `artgc-retention` off `main` `e068c4d`
   (worktree `/home/user/.paseo/worktrees/3oxa6xao/k5`). Report:
   `results/handoff/ARTGC.md`.
-- **Question / goal:** every `acos verify` run wrote 0.5–2 GB of artifacts — one
+- **Question / goal:** every `raydo verify` run wrote 0.5–2 GB of artifacts — one
   integration worktree's `out/` reached 20 GB and the host disk hit 85 % three
   times in one day, with a release about to ship to other agents. Bound the
   artifacts without losing evidence: keep everything for a failing run, keep only
@@ -4324,8 +4324,8 @@ smallest follow-up.
   retained JSON dangles.
 - **Inputs:** API-34 image `.cache/boot/android-34`, RefApp APK
   `.cache/refapp/refapp-dev-f344272-x86_64-release-unsigned.apk`, release
-  `acos`/`acos-art` from `.cache/k5-target/release`, every ART run under
-  `/home/user/acos/tools/art-runtime/run-exclusive.sh --task ARTGC --
+  `raydo`/`raydo-art` from `.cache/k5-target/release`, every ART run under
+  `/home/user/raydo/tools/art-runtime/run-exclusive.sh --task ARTGC --
   tools/guard/guarded.sh --mem 12G --time …`. Scratch `.cache/artgc/`.
 - **Result:**
   - *Measurement (before).* `refapp-home` (pass) wrote 435 MiB: 311 MiB
@@ -4337,8 +4337,8 @@ smallest follow-up.
     filter 0 — an unfiltered raw 9.5 MiB RGBA buffer in a PNG wrapper. So the
     "raw buffers" the task names *are* the frames, and pruning alone can only
     reach ~72 % on the best case.
-  - *Retention* (`crates/acos-verify/src/retention.rs`, `--keep-artifacts` /
-    `ACOS_KEEP_ARTIFACTS`): the decision is `decision(status, mode)` — only
+  - *Retention* (`crates/raydo-verify/src/retention.rs`, `--keep-artifacts` /
+    `RAYDO_KEEP_ARTIFACTS`): the decision is `decision(status, mode)` — only
     `pass` is ever pruned, and `all` keeps everything. A pass keeps every
     declared artifact (each step's `frame_seq` → `frames/<seq>.png` +
     `tree/<seq>.json`, every `evidence[]` path, `steps/`, `logs/`, the reports),
@@ -4360,7 +4360,7 @@ smallest follow-up.
     | `refapp-home` | pass | 195.3 MiB | 8.8 MiB | −95.5 % |
     | `negative/refapp-home-wrong` | fail `ASSERTION_FAILED` | 131.8 MiB | 131.8 MiB | 0 % (by design) |
 
-  - *`acos artifacts gc`* (`crates/acos-cli/src/artifacts_gc.rs`): prunes run
+  - *`raydo artifacts gc`* (`crates/raydo-cli/src/artifacts_gc.rs`): prunes run
     directories under an artifacts root, grouped by `verdict.scenario.name`,
     never the newest `--keep-last` (default 1) per scenario, never a non-pass run
     younger than `--older-than` (default 24h), never a run whose verdict cannot
@@ -4377,7 +4377,7 @@ smallest follow-up.
     (`w54-dialog-pixels`, `w42-back-frame`, `suite/T03-render-good`,
     `suite/T03-render-wrong`) still read their frames — those frames are exactly
     what the verdict declares, so they are never candidates.
-  - *Tests:* `cargo test --release --offline -p acos-cli -p acos-verify` green,
+  - *Tests:* `cargo test --release --offline -p raydo-cli -p raydo-verify` green,
     including 11 new retention tests (decision per status, referenced-frame
     preservation, first/last frame, `none-on-pass` + its verdict rewrite,
     live-session rewrite, reference-wins, lossless re-encode) and 5 `gc` tests
@@ -4398,7 +4398,7 @@ smallest follow-up.
 
 - **Date / branch:** 2026-11-14; worktree `/home/user/.paseo/worktrees/3oxa6xao/g3cd`, branch
   `zygote-prod-1` (first `git merge --no-edit main` = `897812f`; both sides of every conflict kept:
-  `acos-art::Error::{Zygote, InvalidGuestUid}`, `ErrorCode::{ZygoteDead, HostMemoryLow}`).
+  `raydo-art::Error::{Zygote, InvalidGuestUid}`, `ErrorCode::{ZygoteDead, HostMemoryLow}`).
   All ART runs under `tools/art-runtime/run-exclusive.sh --task ZPROD7`; scratch `.cache/zprod7`.
   Checkpoint (the owner reprioritised the queue mid-increment): GOAL 2 (F11 `shared-fixed`) and the
   interleaved A/B were **not** attempted.
@@ -4406,23 +4406,23 @@ smallest follow-up.
   `assert_log` with an **empty** guest log buffer (`^onCreate$ ^onStart$ ^onResume$`), because a
   forked child's log lines land in the keeper's buffer, not its session's. Route each child's guest
   log stream to **its own** session, and never to a sibling's, with two concurrent sessions.
-- **Change (one function, `crates/acos-art/shim/artshim.c`):** a zygote child inherits the shim's
+- **Change (one function, `crates/raydo-art/shim/artshim.c`):** a zygote child inherits the shim's
   *connected descriptor*, not the path — the keeper resolves `/dev/socket/logdw` (its own socket
   dir) before it forks. `log_socket()` now **re-resolves the sink path when the pid changes**
   (one `getpid()` per formatted entry, on the non-hot dump/crash paths), and a failed connect is
   **no longer sticky** (a `-1` used to be permanent; the next entry retries, so one entry at most is
-  lost when a reset re-binds the sink). The path is `ACOSART_LOGD_SOCK`, default
+  lost when a reset re-binds the sink). The path is `RAYDOART_LOGD_SOCK`, default
   `"/dev/socket/logdw"` — the build-time default is unchanged and pinned by a test; the `-D`
   override exists only so a host test can exercise the shipped code outside a guest.
-- **Tests (`crates/acos-art/tests/logd_route.rs`, 3 new, real processes + a real `fork()`):** the
-  *shipped* shim source (`acos_art::SHIM_SOURCE`) is compiled and preloaded into two concurrent
+- **Tests (`crates/raydo-art/tests/logd_route.rs`, 3 new, real processes + a real `fork()`):** the
+  *shipped* shim source (`raydo_art::SHIM_SOURCE`) is compiled and preloaded into two concurrent
   writers whose sink path is the same string resolved against a per-process working directory (the
   host stand-in for the per-mount `/dev/socket`). Proved: the keeper sink holds exactly the
   pre-fork lines, session *k* holds exactly its own three post-fork lines, no foreign tag appears,
   nothing falls back to stderr; a missing sink does not silence the stream; the shipped default
   path is unchanged. **Inverse check:** with the ZPROD6 rule restored (no pid check, sticky
   failure) the two behavioural tests **fail** — the suite pins the behaviour, 0 false passes.
-- **Result:** `cargo test -p acos-cli` 183/0, `cargo test -p acos-art` 181/0. **15-gate matrix,
+- **Result:** `cargo test -p raydo-cli` 183/0, `cargo test -p raydo-art` 181/0. **15-gate matrix,
   same binary, both arms (`.cache/zprod7/gates/gates.log`):** OFF **10 pass / 5 fail exactly as
   specified** (so the flag-off path is untouched). ON: 7 pass; **three** differences from OFF —
   `form-validation` (step 5 `assert_log`, `actual: []`, the known gap) **and `w54-dialog-pixels`,
@@ -4435,7 +4435,7 @@ smallest follow-up.
   nothing to the session sink; next candidates are (1) the child's `/dev/socket` bind not carrying
   the session launcher's `logdw` inode (a `prepare_session` wipe/bind race), (2) the child's lines
   not passing through the shim at all, (3) a second `Logd` instance serving the session. The
-  cheapest decisive test is a live one with the plan root kept (`ACOS_ART_ZYGOTE_KEEP=1`) plus
+  cheapest decisive test is a live one with the plan root kept (`RAYDO_ART_ZYGOTE_KEEP=1`) plus
   `/proc/<child>/mountinfo`, the `logdw` inode and the keeper log's `[art]` fallback lines.
 - **Not run:** the ZPROD5/6 live `serve` proof (13/13), the interleaved OFF/ON A/B (conditional on
   GOAL 2), F11 (`shared-fixed` for `-Xzygote`; the ON arm still pins `lz4`, so the launch/reset/
@@ -4460,7 +4460,7 @@ from the *reference device's own dump*.
 | 5 RefApp flows / 5 RefApp negatives | **not re-run in this window** (60-minute rule; the change is inert at rotation 0, and every RefApp flow asserts portrait geometry only — ROT4's 5/5 + 5/5 evidence stands). This is a gap in this pass's evidence, not a known failure |
 | `v1-recreate` `back` after a relaunch | **named, not yet fixed.** The key is *delivered* — `ack_ms: 5`, `pixels_changed: false`, `state_changed: null`, `frame_seq` unchanged (`steps/14-back.json`) — and nothing happens: no `onPause`/`onStop`/`onDestroy` line after the last `onResume`. A control run of the *same* step without the two rotations (`08-back` in `.cache/rot5/back-probe.yaml`) **passes**: it draws, the activity finishes and logs the destroy. So the rung is the relaunch, not the key path. Mechanism (one line, unproven because the budget ran out): the relaunch replaces the window (new `ViewRootImpl`, new token) but the **WMS/dispatcher focus is still the pre-relaunch window**, so the new `ViewRootImpl` never receives `windowFocusChanged(true)` and drops key events, while touch still works because it is hit-test routed to the new window's bounds (ROT4's post-rotate tap increments the counter). AOSP's `DisplayContent.updateFocusedWindowLocked` is the missing half |
 
-Verification (this pass): `cargo test --release --offline -p acos-wm` → 55 lib tests green
+Verification (this pass): `cargo test --release --offline -p raydo-wm` → 55 lib tests green
 (2 new). Runs: `.cache/rot5/{base,rebless,suite,backprobe}`. The three other rotate scenarios
 end at their first landscape assertion with the 63 px number above, so they are blocked by the
 same inset, not by rotation.
@@ -4478,7 +4478,7 @@ Branch `art-rotate-1`, `main` (`5988add`) merged in (`866c76c`), two commits: `c
 (the inset), `9e9c741` (baselines + the partial finish path).
 
 **1. GAP 1 is closed, from the oracle, without hard-coded bounds.** `DisplayPolicy` keeps two
-inset sets per rotation and ACOS only ever delivered the first:
+inset sets per rotation and Raydo only ever delivered the first:
 
 * `nonDecorInsets` — the *physical* bars (`app_insets()`): `[0,128][0,63]`, `[128,0][0,63]`,
   `[0,0][0,191]`, `[0,0][128,63]` for ROTATION 0/90/180/270;
@@ -4506,7 +4506,7 @@ Measured (`.cache/rot6/suite/scen-*.out`): `hello-views` landscape `action_bar [
 
 **2. GAP 2's named mechanism is wrong; the real rung is the server half of
 `Activity.finish()`.** ROT5 said "the relaunch leaves WMS/dispatcher focus on the old window".
-Measured against it (host trace `ACOS_ART_INPUT_TRACE`, `ACOS_ATMS_TRACE`):
+Measured against it (host trace `RAYDO_ART_INPUT_TRACE`, `RAYDO_ATMS_TRACE`):
 
 * `back`'s DOWN **and** UP are acked `handled=true`, 5 ms, on the *current* window's channel
   (`key acks_returned seqs=[3,4] acks=[(3,true,5066),(4,true,5066)]` — seqs 3/4 are the pair
@@ -4517,12 +4517,12 @@ Measured against it (host trace `ACOS_ART_INPUT_TRACE`, `ACOS_ATMS_TRACE`):
 * it fails just the same **without any relaunch** (`probe-back.yaml`: launch → `wait_for` →
   `back` → TIMEOUT), so the relaunch is not the discriminator;
 * `Activity.mFinished` never flips (a watcher that polls it from the launch never sees it), and
-  `ACOS_ATMS_TRACE` shows **no** `finishActivity` request at all.
+  `RAYDO_ATMS_TRACE` shows **no** `finishActivity` request at all.
 
 That is the AOSP shape: `Activity.finish(I)` sets `mFinished` only if
 `IActivityClientController.finishActivity` returns true, and every callback after it
 (`onPause` → `onSaveInstanceState`/`onStop` → `onDestroy`) is a `ClientTransaction` the
-**server** sends. ACOS's ATMS only records a finish (`AtmsState::finish_activity`) and has no
+**server** sends. Raydo's ATMS only records a finish (`AtmsState::finish_activity`) and has no
 transaction scheduler for the ART guest, and its `activities` never learn the token the guest
 harness mints at launch, so a token-keyed finish cannot resolve either. `Activity.onKeyUp`
 (API-34 bytecode) also requires `mDefaultBackCallback != null` before it calls
@@ -4532,7 +4532,7 @@ be "handled" twice with no finish.
 Landed this pass: the guest half of the delivery — `startTopFinishWatcher`, which sends
 `PauseActivityItem(finished=true)` → `StopActivityItem` → `DestroyActivityItem` through the
 framework's own `TransactionExecutor` (the shape W38's two-Activity path already uses) as soon
-as `mFinished` flips — plus the `ACOS_ATMS_TRACE` gate. **It does not fire yet**, so `back` still
+as `mFinished` flips — plus the `RAYDO_ATMS_TRACE` gate. **It does not fire yet**, so `back` still
 ends in `TIMEOUT`; the missing trigger is the ATMS half (see the handoff's next actions).
 
 **3. Everything else is exactly as ROT5 left it, re-measured on the merged tree.**
@@ -4546,7 +4546,7 @@ re-bless); 15 gates **exactly the expected 15** (10 pass, `T03-render-wrong` /
 `negative/offscreen-pager-visible` `ELEMENT_OFFSCREEN`, `p11-progress-timeout` `TIMEOUT`) with
 `w7-insets-report` green, i.e. portrait insets unchanged; 5 RefApp flows **pass** and 5 RefApp
 negatives **`ASSERTION_FAILED`** (first time since ROT4 — RefApp was not run in ROT5);
-`cargo test -p acos-wm -p acos-services -p acos-art` green (acos-wm 57 lib tests, +2), only the
+`cargo test -p raydo-wm -p raydo-services -p raydo-art` green (raydo-wm 57 lib tests, +2), only the
 known worktree-path `w50_serve_art` socket test fails.
 
 Host: peak guest cgroup 432 MiB, MemAvailable never below 29 GiB (49 % of 60 GiB used), disk
@@ -4570,11 +4570,11 @@ Host: peak guest cgroup 432 MiB, MemAvailable never below 29 GiB (49 % of 60 GiB
   interleaved A/B.
 - **Inputs:** API-34 image `$WT/.cache/boot/android-34` (symlink to the shared
   boot cache), RefApp APK
-  `/home/user/acos/.cache/refapp/refapp-dev-f344272-x86_64-release-unsigned.apk`,
+  `/home/user/raydo/.cache/refapp/refapp-dev-f344272-x86_64-release-unsigned.apk`,
   binaries from `$WT/.cache/gr4-target/release`; base arm = `eef9815` built in a
   linked worktree at `$WT/.cache/shotz-base` (`.cache/base-target`). Every ART
   run and every crate test under
-  `/home/user/acos/tools/art-runtime/run-exclusive.sh --task SHOTZ --
+  `/home/user/raydo/tools/art-runtime/run-exclusive.sh --task SHOTZ --
   tools/guard/guarded.sh --mem 10G --time …`; builds via `tools/guard/guarded.sh --mem 14G`.
   Scratch `$WT/.cache/shotz-*`.
 - **Result:**
@@ -4608,7 +4608,7 @@ Host: peak guest cgroup 432 MiB, MemAvailable never below 29 GiB (49 % of 60 GiB
     cannot shrink (it expands ~9 %), so the encoder falls back to the stored
     layout when deflate loses — a capture is never materially bigger than before.
   - *MCP replies:* an image is inlined as a preview (long side ≤ 1280 px by
-    `ACOS_MCP_PREVIEW_MAX_SIDE`, file ≤ `ACOS_MCP_MAX_IMAGE_BYTES`); 1080x2400
+    `RAYDO_MCP_PREVIEW_MAX_SIDE`, file ≤ `RAYDO_MCP_MAX_IMAGE_BYTES`); 1080x2400
     arrives as 576x1280 plus a line naming the size and the lossless file, which
     is still linked. High-entropy frames halve until they fit (never a multi-MB
     base64 blob). JPEG is not used: no offline JPEG *encoder* exists in this
@@ -4653,9 +4653,9 @@ existing. Every other metric is inside the +5 % / +2 ms gate over 4 reps per arm
 arms overlapped; the 4th alternating pair resolved it to +3.6 % / +1.73 ms —
 nothing in this change is on the tap path).
 
-  - *Tests:* `cargo test --release --offline -p acos-art -p acos-cli -p acos-mcp
-    -p acos-verify` green (acos-art 121 lib + 8 integration, acos-mcp 59 lib,
-    acos-verify retention 12 incl. 3 new). New tests: real-frame pixel
+  - *Tests:* `cargo test --release --offline -p raydo-art -p raydo-cli -p raydo-mcp
+    -p raydo-verify` green (raydo-art 121 lib + 8 integration, raydo-mcp 59 lib,
+    raydo-verify retention 12 incl. 3 new). New tests: real-frame pixel
     round-trip and the size assertion (a return to stored blocks fails), the
     stored baseline proved byte-identical to the pre-SHOTZ encoder, stride/short
     row padding still decoding to the padded rows, streamed == buffered,
@@ -4671,7 +4671,7 @@ nothing in this change is on the tap path).
   still has to *decode* a legacy stored-block frame to re-encode it; capture
   still writes the PNG to disk before it is hashed (now ~80 KB, so the second
   pass is free).
-- **Left open (pre-existing):** `acos-art`'s
+- **Left open (pre-existing):** `raydo-art`'s
   `launch_hang::guest_exits_before_milestone…` and
   `cleanup::log_spam_keeps_the_launcher_peak_rss_under_256_mib` fail only when
   the whole suite runs under host load; both pass in isolation (0.26 s; 55.6 MiB
@@ -4708,8 +4708,8 @@ nothing in this change is on the tap path).
   `overlay_tapped`, beside it and through B log `activity_tapped`.
   `w27-dialog-window` pass, `w54-dialog-pixels` pass (all three region hashes
   unchanged). `policy_layers_match_the_aosp_table` pins 35 policy rows + 5
-  sub-window offsets. `cargo test --release -p acos-wm -p acos-protocol
-  -p acos-verify` and `-p acos-cli --bins` green except two pre-existing
+  sub-window offsets. `cargo test --release -p raydo-wm -p raydo-protocol
+  -p raydo-verify` and `-p raydo-cli --bins` green except two pre-existing
   `view` tests that panic binding a Unix socket under the long worktree path
   (`SUN_LEN`), unrelated to this change.
 - **Finding:** C1 already took z as an input, so the whole feature is the policy
@@ -4730,7 +4730,7 @@ nothing in this change is on the tap path).
 ## E67 — `sensors` module: the native sensor service over a real `BitTube` — MEASURED
 
 - **Date / commit:** 2026-11-16, branch `modsens` (from `modules`).
-- **Question / goal:** can ACOS serve Android's **native** sensor stack (not a
+- **Question / goal:** can Raydo serve Android's **native** sensor stack (not a
   Java system service) from a scripted feed, so `SensorManager`,
   `SensorEventListener` and `flush()` work unchanged, and can a scenario drive it
   mid-run?
@@ -4738,7 +4738,7 @@ nothing in this change is on the tap path).
   `ISensorEventConnection.cpp`, `Sensor.cpp`, `SensorManager.cpp`,
   `core/jni/android_hardware_SensorManager.cpp`) and pinned the image's
   `sizeof(ASensorEvent) = 0x68` in `libsensor.so` (`SensorEventQueue::read`,
-  0x11dbd). Added `crates/acos-services/src/sensors.rs` (the node, the event
+  0x11dbd). Added `crates/raydo-services/src/sensors.rs` (the node, the event
   connection, the `BitTube` writer thread, the scripted hub), the `sensors`
   module (`off`/`stub`/`scripted`, no `real`), a `service_ctl` scenario step and
   the `ctl` op on the launcher's `services` command, plus the `sensor-probe`
@@ -4768,8 +4768,8 @@ nothing in this change is on the tap path).
   report and verdict say `scripted`, and a detached module's control ops are
   refused.
 - **Conclusion / next:** ships as `sensors` (`stub`/`scripted`). Next: a
-  dedicated `acos_service_ctl` MCP descriptor (the op exists today as
-  `acos_services {op: "ctl"}`), and a permission-gated delivery mode if the
+  dedicated `raydo_service_ctl` MCP descriptor (the op exists today as
+  `raydo_services {op: "ctl"}`), and a permission-gated delivery mode if the
   permission module wants one.
 ## E13.17 — NETSHARE: one shared relay instead of one pasta per session — MEASURED (design note, no product code)
 
@@ -4817,7 +4817,7 @@ nothing in this change is on the tap path).
 - **Regression / false pass:** no product code changed, nothing to regress. Not measured:
   B2 with a real ART session and the production `dnsproxyd` path at N=20, pasta's memory
   at 20 × concurrent flows, option C (seccomp user-notify) end to end.
-- **Conclusion / next:** recommend B2 (one `acos-netd`: userns + relay netns + pinned
+- **Conclusion / next:** recommend B2 (one `raydo-netd`: userns + relay netns + pinned
   `pasta`, per-session veth, boundary once, control API for offline/delay/loss/HAR);
   default stays `off` per ADR-0030 item 6. Option A is the upgrade path with identical
   plumbing and a 4–8 week TCP stack. Owner decisions listed in DESIGN.md §"Open questions".
@@ -4831,7 +4831,7 @@ nothing in this change is on the tap path).
   boundary, per-session online/offline and latency/loss, fail-closed when the relay
   dies, and flat memory? (NETSHARE measured a Python prototype; this measures the Rust
   implementation the module will wrap.)
-- **Method:** new `crates/acos-netd` (supervisor lib + CLI); `pasta`
+- **Method:** new `crates/raydo-netd` (supervisor lib + CLI); `pasta`
   2026_10_02.cba3570 rebuilt static from the pinned tag (sha256
   `314c37e878bd6ffe43200735800d5efd4859d81d46b0450358a103c36c0edf60`, identical to the
   spike's recorded binary). `results/handoff/NET1/proof.sh` starts the supervisor,
@@ -4845,7 +4845,7 @@ nothing in this change is on the tap path).
   session 2 moved its median fetch 96 → 1301 ms while session 1 was unchanged (125 → 82
   ms); host loopback and LAN both unreachable (`000`); `kill-pasta --hold` →
   `status.up=false`, attach → `network-unavailable` (fail closed), relay restart →
-  HTTP 200 again; 50 attach/detach cycles left `relay_veths=0`, `ACOS-SESS rules=0`,
+  HTTP 200 again; 50 attach/detach cycles left `relay_veths=0`, `Raydo-SESS rules=0`,
   `sessions=0`. Memory PSS of the network machinery (pasta + fabric) 16.9 MiB at N=1,
   16.9 at N=5, 16.9 at N=20 — flat (pasta's own PSS varies 12.6–28.3 MiB across runs
   with traffic, so read *flat*, not the absolute value).
@@ -4855,28 +4855,28 @@ nothing in this change is on the tap path).
   the netns it created). The exec-based session shim costs 15–49 ms attach, i.e. **not**
   the design's 2 ms rtnetlink floor; that needs `rtnetlink` in the supervisor.
 - **Fidelity / evidence:** MEASURED (transport). `results/handoff/NET1/REPORT.md`,
-  `results/handoff/NET1/run/proof.log`, `run/measurements.jsonl`, `crates/acos-netd/
-  tests/plan_rules.rs` (10 tests). Honest limits: no `acos-art` path calls the relay yet
-  (`ACOS_NET_ARM=base` is still the live arm, unchanged), the host-port opt-in is
+  `results/handoff/NET1/run/proof.log`, `run/measurements.jsonl`, `crates/raydo-netd/
+  tests/plan_rules.rs` (10 tests). Honest limits: no `raydo-art` path calls the relay yet
+  (`RAYDO_NET_ARM=base` is still the live arm, unchanged), the host-port opt-in is
   implemented but not proven end to end, and the fourth `dnsproxyd` producer
   (`zygote_prod::prepare_session`) is not wired.
 - **Regression / false pass:** nothing in the default path changed (everything is behind
-  `ACOS_SPIKE_NET=1`, default off; `ACOS_NET_ARM` unset = `relay` for the netd CLI only).
+  `RAYDO_SPIKE_NET=1`, default off; `RAYDO_NET_ARM` unset = `relay` for the netd CLI only).
   The A/B driver refuses to run until the ART wiring lands, precisely so an `off`-vs-`off`
   comparison cannot be reported as a pass.
 - **Conclusion / next:** the transport is ready to be wrapped by the module framework.
-  Smallest next action: replace `acos_art::spike_net::wrap` with `Request::Spawn`
-  (stdio by fd or per-session log files) behind `ACOS_NET_ARM`, re-run `proof.sh` with a
+  Smallest next action: replace `raydo_art::spike_net::wrap` with `Request::Spawn`
+  (stdio by fd or per-session log files) behind `RAYDO_NET_ARM`, re-run `proof.sh` with a
   `net-check` ART session, then hand `ab-driver.sh` to the bench owner.
 
-## E13.19 — NET2: the relay wired into real ART sessions (`ACOS_NET_ARM=relay`) — PASS on the network half, PARTIAL overall
+## E13.19 — NET2: the relay wired into real ART sessions (`RAYDO_NET_ARM=relay`) — PASS on the network half, PARTIAL overall
 
-- **What:** behind `ACOS_SPIKE_NET=1` (default off) `ACOS_NET_ARM=relay` now routes
-  the guest through `acos_netd::client`: `acos-netd run <name> -- bwrap …` passes its
+- **What:** behind `RAYDO_SPIKE_NET=1` (default off) `RAYDO_NET_ARM=relay` now routes
+  the guest through `raydo_netd::client`: `raydo-netd run <name> -- bwrap …` passes its
   own stdin/stdout/stderr to the supervisor with `SCM_RIGHTS`, so logcat and the
   interaction protocol are the launcher's own pipes; `owner_pid` binds the session's
   lifetime to that proxy. The 4th `dnsproxyd` producer
-  (`zygote_prod::prepare_session`, `<plan>/<tag>/sock`) is served. `acos_net` serve
+  (`zygote_prod::prepare_session`, `<plan>/<tag>/sock`) is served. `raydo_net` serve
   verb: `status`/`offline`/`online`/`delay`/`hostport`. `ErrorCode::NetworkUnavailable`
   is the fail-closed answer while the relay is down.
 - **Measured (real ART, shared slots, no exclusive run):** `net-check` N=1 →
@@ -4893,9 +4893,9 @@ nothing in this change is on the tap path).
   `pasta` refuse to start at all. With `-T 18081` the guest is still refused, so the
   host-port opt-in needs the addressing spec form or the ADR's REDIRECT — the one
   blocking item for METRO1.
-- **Regression / false pass:** `off` and `base` are unchanged; `acos-netd` unit tests
-  10/10. No bench was run (bench owner). `acos_net` was not driven through a live
-  `acos serve` daemon in this increment.
+- **Regression / false pass:** `off` and `base` are unchanged; `raydo-netd` unit tests
+  10/10. No bench was run (bench owner). `raydo_net` was not driven through a live
+  `raydo serve` daemon in this increment.
 - **Conclusion / next:** the network half of the relay is proven on real ART. Smallest
   next actions: (1) triage the tree-binding failure at N=5, (2) the host-port path,
   (3) `Status` carrying the supervisor's own binary identity so a rebuild cannot wedge
@@ -4904,22 +4904,22 @@ nothing in this change is on the tap path).
 
 ## NET3 — shared relay finished: host ports, the N=5 flake, supervisor identity, guest cgroup (2026-11-16)
 
-- **What:** `ACOS_SPIKE_NET=1 ACOS_NET_ARM=relay` keeps its shape; four things changed.
+- **What:** `RAYDO_SPIKE_NET=1 RAYDO_NET_ARM=relay` keeps its shape; four things changed.
   (1) Host ports: the relay's `pasta` has **no** port forward at all and one
   `--map-host-loopback <relay gateway>`; every session gets a default-deny
   `REJECT --reject-with tcp-reset` for that address at attach and a named port is
   opened per session with a single `ACCEPT` inserted above it. A per-session
-  **loopback forwarder** (`acos-netd forward`, `setns` into the session netns by the
+  **loopback forwarder** (`raydo-netd forward`, `setns` into the session netns by the
   supervisor) binds `127.0.0.1:<port>` inside the session so an app's
   `localhost` (Metro `ws://localhost:8081`, an `adb reverse` target) works, and exists
   only for opted-in ports. (2) `Status`/`Identity` carry the supervisor's binary path
-  and a content build id; a client whose `acos-netd` differs (or whose supervisor's
+  and a content build id; a client whose `raydo-netd` differs (or whose supervisor's
   binary is gone) shuts that supervisor down — escalating to SIGTERM/SIGKILL only for
   a pre-NET3 build that does not know "shutdown exits" — and starts the current one;
   `shutdown` now ends the process instead of leaving a live socket. (3)
   `Request::Spawn` takes the run's cgroup scope and the supervisor moves the guest into
   it and verifies the move, so `--mem` bounds the guest on the relay arm. (4) The
-  relay proxy (`acos-netd run`) never reports its own control-plane failure as the
+  relay proxy (`raydo-netd run`) never reports its own control-plane failure as the
   guest's exit: it reconnects and retries, and 136 when the status is unknowable.
 - **Measured — host-port, live (no ART, real session netns):** opted-in session
   `localhost_opted=200 map_opted=200`; the same fetch on a session without the opt-in
@@ -4938,7 +4938,7 @@ nothing in this change is on the tap path).
 - **Measured — N=5 on real ART, relay arm, 3 consecutive reps:** 5/5 scenarios pass all
   10 steps in every rep (`run/n5x3`). Before the proxy fix, the same shape failed 3/5
   with `GUEST_EXITED … status 1` whose session stderr carried
-  `acos-netd: {"error":{"code":"io","message":"Broken pipe (os error 32)"}}` — the
+  `raydo-netd: {"error":{"code":"io","message":"Broken pipe (os error 32)"}}` — the
   relay proxy's own EPIPE, reported as the guest's exit. Control: the same 5 runs with
   the network module **off** reach step 4 and fail the expected `HTTP 200` assertion
   (honest `SecurityException`), i.e. tree binding at N=5 is fine without the relay
@@ -4950,20 +4950,20 @@ nothing in this change is on the tap path).
   netns, not in the relay. One run in 18 also bound a stale tree (`assert_text` read
   `pending` 1 ms after the fetch logged `HTTP 200`). Not fixed here; NET2's N=5 runs
   reported 254–354 ms, so this is a regression to chase before Metro.
-- **Regression / false pass:** `off`/`base` untouched; `acos-netd` tests 11/11; no bench
-  (bench owner); `acos_net` driven through a live `acos serve` daemon
+- **Regression / false pass:** `off`/`base` untouched; `raydo-netd` tests 11/11; no bench
+  (bench owner); `raydo_net` driven through a live `raydo serve` daemon
   (status/offline/online/delay/hostport, 6/6 checks) and through MCP, where the verb is
-  still **not advertised** (`unknown tool acos_net`) — the descriptor surface is MOD1's.
+  still **not advertised** (`unknown tool raydo_net`) — the descriptor surface is MOD1's.
   Evidence: `results/handoff/NET3/REPORT.md`, `run/`.
 ## E-A11Y2 — what kept `takeScreenshot` from reaching the app, and what a gesture stream needs — MEASURED
 
 - **Date / commit:** 2026-11-16, `a11ynative2` (from `a11ynative` @ `c9987865`; `modules` @ `db8271d9` merged).
 - **Question / goal:** A11YNATIVE proved `dispatchGesture` but the app's `TakeScreenshotCallback` never ran, the swipe did not scroll, and a label's case was unexplained.
-- **Method:** decode the image's own bytecode (`framework/classes{1,3,4}.dex` via `cargo run -p acos-dex --example dexdump`, sparse-switch payload read out of the dex bytes for `Parcel.isLengthPrefixed`), then live ART runs of `scenarios/a11y-probe.yaml` (`--engine art`, 15 steps, private runtime dir + private sysroot hardlink copy) with `ACOS_TRACE_FILE` keeping every host transaction.
+- **Method:** decode the image's own bytecode (`framework/classes{1,3,4}.dex` via `cargo run -p raydo-dex --example dexdump`, sparse-switch payload read out of the dex bytes for `Parcel.isLengthPrefixed`), then live ART runs of `scenarios/a11y-probe.yaml` (`--engine art`, 15 steps, private runtime dir + private sysroot hardlink copy) with `RAYDO_TRACE_FILE` keeping every host transaction.
 - **Result:** the guest threw `-Bundle length is not aligned by 4: 1313098818` on every `sendResult` (`art-frames/unsupported.jsonl` `REVERSE_DELIVERY_EXCEPTION`). Three stacked host wire bugs: a `Bundle` magic with the two 16-bit halves swapped (`0x4e444c42`), `Parcel.writeValue` tags off by one class (`0/1/2` instead of `VAL_INTEGER 1`/`VAL_LONG 6`/`VAL_PARCELABLE 4`) with `VAL_PARCELABLE` not length-prefixed, and the AIDL typed-object **presence word** missing before the `Bundle`. The swipe produced only 2 guest `GestureStep`s because the ART guest's `DisplayInfo` reply left `supportedModes` empty and `DisplayInfo.getRefreshRate()` then answers `0`, so `calculateGestureSampleTimeMs` became `(int)(1000/0f) = Integer.MAX_VALUE` and the stroke had no sampled `MOVE`s.
 - **Finding (proven):** after the fixes the app's own callback runs (`status=0 width=1080 height=2400 format=1 usage=257`, sRGB) and receives `3`, `4`, `6`; the stroke reaches the app as `DOWN t=0`, `MOVE ×12 t=16…192`, `UP t=200` and its `ScrollView` scrolls (11 px of a 400 px stroke — the whole stream is published in one turn, so the guest batches it; AOSP's injector paces events). Reading a **pixel** out of the returned `HardwareBuffer` is not reachable: `Bitmap.wrapHardwareBuffer` needs a hardware bitmap and the image has no EGL/GLES (`libEGL: assertion failed: !hnd couldn't find an OpenGL ES implementation` → SIGABRT on RenderThread). The probe logs `screenshot_pixel unavailable=hardware_bitmap_needs_egl` rather than pretending, and the scenario asserts that line.
 - **Fidelity / evidence:** art-reference, 15/15 steps pass on the merged tree. `results/handoff/A11YNATIVE2/merged-tree-run/` (verdict, logcat, steps, `art-frames/unsupported.jsonl` without any `REVERSE_DELIVERY_EXCEPTION`) and `results/handoff/A11YNATIVE2/host-trace.log`.
-- **Regression / false pass:** `cargo test -p acos-services -p acos-wm` green; `tests/a11ynative.rs` 12/12 including a `parcelable::read_bundle` (framework-reader) regression test that fails on the old magic. Label case: `AccessibilityNodeInfo.getText()` and the drawn (transformed) text are both `Click target` on this image, so the case-insensitive pattern was removed and both APIs are logged side by side.
+- **Regression / false pass:** `cargo test -p raydo-services -p raydo-wm` green; `tests/a11ynative.rs` 12/12 including a `parcelable::read_bundle` (framework-reader) regression test that fails on the old magic. Label case: `AccessibilityNodeInfo.getText()` and the drawn (transformed) text are both `Click target` on this image, so the case-insensitive pattern was removed and both APIs are logged side by side.
 - **Conclusion / next:** remaining items are walls/design, not wire formats — (a) an app-side pixel read needs a GPU/EGL shim (options in the README §4), (b) a paced gesture producer (per-event publish at `event_time`, `onPerformGestureResult` after the last event) needs the module's delivery queue to be reachable from that thread.
 ## E14.1 — BENCHFIX: the A/B gate runs again, and it says one thing regressed (M8 form fast +3.6 ms) — MEASURED
 
@@ -5019,16 +5019,16 @@ nothing in this change is on the tap path).
   path — `IActivityClientController.onBackPressed` → `finish` → previous Activity
   resumes / the app's task finishes, as on API 34 — and answer which stage claimed
   back's UP while ROT6 believed `Activity.mDefaultBackCallback == null`.
-- **Method:** `ACOS_ATMS_TRACE` moved from stderr (which the CLI engine keeps only
+- **Method:** `RAYDO_ATMS_TRACE` moved from stderr (which the CLI engine keeps only
   as an 8 KiB ring buffer, surfaced on errors) to a file sink
-  (`ACOS_ATMS_TRACE=<path>`, `…=1` keeps stderr). That alone reversed two ROT6
+  (`RAYDO_ATMS_TRACE=<path>`, `…=1` keeps stderr). That alone reversed two ROT6
   readings. Runs: `counter.yaml --engine art` through
   `tools/art-runtime/run-exclusive.sh --task ROT7` + `tools/guard/guarded.sh`;
-  `cargo test -p acos-services`. The AOSP cache
+  `cargo test -p raydo-services`. The AOSP cache
   (`.cache/aosp/base/core/java/android/app/Activity.java`,
   `…/servertransaction/{TransactionExecutor,ResumeActivityItem}.java`,
   `…/view/ViewRootImpl.java`, `…/policy/DecorView.java`) and the image's decoded
-  AIDL tables (`crates/acos-aidl`, regenerated) were the ground truth.
+  AIDL tables (`crates/raydo-aidl`, regenerated) were the ground truth.
 - **Inputs:** `fixtures/build/apps/counter.apk` (sha256
   `8170835e70f2d8d5c4a9ec6498e2571ab2bc8571e4681ccbcb1a4bd394100c39`),
   `fixtures/build/apps/hello-views.apk`, `multi-activity.apk`; API-34
@@ -5037,7 +5037,7 @@ nothing in this change is on the tap path).
   - The ATMS **does** adopt the guest's token (ROT6 said it never does):
     `activityResumed token=0x100000003 known=false` →
     `adopted … guest_tagged=true`. The ROT6 trace was invisible because
-    `acos verify` runs the `acos-art` named by `ACOS_ART_BIN`; a rebuilt `acos`
+    `raydo verify` runs the `raydo-art` named by `RAYDO_ART_BIN`; a rebuilt `raydo`
     does not rebuild it (measured twice: a stale binary shows zero ATMS calls).
   - `back` reaches the framework's own back path and the host refused the last
     step of it: the peer's unsupported log has
@@ -5054,7 +5054,7 @@ nothing in this change is on the tap path).
     `onPause / onStop / onSaveInstanceState count=2 / onDestroy`.
   - Step 3 answer: the UP is claimed by
     `ViewRootImpl$NativePreImeInputStage.doOnBackKeyEvent` (ahead-of-time back),
-    not by ACOS and not by the legacy `Activity.onKeyUp` branch — `Activity.onCreate`
+    not by Raydo and not by the legacy `Activity.onKeyUp` branch — `Activity.onCreate`
     registers `mDefaultBackCallback` because
     `WindowOnBackInvokedDispatcher.isOnBackInvokedCallbackEnabled` is true at
     targetSdk 34. ROT6's `mDefaultBackCallback == null` came from bytecode, not a
@@ -5063,12 +5063,12 @@ nothing in this change is on the tap path).
     `TIMEOUT (detached)`: after the last window is removed the guest probe
     (`LaunchMain.checkSettle`) can never publish a settled sample, and the strict
     settle binds a step to a guest draw at/after the gesture — a window removal
-    draws nothing. On a phone the screen is the launcher; ACOS has no launcher and
+    draws nothing. On a phone the screen is the launcher; Raydo has no launcher and
     no second layer, so "the app's task finished" has no screen. `handled=true`
     for `back` was never evidence of a finish; `onDestroy` is.
-  - *Tests:* `cargo test --release --offline -p acos-services -p acos-art
-    -p acos-cli -p acos-verify` green — 34 targets, 0 failures (1 pre-existing
-    `#[ignore]`); `acos-services` = 86 lib tests + every integration target,
+  - *Tests:* `cargo test --release --offline -p raydo-services -p raydo-art
+    -p raydo-cli -p raydo-verify` green — 34 targets, 0 failures (1 pre-existing
+    `#[ignore]`); `raydo-services` = 86 lib tests + every integration target,
     incl. the new `tests/rot7_back.rs` (5:
     the press queues exactly one `requestFinish` to the callback binder with the
     image's code/one-way shape and fabricates no finish; the client's
@@ -5080,7 +5080,7 @@ nothing in this change is on the tap path).
   ask the client through the callback it was handed, and let the client's own
   `Activity.finish()` be the only thing that sets `mFinished`. No host-side
   "finish by token" shortcut was added (it would skip the framework's path, which
-  is the whole point of the rung). `ACOS_ATMS_TRACE` may now name a file.
+  is the whole point of the rung). `RAYDO_ATMS_TRACE` may now name a file.
 - **Not done:** hello-views / multi-activity / v1-recreate / counter `back` steps do
   not pass yet (the settle wall above), so there is no "wrong expectation →
   `ASSERTION_FAILED`" negative yet, and the 15 gates / 5 RefApp flows / 5 negatives
@@ -5128,7 +5128,7 @@ nothing in this change is on the tap path).
   `multi-activity-finish.yaml`.
 - **Row (pre-existing, NOT fixed): `reportSizeConfigurations`** still dies in the
   codec (`SizeConfigurationBuckets`, parcel underflow "need 4 bytes at 124"). The
-  curated spec in `acos-services/src/parcelable.rs` starts with a `Byte` before
+  curated spec in `raydo-services/src/parcelable.rs` starts with a `Byte` before
   four `IntArray`s; the AOSP source is not in the cache to verify, so it was not
   touched (the real layout is probably four int arrays, no leading byte).
 
@@ -5140,7 +5140,7 @@ nothing in this change is on the tap path).
 - **Question:** can Back ship? Every Back case must be a real observation on
   ART: B→A in AOSP order, root Back finishes the task with an honest verdict,
   no stale frame, an app-handled Back stays on screen, a `finish()`+`start`
-  tap never binds an empty "finished" screen, and the MCP `acos_key back` and
+  tap never binds an empty "finished" screen, and the MCP `raydo_key back` and
   scenario `back` are one path.
 - **The fix (task-finished proof):** `AtmsState::task_finished_proof` is
   positive — a record is ended by `finished` **or** `Destroyed` (plus a named
@@ -5151,10 +5151,10 @@ nothing in this change is on the tap path).
   behaviours fail on the old predicate (`rot8b-fail-before.log`).
 - **Merge:** textual conflicts were none; the merge exposed four rel-030
   defects that had to be fixed for a green integration branch: the 5-argument
-  `tool_result` call site (acos-mcp did not compile), the compact tree dropping
+  `tool_result` call site (raydo-mcp did not compile), the compact tree dropping
   `focused`/`password` (fb1's typing contract), `cursor`/`full` missing from
-  `acos_verify`/`acos_observe` schemas (paging a reply was impossible), and
-  `settle_timeout_ms` sent to `acos_observe` (no settle rule). Details and the
+  `raydo_verify`/`raydo_observe` schemas (paging a reply was impossible), and
+  `settle_timeout_ms` sent to `raydo_observe` (no settle rule). Details and the
   design choices are in the report §1.2.
 - **Result (ART, `--engine art`, artifacts under
   `results/handoff/REL3K/artifacts/`):** `multi-activity` 22 steps pass —
@@ -5168,14 +5168,14 @@ nothing in this change is on the tap path).
   wrong text after Back (`ASSERTION_FAILED`), `onSaveInstanceState` after a
   finishing Back (`ASSERTION_FAILED`), text after a finished task
   (`ELEMENT_NOT_FOUND`), wrong Home after `finish()`+start (`ASSERTION_FAILED`).
-- **MCP:** `acos_key {"code":"back"}` and the scenario `back` both reach the ART
+- **MCP:** `raydo_key {"code":"back"}` and the scenario `back` both reach the ART
   daemon's `key` command (code 4 → the framework's own
   `IActivityClientController.onBackPressed`); a new `art_default` test pins the
   MCP route and that the REL3E `handled` bit and the `window-gone` settle cross
   the MCP boundary verbatim.
-- **Crate tests:** all targets green except `acos-art --test cleanup`'s
+- **Crate tests:** all targets green except `raydo-art --test cleanup`'s
   `leak_scan_…` (fails only in the full parallel run, 8/8 alone — same load
-  class as the E9.4 LHFLAKE note) and `acos-cli --test native_launch`'s
+  class as the E9.4 LHFLAKE note) and `raydo-cli --test native_launch`'s
   `…_without_native_…` (the frozen Rust VM returns a top-level
   `UNSUPPORTED_JAVA_API` with an empty ladder; sources identical to rel-030).
 - **Not done:** no dialog/IME-first Back scenario yet (the framework claims
@@ -5191,7 +5191,7 @@ nothing in this change is on the tap path).
   causes it, and can it be fixed without dropping the REL3C full-tree artifact?
 - **Method:** reproduce with the bench's own driver in a 60 s form loop (reset fast → tap fast →
   observe strict), then toggle the REL3C write in one rel-030 binary
-  (`ACOS_PERF3_WRITE_MODE=full|nowrite`) in interleaved blocks. Final proof: 3 interleaved reps,
+  (`RAYDO_PERF3_WRITE_MODE=full|nowrite`) in interleaved blocks. Final proof: 3 interleaved reps,
   `--bundle latency --reps 20 --fast-reps 40`, every acquisition through
   `run-exclusive --task PERF3 --exclusive` + `guarded.sh --mem 8G --time 540`; `ab-compare.py`
   lattice gate. Host 9950X, load 2–9 (other agents' builds).
@@ -5220,8 +5220,8 @@ nothing in this change is on the tap path).
   `results/bench/PERF3/REPORT.md`, raw `run-{v022,fix}/rep-*`, merged `v022.json`/`fix.json`,
   `ab-compare.json|txt`, and `diagnosis/` (loop reproduction, write on/off blocks, parity blocks,
   scripts).
-- **Regression / false pass:** none. REL3C tests pass: `acos-protocol reply::tests` 7/7,
-  `acos-mcp --test compact_reply` 1/1, `acos-cli engine::serve::tests::shaped_tree` 1/1.
+- **Regression / false pass:** none. REL3C tests pass: `raydo-protocol reply::tests` 7/7,
+  `raydo-mcp --test compact_reply` 1/1, `raydo-cli engine::serve::tests::shaped_tree` 1/1.
 - **Conclusion / next:** the BENCHFIX regression is closed. v0.3.0's remaining gate work is the
   other tracks, not this reply path.
 
@@ -5253,7 +5253,7 @@ so this view group continues to intercept touches."* A DOWN that nobody consumed
 never creates a `TouchTarget`, so the descendants are not offered the UP (or any
 MOVE). A listener that returns false and posts its side effect from `ACTION_UP`
 therefore never runs it: that is exactly REL3H2's "no listener log, no posted
-`setText`, `count` stayed 0", measured on a real Android rule, not an ACOS gap.
+`setText`, `count` stayed 0", measured on a real Android rule, not an Raydo gap.
 
 **What it unblocks.** The posted-side-effect fixture is back, posting from the
 DOWN — the only shape an app can write for a tap it does not consume — with an
@@ -5268,13 +5268,13 @@ the pre-state. The negative twin still fails honestly
 non-clickable view (`scenarios/touchdisp-gesture.yaml`, a 700 ms held press)
 publishes 44 events, acks all 44, fires `onLongPress` and writes
 `status = long-pressed`. ART tests:
-`crates/acos-cli/tests/touchdisp_dispatch.rs` (3, `--ignored`).
+`crates/raydo-cli/tests/touchdisp_dispatch.rs` (3, `--ignored`).
 
 **Also rechecked while there.** A tap on the same fixture's clickable `Button`
 still acks `handled: true` and increments; `rel3h-unhandled-input`,
 `rel3h2-expect-handled-false`, `counter` (24 steps) and `hello-views` (typing, 27
-steps) all pass with `--engine art`; `cargo test -p acos-art -p acos-verify
--p acos-cli` is 657 passed / 0 failed.
+steps) all pass with `--engine art`; `cargo test -p raydo-art -p raydo-verify
+-p raydo-cli` is 657 passed / 0 failed.
 
 **Residual limit (unchanged, documented).** The unhandled shortcut and the normal
 strict rule both bind the newest draw, and the probe reports pending main-Looper
@@ -5314,7 +5314,7 @@ non-clickable view's `OnTouchListener`: it looks like a hit test on clickable
 nodes rather than a real `ViewGroup.dispatchTouchEvent` chain. That is an
 emulation-fidelity question, not a settle question, so the fixture and its ART
 test were **removed** rather than committed as a failing/ignored test; the gate
-itself is pinned by `acos-art`'s `launch::rel3h_unhandled_input_tests::gate`
+itself is pinned by `raydo-art`'s `launch::rel3h_unhandled_input_tests::gate`
 unit tests (ack floor, confirmation window, posted-draw restart, pending-work
 reset). Follow-up (not this track): dispatch touches through the real view chain
 so a non-clickable listener runs.
@@ -5331,8 +5331,8 @@ so a non-clickable listener runs.
   occurrence (`results/bench/S3ab-evidence/repro-n20-binder-parcel/`) against
   AOSP `Parcel.readException`/`createException` (`.cache/aosp`, r75) and
   libbinder `ipcSetDataReference`; killed `Frame`/`Parcel` offsets against the
-  shim's writer (`crates/acos-services/src/window_session.rs`); audited the
-  guest driver (`crates/acos-binder-peer/native/binder_driver.c`) for every
+  shim's writer (`crates/raydo-services/src/window_session.rs`); audited the
+  guest driver (`crates/raydo-binder-peer/native/binder_driver.c`) for every
   writer of a delivered buffer; launched 4 800 fresh ART guests (counter +
   hello-views, concurrency 1 and 4, `results/handoff/FLAKEWIN/launch-loop.sh`)
   against the pre-fix and the fixed driver; plus a host-side two-thread race
@@ -5363,7 +5363,7 @@ so a non-clickable listener runs.
   real `native/txn_heap.c`: pre-fix `duplicates=7979 overlaps=101657` of 200 000
   (`results/handoff/FLAKEWIN/regression-before-fix.log`); fixed
   `duplicates=0 overlaps=0`. Committed as
-  `crates/acos-binder-peer/tests/txn_heap.rs`.
+  `crates/raydo-binder-peer/tests/txn_heap.rs`.
 - **Result — launch loops.** Fixed driver: 1 600/1 600 launches (800 at
   concurrency 1, 800 at concurrency 4) plus 400/400 on the final tree. Pre-fix
   driver: **0 failures in 3 800 launches** (800 at concurrency 1, 3 000 at
@@ -5376,13 +5376,13 @@ so a non-clickable listener runs.
 - **Implementation:** `native/txn_heap.{c,h}` (new, leaf-mutex heap,
   host-compilable), `binder_driver.c` uses it, heap exhaustion is named
   (`ART_RESOURCE_LIMIT`) and yields `BR_FAILED_REPLY` instead of a hang,
-  `build.rs` + `acos-art` `build_driver` compile the unit and hash it into the
+  `build.rs` + `raydo-art` `build_driver` compile the unit and hash it into the
   driver stamp and the build-cache key (`v3`), so no cached `.so` can carry the
   old allocator.
 - **Trade-offs / regressions:** one `pthread_mutex_lock`/`unlock` pair per
   delivered transaction (both call sites were already off the `g.mu` path, so no
   lock ordering change). No gate or test changed. `cargo test --release -p
-  acos-services -p acos-art` 575 passed / 0 failed; `-p acos-binder-peer` 17/17.
+  raydo-services -p raydo-art` 575 passed / 0 failed; `-p raydo-binder-peer` 17/17.
 - **Fidelity / evidence:** real ART, release; `results/handoff/FLAKEWIN/REPORT.md`
   (analysis, cohort table `launch-loops-summary.txt`, `loops/*.jsonl`,
   `cargo-test-services-art.log`, `regression-before-fix.log`, `launch-loop.sh`).
@@ -5394,7 +5394,7 @@ so a non-clickable listener runs.
 ## LOOPERWAKE — is a background-thread handler post invisible on an idle screen? — NOT ON rel-030 (guest-measured wake is 0–17 ms); one real settle defect found and fixed
 
 - **Hypothesis (NET6 §4, WV7 §4a):** a `runOnUiThread`/`Handler.post`/
-  `View.postInvalidate` from a non-main thread does not wake ACOS's idle main
+  `View.postInvalidate` from a non-main thread does not wake Raydo's idle main
   looper, so the UI update appears only on the next input.
 - **Fixture:** `fixtures/apps/looper-wake` (new). Idle Activity; a *plain Java
   thread* posts `runOnUiThread(setText)` 1500 ms after the first frame, then
@@ -5415,7 +5415,7 @@ so a non-clickable listener runs.
   latency_ms=15` (15 ms, HandlerThread), on-demand background `postInvalidate`
   → draw 16 ms. A prior run measured 0 ms / 17 ms / 14 ms / 17 ms. So on this
   branch the stock `libandroid_runtime.so` the ART guest loads
-  (`crates/acos-art/src/launch.rs:1145`; stock 2.4 MB image library) really does
+  (`crates/raydo-art/src/launch.rs:1145`; stock 2.4 MB image library) really does
   `MessageQueue.enqueueMessage -> nativeWake` (eventfd write) and the host
   `display_events` clock really does deliver the vsync event that
   `Choreographer` registered on the same looper.
@@ -5425,13 +5425,13 @@ so a non-clickable listener runs.
   already present (e.g. from the previous step) never satisfied the wait: the
   step polled for its whole deadline (measured 4069 ms) and only then passed —
   exactly the "the effect arrived late" shape. Fixed in
-  `crates/acos-verify/src/executor.rs` (the wait now uses the same slice as the
+  `crates/raydo-verify/src/executor.rs` (the wait now uses the same slice as the
   assertion); regression test
   `assert_log_wait_judges_the_same_scope_as_the_assertion` fails before it
   (`25 fetches`, 2.06 s) and passes after (`3 fetches`, 0.00 s). The scenario's
   step 7 went 4069 ms → 1 ms.
-- **Trade-offs / regressions:** none; `cargo test -p acos-vm -p acos-verify`
-  green (35 test binaries), `-p acos-art` green (166 + suites).
+- **Trade-offs / regressions:** none; `cargo test -p raydo-vm -p raydo-verify`
+  green (35 test binaries), `-p raydo-art` green (166 + suites).
 - **Open:** the *modules*-branch reports (a callback on a guest binder thread,
   a WebView frame decoded in another process) were not reproduced here — this
   branch has neither the network module nor the WebView module, so a binder-thread
@@ -5440,15 +5440,15 @@ so a non-clickable listener runs.
   (and WV8); if it reproduces there, diff the module delivery thread against the
   plain-thread case before touching the guest runtime.
 
-## E15.1 / PARITY1 — per-step UI-tree parity harness (ACOS ART vs the phone) — MEASURED (harness + 5 scenarios; phone detached, recorded captures used)
+## E15.1 / PARITY1 — per-step UI-tree parity harness (Raydo ART vs the phone) — MEASURED (harness + 5 scenarios; phone detached, recorded captures used)
 
 - **Date / commit:** 2026-11-18, branch `parity1` (base `modules` = `4499fced4`).
-- **Question / goal:** v0.5.0 needs a harness that runs **the same ACOS scenario**
-  on ACOS ART and on the moto g35 and diffs the UI trees after every step
+- **Question / goal:** v0.5.0 needs a harness that runs **the same Raydo scenario**
+  on Raydo ART and on the moto g35 and diffs the UI trees after every step
   (matches / list of differences per step), with an expected-difference allowlist.
-- **Method:** `tools/parity/run-parity.sh <scenario>` in three phases: ACOS
+- **Method:** `tools/parity/run-parity.sh <scenario>` in three phases: Raydo
   `verify --engine art` under `run-exclusive.sh` + `guarded.sh` (private
-  `ACOS_RUNTIME_DIR`/`ACOS_SESSION_SOCKET`/`ACOS_VIEW_TEST_DIR`); the phone replay
+  `RAYDO_RUNTIME_DIR`/`RAYDO_SESSION_SOCKET`/`RAYDO_VIEW_TEST_DIR`); the phone replay
   via `tools/phone/replay_scenario.py` under the phone flock with a new
   `--tree-dir` per-step tree dump and `--no-device-settings` (wake with
   `KEYCODE_WAKEUP`, no `settings put`); then `tools/parity/diff_trees.py`.
@@ -5466,19 +5466,19 @@ so a non-clickable listener runs.
   250/250 allowlisted, **0 findings**; refapp-backstack 24/25, refapp-lesson 27/29,
   refapp-home 13/14 (labels+target coverage), 101–108 findings each, dominated by
   the accessibility-name placement and the phone's AnkiDroid state.
-- **Finding:** (1) ACOS exposes RN accessible names under a different attribute
+- **Finding:** (1) Raydo exposes RN accessible names under a different attribute
   than the phone — and for the WaniKani token field exposes `content-desc
   "Personal access token"` that the phone does not expose at all, so
-  `refapp-backstack` steps 13/15 pass only on ACOS: an ACOS **false pass**;
-  (2) after `rotate` to landscape, ACOS's `visible_bounds` is clipped to the
+  `refapp-backstack` steps 13/15 pass only on Raydo: an Raydo **false pass**;
+  (2) after `rotate` to landscape, Raydo's `visible_bounds` is clipped to the
   pre-rotation display width (1080 instead of 2400) on 8 nodes, 3 steps — an
-  ACOS tree/evidence bug; (3) the phone's AnkiDroid install state (no permission)
-  makes the Anki card differ from ACOS's "not installed" — environment, not a
+  Raydo tree/evidence bug; (3) the phone's AnkiDroid install state (no permission)
+  makes the Anki card differ from Raydo's "not installed" — environment, not a
   defect; (4) `settle: fast` onboarding steps are timing, not evidence.
-- **Fidelity / evidence:** ACOS = art-reference; phone = physical-device
+- **Fidelity / evidence:** Raydo = art-reference; phone = physical-device
   (recorded tier). Reports: `results/handoff/PARITY1/` (`report.md`/`report.json`
   per scenario, `FINDINGS.md`, `runs.json`); docs `docs/PARITY.md`.
-- **Regression / false pass:** the two ACOS defects above are the false-pass
+- **Regression / false pass:** the two Raydo defects above are the false-pass
   risk; the harness refuses an empty pass (a missing phone is exit 3, a
   one-sided capture is `status: skipped`, and a phone replay failure excludes
   the affected steps from findings).
@@ -5487,15 +5487,15 @@ so a non-clickable listener runs.
   attached (the live path is implemented but was only smoke-tested before the
   device detached).
 
-## EMUBENCH — can ACOS beat the stock Android emulator on every tracked metric? — MEASURED (better on 10 of 11 comparable rows; warm launch is a tie, flagged)
+## EMUBENCH — can Raydo beat the stock Android emulator on every tracked metric? — MEASURED (better on 10 of 11 comparable rows; warm launch is a tie, flagged)
 
 - **Date / commit:** 2026-11-18; branch `emubench` from `modules` (4cfc3ca8) +
   this commit. Owner direction 2026-11-18 §2 (the emulator is a tracked
   baseline); ADR-0015 relaxed for this benchmark only (N=1/2/4, ≤2048 MiB guest
   each, under the 90 % RAM ceiling, always shut down).
 - **Question / goal:** measure the stock emulator with the SAME apps, screen and
-  metric definitions ACOS uses, so every release gate can compare against it and
-  flag any metric where ACOS is worse.
+  metric definitions Raydo uses, so every release gate can compare against it and
+  flag any metric where Raydo is worse.
 - **Method:** `tools/art-runtime/emubench/run-emubench.sh` drives four exclusive
   phases (`n1-cold`, `n1-warm`, `n2`, `n4`) through
   `run-exclusive.sh --exclusive` + `tools/guard/guarded.sh --mem 24G`; the harness
@@ -5509,7 +5509,7 @@ so a non-clickable listener runs.
   pixel-identity gate is invalid here (P6's within-session gate is unaffected).
 - **Inputs:** `fixtures/build/apps/counter.apk`,
   `form-validation.apk`; AVDs `emb-1…4` (API 34 google_apis x86_64, 2048 MiB,
-  4 vCPU, `swiftshader_indirect`, 1080×2400 @ 420 dpi); ACOS side = the
+  4 vCPU, `swiftshader_indirect`, 1080×2400 @ 420 dpi); Raydo side = the
   RELGATE2 v0.3.0 RC (`ea1bf366`, 2026-11-16) gate numbers + §12 W52 M11.
 - **Result:** every row ≥5 reps (cold 5 boots, warm 5, tap/tree/shot 10, reset 5,
   snapshot 5, N phases 5 reps × 3 tasks/instance). Emulator medians: cold boot
@@ -5517,13 +5517,13 @@ so a non-clickable listener runs.
   286 ms; tap → settled 1931 ms (counter) / 1946 ms (form); UI tree 1928 ms;
   screenshot 527 ms; reset 531 ms; instance PSS 3578 MiB / anon+shmem 3532 MiB;
   idle CPU 13.1 % of one core; throughput N=1/N=2/N=4 in the merged JSON.
-  ACOS is better on 10 of the 11 comparable metrics, by 1.7× (reset) to 62×
-  (memory); **warm launch is a tie** (ACOS 289 ms vs emulator 286 ms, within the
+  Raydo is better on 10 of the 11 comparable metrics, by 1.7× (reset) to 62×
+  (memory); **warm launch is a tie** (Raydo 289 ms vs emulator 286 ms, within the
   5 % noise floor) and is flagged, not claimed.
 - **Finding:** the emulator's cost is structural — one emulator per session
-  (3.5 GiB, 13 % of a core idle) versus ACOS's 57 MiB core and 0.4 %; and every
+  (3.5 GiB, 13 % of a core idle) versus Raydo's 57 MiB core and 0.4 %; and every
   observation route (`uiautomator dump` ≈ 1.9 s, `screencap` ≈ 0.2–0.5 s) is
-  paid per call. ACOS's remaining weak row is warm launch, where its strict
+  paid per call. Raydo's remaining weak row is warm launch, where its strict
   settle costs the same as the emulator's launcher-frame change; its fast path
   (143 ms) is already 2× better.
 - **Fidelity / evidence:** measured on the real stock emulator;
@@ -5534,7 +5534,7 @@ so a non-clickable listener runs.
   checks pass). No emulator left running (driver postflight + independent `ps`).
   Host usage peaked at 33.6 % (limit 85 %); the RAM guard was never tripped.
 - **Conclusion / next:** the baseline is now a release-gate input
-  (`emu_gate.py`, 0 metrics worse). Smallest next action: measure ACOS warm
+  (`emu_gate.py`, 0 metrics worse). Smallest next action: measure Raydo warm
   launch at the same 5-rep resolution in the next gate and, if it stays a tie,
   decide whether the strict-settle definition (which the emulator row does not
   pay) or the launch path itself is the thing to change.
@@ -5542,10 +5542,10 @@ so a non-clickable listener runs.
 ## E15.2 / PARITYFIX — F1 (RN accessible names) and F2 (rotation clip) from the PARITY1 findings — F2 FIXED, F1 = INVALID PHONE EVIDENCE (live phone re-run still open; phone detached)
 
 - **Date / commit:** 2026-11-18, branch `parityfix` (`parity1` fcb03e46 + `modules` 380d5b84).
-- **Question / goal:** PARITY1 reported (F1) an ACOS false pass - `content_desc "Personal access token"` on an RN token field that the phone's tree does not carry (refapp-backstack 13/15, refapp-lesson 19/20/23) - and (F2) `visible_bounds` clipped to the pre-rotation display after `rotate`. Find the one place each comes from and fix it.
+- **Question / goal:** PARITY1 reported (F1) an Raydo false pass - `content_desc "Personal access token"` on an RN token field that the phone's tree does not carry (refapp-backstack 13/15, refapp-lesson 19/20/23) - and (F2) `visible_bounds` clipped to the pre-rotation display after `rotate`. Find the one place each comes from and fix it.
 - **Method:** read the tree builder (`LaunchMain.appendViewJson`), the RN 0.81.4 sources (`BaseViewManager`, `ReactAccessibilityDelegate`) and the AOSP TextView/View accessibility code; measured the recorded phone captures; fixture + scenario + negative twin; before/after runs of the rotation scenario; regenerated the five parity reports.
 - **Result F2:** `displayBounds()` cached the first `DisplayMetrics` for the process; it now reads the live session display (`PANEL_W`x`PANEL_H`). `tools/tests/test-tree-display-clip.py --need-landscape` on `rot1-rotate`: 3/7 trees consistent before (trees 5/6/8, 8 nodes each, DecorView visible `[0,0,1080,1080]`), 7/7 after; counter parity report 24 -> 0 unexpected.
-- **Result F1:** ACOS already publishes `AccessibilityNodeInfo.getText/getHintText/getContentDescription` of each node (real framework + real RN delegate); the phone "evidence" was the 2026-11-14 recorded observations made with the pre-TREE1 agent-device mapping (every name filed as content-desc; **0 `text` nodes in all 18 recorded RefApp steps-sets**), so the "phone has no `Personal access token`" claim measured the mapping bug TREE1 fixed the same afternoon. The harness now carries `attribute_fidelity` (`a11y_source` recorded by `replay_scenario.py`); name-placement differences against an unverified capture are `attribute_placement_unverified`, not ACOS bugs and not passes. New fixture `a11y-names-probe` (+ `scenarios/a11y-names.yaml`, `scenarios/negative/a11y-names-wrong.yaml`, `tools/tests/test-a11y-names-tree.py`) pins the 7 RN-shaped nodes to AccessibilityNodeInfo semantics (7/7; negative fails `ELEMENT_NOT_FOUND`).
-- **Fidelity / evidence:** ACOS = art-reference; phone = recorded captures only (adb empty). `results/handoff/PARITYFIX/` (`FINDINGS.md`, reports, before/after, rotate regression); 34 harness checks (the 11 new ones error against the PARITY1 comparator); `cargo test`: acos-cli bin 208, acos-art w31_tree_evidence 3, scenario parsers 10 + 40.
+- **Result F1:** Raydo already publishes `AccessibilityNodeInfo.getText/getHintText/getContentDescription` of each node (real framework + real RN delegate); the phone "evidence" was the 2026-11-14 recorded observations made with the pre-TREE1 agent-device mapping (every name filed as content-desc; **0 `text` nodes in all 18 recorded RefApp steps-sets**), so the "phone has no `Personal access token`" claim measured the mapping bug TREE1 fixed the same afternoon. The harness now carries `attribute_fidelity` (`a11y_source` recorded by `replay_scenario.py`); name-placement differences against an unverified capture are `attribute_placement_unverified`, not Raydo bugs and not passes. New fixture `a11y-names-probe` (+ `scenarios/a11y-names.yaml`, `scenarios/negative/a11y-names-wrong.yaml`, `tools/tests/test-a11y-names-tree.py`) pins the 7 RN-shaped nodes to AccessibilityNodeInfo semantics (7/7; negative fails `ELEMENT_NOT_FOUND`).
+- **Fidelity / evidence:** Raydo = art-reference; phone = recorded captures only (adb empty). `results/handoff/PARITYFIX/` (`FINDINGS.md`, reports, before/after, rotate regression); 34 harness checks (the 11 new ones error against the PARITY1 comparator); `cargo test`: raydo-cli bin 208, raydo-art w31_tree_evidence 3, scenario parsers 10 + 40.
 - **Regression / false pass:** all scenarios with a `rotate` step re-run on ART with unchanged verdicts, the rotation/counter negatives still fail at their own step; refapp-backstack 25/25, refapp-lesson 29/29, counter 24/24, form-validation 28/28 on ART. No assertion edited or weakened. Unproven, stated: `attribute_placement_unverified` is not "verified equal"; TREE1 §6's two live placements (`Open 猫`, `Analytics`) are unexplained and open.
 - **Conclusion / next:** with the phone attached run `tools/parity/run-parity.sh scenarios/refapp-backstack.yaml --phone-source live` (then lesson, home): the report becomes `verified` and any real name-placement difference reappears as a finding.

@@ -31,7 +31,7 @@ steps:
       patterns:
         - '^storage marker absent path=/storage/emulated/0/Android/data/dev\.acos\.fixtures\.compatcalls/files/logs/latest\.log exists=false$'
         - '^storage ext_write ok path=/storage/emulated/0/Android/data/dev\.acos\.fixtures\.compatcalls/files/logs/latest\.log bytes=16 read_ok=true$'
-        - '^storage internal ok mkdirs=true prior=absent path=/data/app-data/dev\.acos\.fixtures\.compatcalls/files/logs/latest\.log bytes=16 read_ok=true$'
+        - '^storage internal ok mkdirs=true prior=absent path=/data/user/0/dev\.acos\.fixtures\.compatcalls/files/logs/latest\.log bytes=16 read_ok=true$'
         - '^storage view_scope ok entries=-1 expected=dev\.acos\.fixtures\.compatcalls names= path=/storage/emulated/0/Android/data$'
         - '^storage deny_parent ok errno=[0-9]+ path=/storage/emulated/0/Android/data/parent-escape\.tmp$'
         - '^storage deny_sibling ok read_errno=[0-9]+ write_errno=[0-9]+ path=/storage/emulated/0/Android/data/dev\.acos\.fixtures\.compatcalls\.sibling$'

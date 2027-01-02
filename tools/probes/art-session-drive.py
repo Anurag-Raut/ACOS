@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Drive one `acos-art session` over its unix socket and check a counter flow.
+"""Drive one `raydo-art session` over its unix socket and check a counter flow.
 
 The session serves one JSON reply line per request line; this script is the
 caller side only (no guest code runs here), so it needs no process guard.

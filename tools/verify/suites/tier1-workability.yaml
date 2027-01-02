@@ -1,5 +1,5 @@
 version: 1
-schema: acos.workability-suite.v1
+schema: raydo.workability-suite.v1
 name: tier1-workability
 description: >-
   Curated real-ART workability suite: 18 positive pillar scenarios and 18

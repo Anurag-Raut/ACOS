@@ -15,11 +15,11 @@
 #                                 [--host-gate-wait 600] [--analyze-warm DIR]
 #
 # MODES
-#   cold (default)  the original one-shot rows: `acos verify --engine art` once per
+#   cold (default)  the original one-shot rows: `raydo verify --engine art` once per
 #                   task. M1/M2/M4/M6/M7 cannot be measured here (cold process) and
 #                   are reported NOT_MEASURED / NOT_COMPARABLE.
-#   warm (W57)      M1, M2, M5, M6 and M7 on a HELD `acos serve` ART session, the
-#                   same state legacy measured: one `acos serve` daemon per rep,
+#   warm (W57)      M1, M2, M5, M6 and M7 on a HELD `raydo serve` ART session, the
+#                   same state legacy measured: one `raydo serve` daemon per rep,
 #                   cgroup anon+shmem (job + guest cgroups) 60 s after the first
 #                   frame, warm screenshot/tree/reset requests over the real
 #                   socket (`tools/art-runtime/d2_warm.py`, which imports
@@ -44,11 +44,11 @@
 #   * Per rep, host loadavg/MemAvailable are recorded; a sample whose host gate
 #     failed (loadavg1 > 4 or MemAvailable < 30 GiB) is marked contaminated and
 #     the row can never PASS (benchlib spread gate + contamination reason).
-#   * No metric is estimated. A row that needs a warm/held ART session ACOS does
+#   * No metric is estimated. A row that needs a warm/held ART session Raydo does
 #     not have (60 s settle, warm worker start, session reset) is NOT_MEASURED
 #     with the reason spelled out.
 #
-# Metric states: `cold-process` = no ACOS process alive, page cache warm;
+# Metric states: `cold-process` = no Raydo process alive, page cache warm;
 # `cold` = the legacy cold state category; `warm` = a session/pool already up.
 # Metric types are stated per row; a type/state mismatch is NOT_COMPARABLE
 # (never a win). See BENCHMARKS.md section 11 and tools/bench/benchlib.py.
@@ -56,13 +56,13 @@
 # Host disk (W48; on 2026-11-11/12 this script filled the disk and kept 36 GB of
 # per-rep artifacts):
 #   * PREFLIGHT: before the build and again before the first ART run, the free
-#     space on the output filesystem must be >= ACOS_BENCH_MIN_FREE_GB (default
+#     space on the output filesystem must be >= RAYDO_BENCH_MIN_FREE_GB (default
 #     40). Too little space exits 6 with a `HOST_DISK_FULL:` message; a run that
 #     cannot write its artifacts must not start.
 #   * PRUNING: after each rep's row is recorded, that rep's bulky artifacts
 #     (frames/, tree/, logs/, live frames, PNGs) are deleted. verdict.json,
 #     resources.json, steps/, repro.*, summary.json, run.json and stdout stay.
-#     ACOS_BENCH_KEEP_ARTIFACTS=1 disables the pruning.
+#     RAYDO_BENCH_KEEP_ARTIFACTS=1 disables the pruning.
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -145,7 +145,7 @@ fi
 # The disk filled to 100% during the 11-12 benchmark window and a run with no
 # space left produces misleading verdicts. Free space is a host condition: check
 # it before anything is written and refuse clearly (never a silent partial run).
-ACOS_BENCH_MIN_FREE_GB="${ACOS_BENCH_MIN_FREE_GB:-40}"
+RAYDO_BENCH_MIN_FREE_GB="${RAYDO_BENCH_MIN_FREE_GB:-40}"
 disk_preflight() {
     local avail
     avail="$(df -Pk "$OUT" 2>/dev/null | awk 'NR==2 {printf "%d", $4/1048576}')"
@@ -153,13 +153,13 @@ disk_preflight() {
         echo "bench-d2: warning: free space on $OUT is unreadable; continuing" >&2
         return 0
     fi
-    if [ "$avail" -lt "$ACOS_BENCH_MIN_FREE_GB" ]; then
+    if [ "$avail" -lt "$RAYDO_BENCH_MIN_FREE_GB" ]; then
         echo "HOST_DISK_FULL: bench-d2 refuses to run: ${avail} GiB free on the filesystem holding" >&2
-        echo "  $OUT, below ACOS_BENCH_MIN_FREE_GB=${ACOS_BENCH_MIN_FREE_GB} GiB." >&2
-        echo "  Free space (or lower ACOS_BENCH_MIN_FREE_GB deliberately) and retry." >&2
+        echo "  $OUT, below RAYDO_BENCH_MIN_FREE_GB=${RAYDO_BENCH_MIN_FREE_GB} GiB." >&2
+        echo "  Free space (or lower RAYDO_BENCH_MIN_FREE_GB deliberately) and retry." >&2
         return 1
     fi
-    echo "bench-d2: disk preflight ok: ${avail} GiB free on $OUT (>= ${ACOS_BENCH_MIN_FREE_GB} GiB)" >&2
+    echo "bench-d2: disk preflight ok: ${avail} GiB free on $OUT (>= ${RAYDO_BENCH_MIN_FREE_GB} GiB)" >&2
 }
 disk_preflight || exit 6
 
@@ -174,20 +174,20 @@ if [ -z "$BIN_DIR" ]; then
     if [ "$NO_BUILD" -eq 0 ]; then
         echo "bench-d2: building release into $TARGET_DIR (guarded)" >&2
         if ! CARGO_TARGET_DIR="$TARGET_DIR" "$ROOT/tools/guard/guarded.sh" --mem 12G --time 900 -- \
-                cargo build --release -p acos-cli -p acos-art >"$OUT/build.log" 2>&1; then
+                cargo build --release -p raydo-cli -p raydo-art >"$OUT/build.log" 2>&1; then
             echo "bench-d2: release build failed; see $OUT/build.log" >&2
             exit 3
         fi
     fi
 fi
-ACOS="$BIN_DIR/acos"
-ACOS_ART="$BIN_DIR/acos-art"
-for b in "$ACOS" "$ACOS_ART"; do
+Raydo="$BIN_DIR/raydo"
+RAYDO_ART="$BIN_DIR/raydo-art"
+for b in "$Raydo" "$RAYDO_ART"; do
     [ -x "$b" ] || { echo "bench-d2: $b missing (build it or pass --target-dir/--bin-dir)" >&2; exit 3; }
 done
 
 # ---- RELEASE ONLY: refuse debug/unknown before any ART guest starts ----
-if ! python3 -I - "$ROOT" "$ACOS" "$ACOS_ART" <<'PY'
+if ! python3 -I - "$ROOT" "$Raydo" "$RAYDO_ART" <<'PY'
 import json
 import sys
 sys.path.insert(0, sys.argv[1] + "/tools/bench")
@@ -230,8 +230,8 @@ fi
 disk_preflight || exit 6
 echo "bench-d2: mode=$MODE samples=$SAMPLES mem-reps=$MEM_REPS cohorts='$COHORTS' suite=$SUITE_MAX" >&2
 
-# ---- warm mode (W57): M1/M2/M5/M6/M7 on a held `acos serve` ART session ----
-# The cold driver below measures one-shot `acos verify` runs, which cannot reach a
+# ---- warm mode (W57): M1/M2/M5/M6/M7 on a held `raydo serve` ART session ----
+# The cold driver below measures one-shot `raydo verify` runs, which cannot reach a
 # 60 s settle or a warm request. Warm mode instead runs the W57 harness
 # (tools/art-runtime/d2_warm.py) once per rep inside its own
 # run-exclusive.sh + guarded.sh acquisition, so the host-wide ART lock is never
@@ -240,7 +240,7 @@ if [ "$MODE" = "warm" ]; then
     WARM_DRIVER="$ROOT/tools/art-runtime/d2_warm.py"
     WARM_OUT="$OUT/warm"
     mkdir -p "$WARM_OUT"
-    WARM_TASK="${ACOS_BENCH_TASK:-W57}"
+    WARM_TASK="${RAYDO_BENCH_TASK:-W57}"
     echo "bench-d2: warm mode: reps=$WARM_REPS settle=${WARM_SETTLE}s samples=$WARM_SAMPLES resets=$WARM_RESETS" >&2
     echo "bench-d2: warm reps -> $WARM_OUT (one run-exclusive.sh acquisition per rep)" >&2
 
@@ -274,7 +274,7 @@ PY
         echo "bench-d2: warm rep N=$n rep=$rep (UTC $(date -u +%FT%TZ))" >&2
         "$ROOT/tools/art-runtime/run-exclusive.sh" --task "$WARM_TASK" -- \
             "$ROOT/tools/guard/guarded.sh" --mem 16G --time 1500 -- \
-            python3 -I "$WARM_DRIVER" --acos "$ACOS" --phase mem --n "$n" --rep "$rep" \
+            python3 -I "$WARM_DRIVER" --raydo "$Raydo" --phase mem --n "$n" --rep "$rep" \
                 --outdir "$WARM_OUT" --settle "$WARM_SETTLE" \
                 --samples "$WARM_SAMPLES" --resets "$WARM_RESETS" "$@"
         return $?
@@ -313,7 +313,7 @@ import sys
 import threading
 import time
 
-ROOT, OUT, ACOS, ACOS_ART = sys.argv[1:5]
+ROOT, OUT, Raydo, RAYDO_ART = sys.argv[1:5]
 SAMPLES = int(sys.argv[5]); MEM_REPS = int(sys.argv[6])
 COHORTS = [int(x) for x in sys.argv[7].split()]
 SUITE_MAX = int(sys.argv[8]); QUICK = sys.argv[9] == "1"
@@ -337,7 +337,7 @@ ALLOWED = {"PASS", "TIE", "FAIL", "NOISY", "NOT_COMPARABLE", "NOT_MEASURED",
 # 36 GB of frames/tree/logs survived the 11-12 window and filled the disk. The
 # evidence that makes a row checkable (verdict.json, resources.json, steps/,
 # repro.*) stays; the pixels and dumps go as soon as the sample is parsed.
-KEEP_ARTIFACTS = os.environ.get("ACOS_BENCH_KEEP_ARTIFACTS", "0") == "1"
+KEEP_ARTIFACTS = os.environ.get("RAYDO_BENCH_KEEP_ARTIFACTS", "0") == "1"
 BULKY_DIRS = {"frames", "tree", "logs", "art-frames", "live-frames",
               "screenshots", "session", "session-root"}
 # These two are tiny and are the *record* of the run: session-exit.json carries
@@ -384,7 +384,7 @@ def prune_artifacts(path, tag):
     (session-exit.json, live-session.json) and the host record (run.json,
     stdout.raw). Deleted: every frames/, tree/, logs/ directory, the live frame
     buffers and every PNG, at any depth (cohort reps nest their per-session
-    artifacts dirs). ACOS_BENCH_KEEP_ARTIFACTS=1 disables this.
+    artifacts dirs). RAYDO_BENCH_KEEP_ARTIFACTS=1 disables this.
     """
     if KEEP_ARTIFACTS or not os.path.isdir(path):
         return
@@ -404,7 +404,7 @@ def prune_artifacts(path, tag):
     freed = before - dir_bytes(path)
     print("bench-d2: pruned %s: %.1f MiB freed (frames/tree/logs/live frames/PNGs "
           "removed; verdict/resources/steps/repro/session-exit kept; "
-          "ACOS_BENCH_KEEP_ARTIFACTS=1 disables)" % (tag, freed / MiB), file=sys.stderr)
+          "RAYDO_BENCH_KEEP_ARTIFACTS=1 disables)" % (tag, freed / MiB), file=sys.stderr)
 
 
 def utc():
@@ -427,9 +427,9 @@ def art_run(cmd, tag):
     adir = os.path.join(ARTI, tag)
     os.makedirs(adir, exist_ok=True)
     before = host_now()
-    task = os.environ.get("ACOS_BENCH_TASK", "W33")
+    task = os.environ.get("RAYDO_BENCH_TASK", "W33")
     argv = [RUNEX, "--task", task, "--", GUARD, "--mem", "8G", "--time", "900", "--"] + cmd
-    env = dict(os.environ, ACOS_BENCH_PROFILE="release")
+    env = dict(os.environ, RAYDO_BENCH_PROFILE="release")
     t0 = time.time()
     try:
         p = subprocess.run(argv, cwd=ROOT, env=env, capture_output=True, text=True,
@@ -452,7 +452,7 @@ def art_run(cmd, tag):
 
 def verify_sample(tag):
     adir = os.path.join(ARTI, tag, "verify")
-    rec, out = art_run([ACOS, "verify", "--scenario", SCEN, "--apk", APK,
+    rec, out = art_run([Raydo, "verify", "--scenario", SCEN, "--apk", APK,
                         "--engine", "art", "--artifacts", adir, "--json"], tag)
     sample = {"tag": tag, "run": rec, "parse_ok": False}
     try:
@@ -510,7 +510,7 @@ def verify_sample(tag):
 CHILD_SRC = r'''
 import json, os, subprocess, sys, threading, time
 cfg = json.load(open(sys.argv[1]))
-ROOT, ACOS, APK, SCEN, N, OUT = (cfg["root"], cfg["acos"], cfg["apk"],
+ROOT, Raydo, APK, SCEN, N, OUT = (cfg["root"], cfg["raydo"], cfg["apk"],
                                  cfg["scenario"], int(cfg["n"]), cfg["adir"])
 sys.path.insert(0, os.path.join(ROOT, "tools", "bench"))
 import benchlib
@@ -575,7 +575,7 @@ for i in range(N):
     adir = os.path.join(OUT, "s%d" % i)
     os.makedirs(adir, exist_ok=True)
     fh = open(os.path.join(adir, "stdout.json"), "w")
-    p = subprocess.Popen([ACOS, "verify", "--scenario", SCEN, "--apk", APK,
+    p = subprocess.Popen([Raydo, "verify", "--scenario", SCEN, "--apk", APK,
                           "--engine", "art", "--artifacts", adir, "--json"],
                          cwd=ROOT, stdin=subprocess.DEVNULL, stdout=fh,
                          stderr=open(os.path.join(adir, "stderr.txt"), "w"),
@@ -654,7 +654,7 @@ def cohort_rep(n, rep):
     cfgp = os.path.join(adir, "cfg.json")
     resp = os.path.join(adir, "result.json")
     with open(cfgp, "w") as f:
-        json.dump({"root": ROOT, "acos": ACOS, "apk": APK, "scenario": SCEN,
+        json.dump({"root": ROOT, "raydo": Raydo, "apk": APK, "scenario": SCEN,
                    "n": n, "adir": adir, "result_path": resp}, f)
     rec, _ = art_run([sys.executable, "-I", CHILD, cfgp], "cohort-N%d-rep%d" % (n, rep))
     try:
@@ -691,11 +691,11 @@ def legacy_stats(value, n=3, spread=None):
             "spread_known": spread is not None}
 
 
-def decide(acos_stats, legacy_value, *, mtype, legacy_type=None, state,
+def decide(raydo_stats, legacy_value, *, mtype, legacy_type=None, state,
            legacy_state=None, legacy_n=3, legacy_spread=None, contaminated=0,
            extra_reasons=(), lower_is_better=True):
     b = legacy_stats(legacy_value, legacy_n, legacy_spread)
-    v = benchlib.verdict(acos_stats, b, metric_type=mtype,
+    v = benchlib.verdict(raydo_stats, b, metric_type=mtype,
                          legacy_type=(legacy_type if legacy_type is not None else mtype),
                          state=state, legacy_state=legacy_state,
                          min_samples=3, lower_is_better=lower_is_better)
@@ -714,11 +714,11 @@ def decide(acos_stats, legacy_value, *, mtype, legacy_type=None, state,
 
 
 def row(mid, name, unit, mtype, state, legacy_value, legacy_unit, legacy_type,
-        legacy_state, verdict, acos_value, stats, detail, n=0, extra=None,
+        legacy_state, verdict, raydo_value, stats, detail, n=0, extra=None,
         legacy_source="-", legacy_n=3, legacy_spread=None, contaminated=0):
     r = {
         "id": mid, "metric": name, "unit": unit,
-        "acos": {"value": acos_value, "metric_type": benchlib.canonical_metric_type(mtype),
+        "raydo": {"value": raydo_value, "metric_type": benchlib.canonical_metric_type(mtype),
                  "state": state, "n": n, "stats": stats, "detail": detail},
         "legacy": {"value": legacy_value, "unit": legacy_unit,
                    "metric_type": benchlib.canonical_metric_type(legacy_type),
@@ -733,7 +733,7 @@ def row(mid, name, unit, mtype, state, legacy_value, legacy_unit, legacy_type,
         "reasons": verdict["reasons"],
         "contaminated_samples": contaminated,
     }
-    st = (r["acos"].get("stats") or {})
+    st = (r["raydo"].get("stats") or {})
     if st.get("spread") is not None and st["spread"] > benchlib.MAX_SPREAD:
         r["noisy"] = True
         msg = ("measured spread %.1f%% > 15%%: this row is noisy and cannot PASS"
@@ -751,14 +751,14 @@ def row(mid, name, unit, mtype, state, legacy_value, legacy_unit, legacy_type,
 def main():
     started = utc()
     if KEEP_ARTIFACTS:
-        print("bench-d2: ACOS_BENCH_KEEP_ARTIFACTS=1: per-rep frames/tree/logs are kept "
+        print("bench-d2: RAYDO_BENCH_KEEP_ARTIFACTS=1: per-rep frames/tree/logs are kept "
               "(disk use grows with every rep)", file=sys.stderr)
     prov = benchlib.provenance(
-        ROOT, [ACOS, ACOS_ART], profile="release", engine="art",
+        ROOT, [Raydo, RAYDO_ART], profile="release", engine="art",
         gate=benchlib.host_gate(ROOT, check_lock=False),
         extra={"method": "ADVISOR item 1 / BENCHMARKS.md section 11; one ART run per "
                          "run-exclusive.sh acquisition"})
-    run = {"schema": "acos-bench-d2/1", "utc": started, "utc_finished": None,
+    run = {"schema": "raydo-bench-d2/1", "utc": started, "utc_finished": None,
            "profile": "release", "verdict_eligible": prov.get("verdict_eligible"),
            "smoke": bool(QUICK), "settings": {"samples": SAMPLES, "mem_reps": MEM_REPS,
                                               "cohorts": COHORTS, "suite_max": SUITE_MAX,
@@ -770,7 +770,7 @@ def main():
            "provenance": prov, "rows": [], "samples": {"latency": [], "cohorts": {},
                                                       "suite": []}}
 
-    # ---- M3/M5/M7/M8 latency: one `acos verify --engine art` per acquisition --
+    # ---- M3/M5/M7/M8 latency: one `raydo verify --engine art` per acquisition --
     lat = []
     for i in range(SAMPLES):
         s = verify_sample("lat-%03d" % i)
@@ -797,7 +797,7 @@ def main():
         decide(None, 206.0, mtype="CGROUP_ANON_SHMEM", state="warm", legacy_state="warm",
                extra_reasons=("NOT MEASURED: needs a held ART session that stays alive 60 s "
                               "after first frame to settle cgroup memory.stat anon+shmem; "
-                              "`acos verify --engine art` exits after its assertion and this "
+                              "`raydo verify --engine art` exits after its assertion and this "
                               "build has no held-session ART path (BENCHMARKS.md 11.7). Not "
                               "estimated.",)),
         None, None, "no held ART session; 60 s settle unreachable on the verify path", 0,
@@ -818,14 +818,14 @@ def main():
         3620.0, "ms", "WALL_MS", "cold",
         decide(m3st, 3620.0, mtype="WALL_MS", state="cold", legacy_state="cold",
                legacy_n=20, contaminated=contaminated,
-               extra_reasons=("ACOS state is cold-process (no ACOS process alive, page cache "
+               extra_reasons=("Raydo state is cold-process (no Raydo process alive, page cache "
                               "warm), the same cold category as legacy. First frame = cumulative "
                               "step ms through the first step with frame_seq>=1 plus the measured "
                               "engine-timer overhead (resources.wall_ms - sum(step durations)); "
                               "host exec/lock/guard startup is excluded. The scenario's count=0 "
                               "assertion binds correctness at that frame.",)),
         m3st["p50"] if m3st else None, m3st,
-        "acos verify --engine art: engine timer start -> first fresh frame (cold process, one "
+        "raydo verify --engine art: engine timer start -> first fresh frame (cold process, one "
         "rep per lock acquisition); legacy = v12 cold core->first shot", m3st["n"],
         legacy_source="BENCHMARKS.md 3 (legacy v12 cold core->first shot 3.620 s)"))
     rows.append(row(
@@ -833,7 +833,7 @@ def main():
         1297.0, "ms", "WALL_MS", "warm",
         decide(None, 1297.0, mtype="WALL_MS", state="warm", legacy_state="warm",
                extra_reasons=("NOT MEASURED: requires a pre-booted warm ART guest pool "
-                              "(ADVISOR item 7); `acos verify --engine art` boots a fresh guest "
+                              "(ADVISOR item 7); `raydo verify --engine art` boots a fresh guest "
                               "per task (ArtSession::start), so no warm create exists to time. "
                               "Not estimated.",)),
         None, None, "no warm ART guest pool in this build", 0,
@@ -867,10 +867,10 @@ def main():
         "WALL_MS", "warm",
         decide(tst, 538.0, mtype="WALL_MS", state="cold-process", legacy_state="warm",
                contaminated=contaminated,
-               extra_reasons=("ACOS value is the first assert_text observation on the live tree "
+               extra_reasons=("Raydo value is the first assert_text observation on the live tree "
                               "inside a cold-process verify session. Legacy one-shot text tree "
                               "538-768 ms is warm; the legacy persistent route is 4.1 ms. A "
-                              "state mismatch is NOT_COMPARABLE; ACOS has no warm held-session "
+                              "state mismatch is NOT_COMPARABLE; Raydo has no warm held-session "
                               "tree row yet.",)),
         tst["p50"] if tst else None, tst,
         "first assert_text (live tree read) per verify run", tst["n"],
@@ -966,7 +966,7 @@ def main():
         m2st, 78.7, mtype="CGROUP_ANON_SHMEM", state="cold-process",
         legacy_state="warm",
         contaminated=sum(1 for r in coh.get(5, []) if r.get("contaminated")),
-        extra_reasons=("ACOS value is cgroup memory.stat anon+shmem at process exit, "
+        extra_reasons=("Raydo value is cgroup memory.stat anon+shmem at process exit, "
                        "NOT settled 60 s after first frame; legacy 78.7 MiB is warm/60 s. "
                        "Same type name, different state/settle => NOT_COMPARABLE "
                        "(benchlib.compare_memory rule).",))
@@ -996,7 +996,7 @@ def main():
                                             if m2_marginal_cg is not None else None),
                "per_session_cgroup_peak_n1_mib": stat_of(n1_peak) if n1_peak else None,
                "per_session_cgroup_peak_n5_mib": stat_of(n5_peak) if n5_peak else None,
-               "cohort_shape": "one ART run per rep: N concurrent `acos verify` in one "
+               "cohort_shape": "one ART run per rep: N concurrent `raydo verify` in one "
                                "run-exclusive acquisition; guest cgroup sampled every 100 ms"})
 
     n10_peak = raw_vals(10, "cgroup_peak_mib")
@@ -1014,7 +1014,7 @@ def main():
                contaminated=sum(1 for r in coh.get(10, []) + coh.get(20, [])
                                 if r.get("contaminated")),
                extra_reasons=("NOT MEASURED as a D2 row: legacy M9 is a scorecard (N=5 plus 10 "
-                              "virtual displays), not a scalar of this type; ACOS correctness "
+                              "virtual displays), not a scalar of this type; Raydo correctness "
                               "here is N=10 %d/%d and N=20 %d/%d passes, but independent state "
                               "with a distinct count k per session is not implemented, and the "
                               "legacy-comparable workset column does not exist. %s cgroup peak "
@@ -1045,7 +1045,7 @@ def main():
         scen = os.path.join(ROOT, "scenarios/suite", t["good"]["scenario"])
         apk = os.path.join(ROOT, t["apk"])
         adir = os.path.join(ARTI, "suite-%s" % t["id"])
-        rec, out = art_run([ACOS, "verify", "--scenario", scen, "--apk", apk,
+        rec, out = art_run([Raydo, "verify", "--scenario", scen, "--apk", apk,
                             "--engine", "art", "--artifacts", adir, "--json"],
                            "suite-%s" % t["id"])
         passed, wall_ms, status = False, None, None
@@ -1074,7 +1074,7 @@ def main():
         decide(sst, 19000.0, mtype="WALL_MS", state="cold-process", legacy_state="warm",
                legacy_n=20,
                contaminated=sum(1 for s in suite if s["run"]["contaminated"]),
-               extra_reasons=("NOT COMPARABLE on scope/state: ACOS value is `acos verify "
+               extra_reasons=("NOT COMPARABLE on scope/state: Raydo value is `raydo verify "
                               "--engine art` on prebuilt fixture APKs (no build/install stage) "
                               "inside a cold process; legacy ~19 s is the U2 dev loop build->"
                               "install->launch->assert->evidence->reset->cleanup (install-bound, "
@@ -1153,7 +1153,7 @@ def validate(run):
     if prov.get("profile") != "release" or prov.get("verdict_eligible") is not True:
         errs.append("provenance is not release/verdict_eligible")
     for r in run.get("rows", []):
-        for key in ("id", "metric", "unit", "acos", "legacy", "comparable",
+        for key in ("id", "metric", "unit", "raydo", "legacy", "comparable",
                     "verdict", "reasons", "contaminated_samples"):
             if key not in r:
                 errs.append("%s.%s missing" % (r.get("id"), key))
@@ -1161,7 +1161,7 @@ def validate(run):
             errs.append("%s verdict %r not allowed" % (r.get("id"), r.get("verdict")))
         if not isinstance(r.get("reasons"), list) or not r["reasons"]:
             errs.append("%s has no verdict reason" % r.get("id"))
-        a = r.get("acos") or {}
+        a = r.get("raydo") or {}
         if a.get("value") is not None and a.get("stats") is None:
             errs.append("%s has a value but no stats" % r.get("id"))
         st = a.get("stats")
@@ -1194,11 +1194,11 @@ def render(run):
                "(lock never held across reps). %d latency samples, %d memory reps per cohort."
                % (run["profile"], run["settings"]["samples"], run["settings"]["mem_reps"]))
     out.append("")
-    out.append("| # | Metric | ACOS-ART value | n | 95% CI (p50) | spread | state / type "
+    out.append("| # | Metric | Raydo-ART value | n | 95% CI (p50) | spread | state / type "
                "| Legacy ACVM | Legacy type / state | Same type+state | Verdict | Reason |")
     out.append("|---|---|---|---|---|---|---|---|---|---|---|---|")
     for r in run["rows"]:
-        a = r["acos"]; st = a.get("stats") or {}
+        a = r["raydo"]; st = a.get("stats") or {}
         val = a.get("value")
         if val is None:
             val_s = "not measured"
@@ -1307,5 +1307,5 @@ if __name__ == "__main__":
     sys.exit(main())
 PY
 
-exec python3 -I "$OUT/driver.py" "$ROOT" "$OUT" "$ACOS" "$ACOS_ART" \
+exec python3 -I "$OUT/driver.py" "$ROOT" "$OUT" "$Raydo" "$RAYDO_ART" \
     "$SAMPLES" "$MEM_REPS" "$COHORTS" "$SUITE_MAX" "$QUICK"

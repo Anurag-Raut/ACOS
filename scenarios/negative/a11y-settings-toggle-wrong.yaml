@@ -1,0 +1,39 @@
+version: 1
+name: negative-a11y-settings-toggle-wrong
+description: >-
+  With the settings module off the accessibility settings intent is refused;
+  claiming the Accessibility screen opened must fail.
+app: fixtures/build/apps/settings-probe.apk
+engine: art
+fallback: forbid
+api_level: 34
+isolation: process
+display:
+  mode: offscreen
+  width: 1080
+  height: 2400
+  density_dpi: 420
+services:
+  - id: system.settings
+    profile: off
+expectation: fail
+expect_error: {code: ELEMENT_NOT_FOUND}
+budgets:
+  memory_mib: 1024
+  wall_ms: 120000
+steps:
+  - launch:
+      activity: dev.acos.fixtures.settingsprobe/.MainActivity
+      clear_state: true
+
+  - wait_for:
+      selector: {id: btn_accessibility}
+      timeout_ms: 20000
+
+  - tap:
+      selector: {id: btn_accessibility}
+
+  - assert_text:
+      selector: {id: settings_title}
+      text: {exact: "Accessibility"}
+      timeout_ms: 10000
