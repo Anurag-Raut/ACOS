@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 #
-# Differential runner for the ACOS DEX interpreter corpus.
+# Differential runner for the Raydo DEX interpreter corpus.
 #
 # For every fixtures/build/dexprogs/<name>/classes.dex program this script runs
-# `acos run-dex` (release build) and compares stdout byte-for-byte and the exit
+# `raydo run-dex` (release build) and compares stdout byte-for-byte and the exit
 # code against fixtures/expected/dexprogs/<name>.{stdout,exit} (jvm-reference).
 #
 # Usage:
 #   tools/verify/diff-dexprogs.sh [--gc-stress] [--corelib bootstrap|real] [--expected jvm|art]
 #
-# --gc-stress sets ACOS_GC_STRESS=1 (a collection before every allocation,
+# --gc-stress sets RAYDO_GC_STRESS=1 (a collection before every allocation,
 # proving GC roots are exact).
 # --corelib selects the class provider. With --corelib real the authoritative
 # expectation is fixtures/expected-art/dexprogs (real ART); bootstrap compares
@@ -20,8 +20,8 @@
 set -uo pipefail
 
 # Fixture-dependent tests must fail, not silently SKIP, when run under CI
-# (HONESTY_AUDIT.md #11). Develop locally with ACOS_REQUIRE_FIXTURES= to opt out.
-export ACOS_REQUIRE_FIXTURES="${ACOS_REQUIRE_FIXTURES:-1}"
+# (HONESTY_AUDIT.md #11). Develop locally with RAYDO_REQUIRE_FIXTURES= to opt out.
+export RAYDO_REQUIRE_FIXTURES="${RAYDO_REQUIRE_FIXTURES:-1}"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 MODE="normal"
@@ -46,7 +46,7 @@ case "$EXPECTED_KIND" in
     *) echo "diff-dexprogs: unknown --expected $EXPECTED_KIND" >&2; exit 2 ;;
 esac
 
-# Resolve the acos binary. Honour an explicit ACOS_BIN override first, then
+# Resolve the raydo binary. Honour an explicit RAYDO_BIN override first, then
 # CARGO_TARGET_DIR (the harness builds into a non-default target dir), and
 # fall back to the workspace `target/release`. A relative CARGO_TARGET_DIR is
 # resolved against the repository root, matching cargo's own behaviour when the
@@ -59,10 +59,10 @@ if [ -n "${CARGO_TARGET_DIR:-}" ]; then
 else
     TARGET_ROOT="$ROOT/target"
 fi
-if [ -n "${ACOS_BIN:-}" ]; then
-    BIN="$ACOS_BIN"
+if [ -n "${RAYDO_BIN:-}" ]; then
+    BIN="$RAYDO_BIN"
 else
-    BIN="$TARGET_ROOT/release/acos"
+    BIN="$TARGET_ROOT/release/raydo"
 fi
 FIX="$ROOT/fixtures/build/dexprogs"
 OUTDIR="$ROOT/results/vm"
@@ -73,9 +73,9 @@ if [ ! -d "$FIX" ]; then
     exit 2
 fi
 if [ ! -x "$BIN" ]; then
-    echo "diff-dexprogs: building acos (release) -> $BIN..." >&2
+    echo "diff-dexprogs: building raydo (release) -> $BIN..." >&2
     (cd "$ROOT" && "$ROOT/tools/guard/guarded.sh" --mem 6G --time 1200 -- \
-        cargo build --release -p acos-cli) || exit 2
+        cargo build --release -p raydo-cli) || exit 2
 fi
 
 # Scratch is kept under the target dir and removed on exit (ADR-0018).
@@ -92,7 +92,7 @@ for dir in "$FIX"/*/; do
     exp_stdout="$EXPECTED/$name.stdout"
     exp_exit="$(cat "$EXPECTED/$name.exit" 2>/dev/null || echo 0)"
     if [ "$STRESS" = "1" ]; then
-        ACOS_GC_STRESS=1 "$ROOT/tools/guard/guarded.sh" --mem 2G --time 60 -- \
+        RAYDO_GC_STRESS=1 "$ROOT/tools/guard/guarded.sh" --mem 2G --time 60 -- \
             "$BIN" run-dex "$dir/classes.dex" --main Main \
             --corelib "$CORELIB" --json >"$TMP/$name.json" 2>"$TMP/$name.err"
     else

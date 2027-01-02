@@ -2,8 +2,8 @@
 # Delegate a container-local cgroup subtree to the host user and exec the command.
 set -euo pipefail
 
-UID_NUM="${ACOS_ISO_UID:-1000}"
-GID_NUM="${ACOS_ISO_GID:-984}"
+UID_NUM="${RAYDO_ISO_UID:-1000}"
+GID_NUM="${RAYDO_ISO_GID:-984}"
 CGROUP_ROOT=/sys/fs/cgroup
 BASE="$CGROUP_ROOT/bench"
 
@@ -27,11 +27,11 @@ chown "$UID_NUM:$GID_NUM" "$RUNTIME_DIR"
 chmod 700 "$RUNTIME_DIR"
 
 export XDG_RUNTIME_DIR="$RUNTIME_DIR"
-export PATH="/opt/acos-iso/bin:$PATH"
-export ACOS_CGROUP_ROOT="$CGROUP_ROOT"
-export ACOS_CGROUP_BASE="$BASE"
-export ACOS_METRICS_ISOLATION=container
+export PATH="/opt/raydo-iso/bin:$PATH"
+export RAYDO_CGROUP_ROOT="$CGROUP_ROOT"
+export RAYDO_CGROUP_BASE="$BASE"
+export RAYDO_METRICS_ISOLATION=container
 export HOME="${HOME:?set HOME to the Host home}"
-export ACOS_FONT_DIR="${ACOS_FONT_DIR:?set ACOS_FONT_DIR, see run.sh}"
+export RAYDO_FONT_DIR="${RAYDO_FONT_DIR:?set RAYDO_FONT_DIR, see run.sh}"
 
 exec setpriv --reuid="$UID_NUM" --regid="$GID_NUM" --clear-groups -- "$@"

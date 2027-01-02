@@ -51,7 +51,7 @@ last_err="$SCRATCH/last.err"
 run_oc() { # run_oc <repo> [args...]
     local repo="$1"
     shift
-    ( cd "$repo" && ACOS_REPO_ROOT="$repo" "$TOOL" "$@" ) >"$last_out" 2>"$last_err"
+    ( cd "$repo" && RAYDO_REPO_ROOT="$repo" "$TOOL" "$@" ) >"$last_out" 2>"$last_err"
 }
 has() { grep -q -- "$2" "$1"; }
 has_line() { grep -qx -- "$2" "$1"; }

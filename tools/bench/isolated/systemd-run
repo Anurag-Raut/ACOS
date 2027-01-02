@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Minimal systemd-run --user --scope emulator for the isolated metrics container.
 
-Only the scope creation ACOS uses is supported. It creates a real cgroup v2
-scope under $ACOS_CGROUP_BASE (a delegated parent inside the container), applies
+Only the scope creation Raydo uses is supported. It creates a real cgroup v2
+scope under $RAYDO_CGROUP_BASE (a delegated parent inside the container), applies
 the requested memory/PID/OOM limits, moves the command into that scope, and
 waits for it. Unknown flags or properties fail closed.
 """
@@ -12,7 +12,7 @@ import sys
 import time
 from pathlib import Path
 
-BASE = Path(os.environ.get("ACOS_CGROUP_BASE", "/sys/fs/cgroup/bench"))
+BASE = Path(os.environ.get("RAYDO_CGROUP_BASE", "/sys/fs/cgroup/bench"))
 SIZES = {"K": 1024, "M": 1024 ** 2, "G": 1024 ** 3, "T": 1024 ** 4}
 
 

@@ -3,7 +3,7 @@ package com.android.webview.chromium;
 // WV2: the session-socket stand-in.
 //
 // WIRE.md §0: ACOS creates one Unix stream socket per session and bind-mounts
-// it into the guest at `/run/acos/webview.sock`; the guest connects once, sends
+// it into the guest at `/run/raydo/webview.sock`; the guest connects once, sends
 // `hello`, and keeps the connection for the session's life. The guest never
 // sees a DevTools port, a target id or a Chromium pid.
 //
@@ -39,9 +39,9 @@ final class AcosSessionSocket {
             return new Closing(transport, socket);
         } catch (IOException e) {
             Log.e(WebViewChromiumFactoryProvider.TAG,
-                    "ACOS WebView engine unavailable: " + path + ": " + e);
+                    "Raydo WebView engine unavailable: " + path + ": " + e);
             throw new IllegalStateException(
-                    "ACOS WebView engine unavailable (ENGINE_UNAVAILABLE): "
+                    "Raydo WebView engine unavailable (ENGINE_UNAVAILABLE): "
                             + path + ": " + e.getMessage(), e);
         }
     }

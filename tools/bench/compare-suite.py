@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare frozen ACOS task runs. Exit 0 for an M11 win, 1 for a loss, 2 otherwise."""
+"""Compare frozen Raydo task runs. Exit 0 for an M11 win, 1 for a loss, 2 otherwise."""
 import argparse
 import json
 import math
@@ -14,8 +14,8 @@ def compare(base, candidate):
     ):
         return {**result, "reason": "different or unfrozen workloads"}
 
-    if base["schema"] != "acos-suite/2":
-        raise ValueError("expected acos-suite/2")
+    if base["schema"] != "raydo-suite/2":
+        raise ValueError("expected raydo-suite/2")
     before, after = [{t["id"]: t for t in run["tasks"] if t["status"] != "UNSUPPORTED"}
                      for run in (base, candidate)]
     if not before or before.keys() != after.keys():

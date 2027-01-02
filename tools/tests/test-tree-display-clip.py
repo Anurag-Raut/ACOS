@@ -4,7 +4,7 @@ captured on, including after a rotation.
 
     tools/tests/test-tree-display-clip.py <verify artifact dir> [--need-landscape]
 
-The directory is the output of `acos verify scenarios/rot1-rotate.yaml --engine
+The directory is the output of `raydo verify scenarios/rot1-rotate.yaml --engine
 art`. For each `tree/*.json`:
 
   * the display is the application window's bounds in that very tree (not the
@@ -44,7 +44,7 @@ def main(argv):
     for path in trees:
         doc = json.load(open(path, encoding="utf-8"))
         display = pn.tree_display(doc)
-        nodes = pn.acos_nodes(doc)
+        nodes = pn.raydo_nodes(doc)
         issues = pn.tree_inconsistencies([pn.with_dp(dict(n), 420) for n in nodes],
                                          display)
         if display and display[2] - display[0] > display[3] - display[1]:
@@ -54,7 +54,7 @@ def main(argv):
         name = os.path.basename(path)
         if issues:
             bad += 1
-            first = issues[0]["acos"]
+            first = issues[0]["raydo"]
             print(f"FAIL {name}: display {display}, {len(issues)} nodes, e.g. "
                   f"{first['bounds_px']} visible {first['visible_bounds_px']} "
                   f"want {first['expected_visible_bounds_px']}")

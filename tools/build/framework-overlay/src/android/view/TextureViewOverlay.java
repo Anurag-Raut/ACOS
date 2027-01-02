@@ -12,7 +12,7 @@ import java.util.WeakHashMap;
 
 /**
  * Draws a {@link TextureView} on a software window canvas. The stock class makes
- * its {@link SurfaceTexture} and draws only with a RenderThread, which an ACOS
+ * its {@link SurfaceTexture} and draws only with a RenderThread, which an Raydo
  * window never has. This class does the same steps with a CPU copy of the newest
  * buffer: create the texture, tell the listener, take the buffer, draw it.
  *

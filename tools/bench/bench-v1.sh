@@ -1,45 +1,45 @@
 #!/usr/bin/env bash
 #
-# bench-v1.sh -- ACOS V1 benchmark: one command -> the ACOS-vs-legacy table.
+# bench-v1.sh -- Raydo V1 benchmark: one command -> the Raydo-vs-legacy table.
 #
 #   tools/bench/bench-v1.sh                       # release build, 5 rounds, writes results/bench/v1-<date>.json
 #   tools/bench/bench-v1.sh --rounds 3
-#   ACOS_BIN=.cache/target-w100a/release/acos tools/bench/bench-v1.sh
+#   RAYDO_BIN=.cache/target-w100a/release/raydo tools/bench/bench-v1.sh
 #
 # What it measures (all at the same HEAD, one host window):
 #   * cold process -> Vm ready, framework boot -> attachApplication, bindApplication
-#   * launch before/after the ACOS framework snapshot (Vm::restore)
+#   * launch before/after the Raydo framework snapshot (Vm::restore)
 #   * SessionPool create / reset / throughput / marginal memory
 #   * fixed idle memory (Vm-only and booted framework)
 #   * per-session incremental + marginal memory (fresh process per N)
 #   * interpreter microbenchmarks (VM counters)
 #   * Bench* throughput vs `java -Xint` (5 interleaved rounds, min + median)
 #   * hello-views renderer first frame / warm frame / PNG encode (fresh screenshot)
-#   * `acos observe --tree`, `acos frame-diff`, `acos inspect`
+#   * `raydo observe --tree`, `raydo frame-diff`, `raydo inspect`
 #   * MCP tools/call round trip vs the bare CLI
-#   * `acos serve` daemon round-trip reuse vs a fresh connection
+#   * `raydo serve` daemon round-trip reuse vs a fresh connection
 #
 # Method rules (BENCHMARKS.md §2): metric type and cold/warm are labelled; no
 # fixed sleep is inside a timed path; memory types are never summed; the host
 # load is recorded and noisy rows are flagged (spread > 15 % of the median).
 # Fidelity is `native-runtime`; nothing here is ART-verified, and no legacy
-# value is an ACOS result.
+# value is an Raydo result.
 #
 # Env:
-#   ACOS_BIN   default: <root>/target/release/acos (build it first)
-#   ACOS_MCP_BIN, VMBENCH_BIN, RENDER_BIN   optional prebuilt helpers
-#   ACOS_BENCH_ROUNDS   default 5 (interleaved rounds)
+#   RAYDO_BIN   default: <root>/target/release/raydo (build it first)
+#   RAYDO_MCP_BIN, VMBENCH_BIN, RENDER_BIN   optional prebuilt helpers
+#   RAYDO_BENCH_ROUNDS   default 5 (interleaved rounds)
 #
 # Host safety: every command is bounded by a wall timeout; the memory-heavy
-# children are the same ones `tools/bench/bench-acos.sh` runs under tools/guard/guarded.sh.
+# children are the same ones `tools/bench/bench-raydo.sh` runs under tools/guard/guarded.sh.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-ROUNDS="${ACOS_BENCH_ROUNDS:-5}"
+ROUNDS="${RAYDO_BENCH_ROUNDS:-5}"
 STAMP="$(date +%Y-%m-%d-%H%M%S)"
-OUT="${ACOS_BENCH_OUT:-$ROOT/results/bench/v1-$STAMP.json}"
-ACOS="${ACOS_BIN:-$ROOT/target/release/acos}"
-MCP="${ACOS_MCP_BIN:-$(dirname "$ACOS")/acos-mcp}"
+OUT="${RAYDO_BENCH_OUT:-$ROOT/results/bench/v1-$STAMP.json}"
+Raydo="${RAYDO_BIN:-$ROOT/target/release/raydo}"
+MCP="${RAYDO_MCP_BIN:-$(dirname "$Raydo")/raydo-mcp}"
 VMBENCH="${VMBENCH_BIN:-$ROOT/target/release/examples/vmbench}"
 RENDER="${RENDER_BIN:-$ROOT/target/release/examples/bench_render}"
 
@@ -47,33 +47,33 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --rounds) ROUNDS="$2"; shift 2 ;;
         --out) OUT="$2"; shift 2 ;;
-        --acos) ACOS="$2"; shift 2 ;;
+        --raydo) Raydo="$2"; shift 2 ;;
         -h|--help) sed -n '2,30p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "bench-v1: unknown option $1" >&2; exit 2 ;;
     esac
 done
 
-for f in "$ACOS" "$MCP" "$VMBENCH" "$RENDER"; do
+for f in "$Raydo" "$MCP" "$VMBENCH" "$RENDER"; do
     if [ ! -x "$f" ]; then
         echo "bench-v1: missing executable $f" >&2
-        echo "bench-v1: build with: cargo build --release -p acos-cli -p acos-mcp \\" >&2
-        echo "bench-v1:   -p acos-vm --example vmbench -p acos-render --example bench_render" >&2
+        echo "bench-v1: build with: cargo build --release -p raydo-cli -p raydo-mcp \\" >&2
+        echo "bench-v1:   -p raydo-vm --example vmbench -p raydo-render --example bench_render" >&2
         exit 2
     fi
 done
 
 mkdir -p "$(dirname "$OUT")"
 
-python3 - "$ROOT" "$ACOS" "$MCP" "$VMBENCH" "$RENDER" "$ROUNDS" "$OUT" <<'PY'
+python3 - "$ROOT" "$Raydo" "$MCP" "$VMBENCH" "$RENDER" "$ROUNDS" "$OUT" <<'PY'
 import datetime, json, os, re, shutil, socket, statistics, subprocess, sys, tempfile, time
 
-ROOT, ACOS, MCP, VMBENCH, RENDER, ROUNDS, OUT = sys.argv[1:8]
+ROOT, Raydo, MCP, VMBENCH, RENDER, ROUNDS, OUT = sys.argv[1:8]
 ROUNDS = int(ROUNDS)
 TMP = os.path.join(ROOT, "target", "tmp", "bench-v1")
 shutil.rmtree(TMP, ignore_errors=True)
 os.makedirs(TMP, exist_ok=True)
 ENV = dict(os.environ)
-ENV["ACOS_REQUIRE_FIXTURES"] = "1"
+ENV["RAYDO_REQUIRE_FIXTURES"] = "1"
 
 def run(cmd, timeout=900, env=None):
     return subprocess.run(cmd, check=False, stdout=subprocess.PIPE,
@@ -101,7 +101,7 @@ def stats(xs):
 
 def bench(metric, extra=None, runs=None, timeout=900):
     runs = runs or ROUNDS
-    cmd = [ACOS, "bench", metric, "--runs", str(runs), "--warmup", "1", "--json"]
+    cmd = [Raydo, "bench", metric, "--runs", str(runs), "--warmup", "1", "--json"]
     if extra:
         cmd += extra
     p = run(cmd, timeout=timeout)
@@ -123,7 +123,7 @@ host = {
     "mem_total_kib": int(re.search(r"MemTotal:\s+(\d+)", open("/proc/meminfo").read()).group(1)),
     "mem_available_kib": int(re.search(r"MemAvailable:\s+(\d+)", open("/proc/meminfo").read()).group(1)),
     "commit": run(["git", "-C", ROOT, "rev-parse", "HEAD"]).stdout.decode().strip(),
-    "acos_bin": ACOS,
+    "raydo_bin": Raydo,
     "profile": "release",
     "rounds": ROUNDS,
 }
@@ -207,7 +207,7 @@ programs = ["BenchArith", "BenchLoop", "BenchArray", "BenchFields", "BenchFib",
             "BenchGc", "BenchString", "BenchCollections"]
 vm_rows = {}
 for name in programs:
-    src = os.path.join(ROOT, "crates/acos-vm/benches/java", name + ".java")
+    src = os.path.join(ROOT, "crates/raydo-vm/benches/java", name + ".java")
     outdir = os.path.join(TMP, name)
     classes = os.path.join(outdir, "classes")
     dex = os.path.join(outdir, "classes.dex")
@@ -222,16 +222,16 @@ for name in programs:
         if p.returncode != 0:
             sys.stderr.write(f"bench-v1: d8 failed for {name}\n")
             continue
-    acos_ms, java_ms = [], []
+    raydo_ms, java_ms = [], []
     for _ in range(ROUNDS):
         dt, p = timed([VMBENCH, dex, name, "1"], timeout=300)
         if p.returncode == 0:
-            acos_ms.append(dt)
+            raydo_ms.append(dt)
         dt, p = timed([java, "-Xint", "-cp", classes, name], timeout=300)
         if p.returncode == 0:
             java_ms.append(dt)
-    if acos_ms and java_ms:
-        vm_rows[name] = {"acos": stats(acos_ms), "java_xint": stats(java_ms)}
+    if raydo_ms and java_ms:
+        vm_rows[name] = {"raydo": stats(raydo_ms), "java_xint": stats(java_ms)}
 
 # ---- 9. renderer first frame + fresh screenshot --------------------------
 render_path = os.path.join(TMP, "render.json")
@@ -264,24 +264,24 @@ def loop(cmd, n=ROUNDS, timeout=300, env=None):
         xs.append(dt)
     return stats(xs) if xs else None
 
-metrics["observe_tree_ms"] = loop([ACOS, "observe", "--tree", "--json"])
+metrics["observe_tree_ms"] = loop([Raydo, "observe", "--tree", "--json"])
 ref_png = os.path.join(ROOT, "fixtures/reference/hello-views/art-api34-x86_64/screenshot_initial.png")
 cand_png = os.path.join(ROOT, "results/render/hello-views.png")
 if os.path.exists(ref_png) and os.path.exists(cand_png):
-    metrics["frame_diff_ms"] = loop([ACOS, "frame-diff", ref_png, cand_png, "--json"])
-    p = run([ACOS, "frame-diff", ref_png, cand_png, "--json"])
+    metrics["frame_diff_ms"] = loop([Raydo, "frame-diff", ref_png, cand_png, "--json"])
+    p = run([Raydo, "frame-diff", ref_png, cand_png, "--json"])
     try:
         metrics["frame_diff_report"] = json.loads(p.stdout.decode()).get("result")
     except Exception:
         metrics["frame_diff_report"] = None
-metrics["apk_inspect_ms"] = loop([ACOS, "inspect", os.path.join(ROOT, "fixtures/build/apps/hello-views.apk"), "--json"])
+metrics["apk_inspect_ms"] = loop([Raydo, "inspect", os.path.join(ROOT, "fixtures/build/apps/hello-views.apk"), "--json"])
 
 # ---- 11. MCP round trip vs bare CLI --------------------------------------
-mcp_script = os.path.join(ROOT, "crates/acos-mcp/tests/bench-overhead.sh")
+mcp_script = os.path.join(ROOT, "crates/raydo-mcp/tests/bench-overhead.sh")
 mcp = {}
 if os.path.exists(mcp_script):
     p = run(["bash", mcp_script, str(max(ROUNDS, 10))], timeout=600,
-            env={**ENV, "ACOS_BIN": ACOS, "ACOS_MCP_BIN": MCP, "ACOS_ALLOWED_ROOTS": ROOT})
+            env={**ENV, "RAYDO_BIN": Raydo, "RAYDO_MCP_BIN": MCP, "RAYDO_ALLOWED_ROOTS": ROOT})
     for line in p.stdout.decode().splitlines():
         if "=" in line:
             k, v = line.split("=", 1)
@@ -291,7 +291,7 @@ if os.path.exists(mcp_script):
 # ---- 12. daemon session reuse -------------------------------------------
 daemon = {}
 sock_path = os.path.join(TMP, "session.sock")
-serve = subprocess.Popen([ACOS, "serve", "--socket", sock_path, "--idle-timeout", "120"],
+serve = subprocess.Popen([Raydo, "serve", "--socket", sock_path, "--idle-timeout", "120"],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=ENV)
 try:
     for _ in range(100):
@@ -326,11 +326,11 @@ try:
             c.close()
         daemon["reuse_ms"] = stats(reuse)
         daemon["fresh_conn_ms"] = stats(fresh)
-        # process-spawn path: `acos session list` through the running daemon
+        # process-spawn path: `raydo session list` through the running daemon
         spawn = []
         for _ in range(ROUNDS):
-            dt, p = timed([ACOS, "session", "list", "--json"], timeout=120,
-                          env={**ENV, "ACOS_SESSION_SOCKET": sock_path})
+            dt, p = timed([Raydo, "session", "list", "--json"], timeout=120,
+                          env={**ENV, "RAYDO_SESSION_SOCKET": sock_path})
             if p.returncode == 0:
                 spawn.append(dt)
         daemon["cli_process_ms"] = stats(spawn) if spawn else None
@@ -346,11 +346,11 @@ metrics["daemon"] = daemon
 # ---- 13. framework-bound capabilities at this HEAD -----------------------
 # These paths did not exist when §8 was written: a launched Activity reaching
 # first_frame (M3), a live View-tree dump (M7), a completed-frame retrieval
-# (M5) and an input action (M8). `ACOS_NO_BOOT_CACHE` is used for the
+# (M5) and an input action (M8). `RAYDO_NO_BOOT_CACHE` is used for the
 # observe/tap rows because the default boot-image *restore* path is broken at
 # this commit (see launch_default) — an open bug, never a hidden pass.
 counter = os.path.join(ROOT, "fixtures/build/apps/counter.apk")
-NOCACHE = {"ACOS_NO_BOOT_CACHE": "1"}
+NOCACHE = {"RAYDO_NO_BOOT_CACHE": "1"}
 
 def run_json(cmd, env_extra=None, timeout=300):
     e = dict(ENV)
@@ -367,14 +367,14 @@ def doc_of(p):
         return {}
 
 def launch_sample(env_extra=None):
-    dt, p = run_json([ACOS, "launch", counter, "--json"], env_extra)
+    dt, p = run_json([Raydo, "launch", counter, "--json"], env_extra)
     d = doc_of(p); r = d.get("result") or {}
     return {"outer_ms": round(dt, 2), "status": d.get("status"),
             "stage": r.get("reached_stage"), "wall_ms": r.get("wall_ms"),
             "peak_rss_mib": round((r.get("peak_rss_bytes") or 0) / 2**20, 1)}
 
 def cli_sample(args, env_extra=NOCACHE):
-    dt, p = run_json([ACOS] + args, env_extra)
+    dt, p = run_json([Raydo] + args, env_extra)
     d = doc_of(p); r = d.get("result") or {}
     return {"ms": round(dt, 2), "status": d.get("status"),
             "stage": r.get("stage_reached"), "accepted": r.get("accepted"),
@@ -395,8 +395,8 @@ try:
     os.remove(dsock)
 except OSError:
     pass
-denv = {**ENV, "ACOS_NO_BOOT_CACHE": "1", "ACOS_SESSION_SOCKET": dsock}
-dserve = subprocess.Popen([ACOS, "serve", "--socket", dsock, "--idle-timeout", "120"],
+denv = {**ENV, "RAYDO_NO_BOOT_CACHE": "1", "RAYDO_SESSION_SOCKET": dsock}
+dserve = subprocess.Popen([Raydo, "serve", "--socket", dsock, "--idle-timeout", "120"],
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=denv)
 dm = {}
 try:
@@ -405,14 +405,14 @@ try:
             break
         time.sleep(0.05)
     if os.path.exists(dsock):
-        senv = {"ACOS_NO_BOOT_CACHE": "1", "ACOS_SESSION_SOCKET": dsock}
-        dt, p = run_json([ACOS, "launch", counter, "--keep", "--json"], senv)
+        senv = {"RAYDO_NO_BOOT_CACHE": "1", "RAYDO_SESSION_SOCKET": dsock}
+        dt, p = run_json([Raydo, "launch", counter, "--keep", "--json"], senv)
         d = doc_of(p); r = d.get("result") or {}
         dm["launch"] = {"ms": round(dt, 2), "status": d.get("status"), "stage": r.get("reached_stage")}
         def sess(args):
             xs = []; last = {}
             for _ in range(max(ROUNDS, 5)):
-                dt, p = run_json([ACOS] + args + ["--session", "s_cli", "--json"], senv)
+                dt, p = run_json([Raydo] + args + ["--session", "s_cli", "--json"], senv)
                 xs.append(round(dt, 2)); last = doc_of(p)
             r = last.get("result") or {}
             return stats(xs), {"status": last.get("status"), "stage": r.get("stage_reached"),
@@ -458,7 +458,7 @@ def concurrent_observe(n, timeout=600):
     t0 = now_ms()
     for _ in range(n):
         procs.append(subprocess.Popen(
-            [ACOS, "observe", "--apk", counter, "--tree", "--json"],
+            [Raydo, "observe", "--apk", counter, "--tree", "--json"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENV))
     hwm = {p.pid: 0 for p in procs}
     pss = {p.pid: 0 for p in procs}
@@ -514,7 +514,7 @@ metrics["concurrent_sessions"] = conc
 
 # ---- 16. M10: scripted end-to-end verify on one live session --------------
 # launch -> tree -> screenshot -> tap -> tree -> screenshot -> frame-diff, all
-# through the CLI on the same kept daemon session. `acos verify` is not used
+# through the CLI on the same kept daemon session. `raydo verify` is not used
 # because it stops at the first UI step; this is the honest wall of the whole
 # loop plus the before/after frame diff that decides whether state changed.
 e2e = {}
@@ -523,7 +523,7 @@ try:
     os.remove(esock)
 except OSError:
     pass
-eserve = subprocess.Popen([ACOS, "serve", "--socket", esock, "--idle-timeout", "180"],
+eserve = subprocess.Popen([Raydo, "serve", "--socket", esock, "--idle-timeout", "180"],
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=ENV)
 try:
     for _ in range(100):
@@ -531,11 +531,11 @@ try:
             break
         time.sleep(0.05)
     if os.path.exists(esock):
-        eenv = {**ENV, "ACOS_SESSION_SOCKET": esock}
+        eenv = {**ENV, "RAYDO_SESSION_SOCKET": esock}
         e2e_t0 = now_ms()
 
         def step(args):
-            dt, p = run_json([ACOS] + args + ["--json"], eenv)
+            dt, p = run_json([Raydo] + args + ["--json"], eenv)
             d = doc_of(p); r = d.get("result") or {}
             return round(dt, 2), d, r
 
@@ -564,7 +564,7 @@ try:
         e2e["frame_hash_after"] = (r.get("frame") or {}).get("content_hash")
         e2e["frame_diff_ms"] = None
         if os.path.exists(a_png) and os.path.exists(b_png):
-            dt, p = run_json([ACOS, "frame-diff", a_png, b_png, "--json"], ENV)
+            dt, p = run_json([Raydo, "frame-diff", a_png, b_png, "--json"], ENV)
             d = doc_of(p)
             e2e["frame_diff_ms"] = round(dt, 2)
             e2e["frame_diff"] = d.get("result")
@@ -619,8 +619,8 @@ def med(k):
     return v
 
 rows = []
-def add(mid, name, acos_v, legacy_v, legacy_label, ratio, verdict, plan, note=""):
-    rows.append({"id": mid, "metric": name, "acos": acos_v, "legacy": legacy_v,
+def add(mid, name, raydo_v, legacy_v, legacy_label, ratio, verdict, plan, note=""):
+    rows.append({"id": mid, "metric": name, "raydo": raydo_v, "legacy": legacy_v,
                  "legacy_label": legacy_label, "ratio": ratio, "verdict": verdict,
                  "plan": plan, "note": note})
 
@@ -637,7 +637,7 @@ fw_def = fw.get("launch_default") or []
 nc = _ms_stats(fw_nc, "outer_ms")
 def_st = _ms_stats(fw_def, "outer_ms")
 # W160-A: the default warm path is the M3 probe. W148-A had to fall back to
-# ACOS_NO_BOOT_CACHE because the restore path was broken; W154-A made it reach
+# RAYDO_NO_BOOT_CACHE because the restore path was broken; W154-A made it reach
 # first_frame 10/10 and W160-A keeps that with source-recorded regions, so the
 # verdict now comes from the default launch (cache on), not the cold control.
 m3 = round(def_st["median"] / 1000.0, 4) if def_st else None
@@ -659,7 +659,7 @@ add("M1", LEGACY["M1"][0], idle, LEGACY["M1"][1], LEGACY["M1"][2],
     round(idle / LEGACY["M1"][1], 3) if idle else None,
     "PASS" if idle and idle <= LEGACY["M1"][1] else "FAIL",
     "Reduce booted core RSS; keep the BootCache/codecache sharing." if idle and idle > LEGACY["M1"][1] else "",
-    "ACOS booted framework anon+shmem vs legacy W1; same type, different engine state (disclosed in §3).")
+    "Raydo booted framework anon+shmem vs legacy W1; same type, different engine state (disclosed in §3).")
 add("M2", LEGACY["M2"][0], inc5, LEGACY["M2"][1], LEGACY["M2"][2],
     round(inc5 / LEGACY["M2"][1], 3) if inc5 else None,
     "PASS" if inc5 and inc5 <= LEGACY["M2"][1] else "FAIL",
@@ -670,7 +670,7 @@ add("M3", LEGACY["M3"][0], m3, LEGACY["M3"][1], LEGACY["M3"][2],
     round(m3 / LEGACY["M3"][1], 4) if m3 else None,
     "PASS" if (m3_ok and m3 and m3 <= LEGACY["M3"][1]) else ("FAIL" if m3 else "NOT_MEASURED"),
     "Score the launched frame against the ART reference (the warm path reaches first_frame; frame correctness is not yet ART-scored).",
-    f"Framework-bound `acos launch counter.apk` -> first_frame, DEFAULT path (boot cache on): {_ff(fw_def)}/{len(fw_def)} reached, p50 {_fmt_stats(def_st)} ms outer. Cold control (boot cache OFF): {_ff(fw_nc)}/{len(fw_nc)} reached, p50 {_fmt_stats(nc)} ms. RSS p50 {_fmt_stats(_ms_stats(fw_nc, 'peak_rss_mib'))} MiB. Launched frame correctness not ART-scored.")
+    f"Framework-bound `raydo launch counter.apk` -> first_frame, DEFAULT path (boot cache on): {_ff(fw_def)}/{len(fw_def)} reached, p50 {_fmt_stats(def_st)} ms outer. Cold control (boot cache OFF): {_ff(fw_nc)}/{len(fw_nc)} reached, p50 {_fmt_stats(nc)} ms. RSS p50 {_fmt_stats(_ms_stats(fw_nc, 'peak_rss_mib'))} MiB. Launched frame correctness not ART-scored.")
 pool_create = (pool.get("5") or {}).get("create_ms")
 wcf = metrics.get("worker_create_frame") or {}
 wcf_create = wcf.get("create") or {}
@@ -708,7 +708,7 @@ add("M7", LEGACY["M7"][0], tree_ms, LEGACY["M7"][1] * 1000.0, LEGACY["M7"][2],
     "PASS" if (tree_ms and tree_ms <= LEGACY["M7"][1] * 1000.0 and tree_info.get("status") == "pass")
             else ("FAIL" if tree_ms else "NOT_MEASURED"),
     "Keep the tree bridge; add text-equality checks against `ui_initial.xml` (currently only the shape is checked).",
-    f"Live View-tree dump from a kept daemon session (counter, stage={tree_info.get('stage')}); one dump with text nodes. Legacy one-shot 538-768 ms, structure 14-87 ms, persistent 4.1 ms; ACOS {tree_ms} ms. `observe --tree` without a session is still the not_ready path ({med('observe_tree_ms')} ms).")
+    f"Live View-tree dump from a kept daemon session (counter, stage={tree_info.get('stage')}); one dump with text nodes. Legacy one-shot 538-768 ms, structure 14-87 ms, persistent 4.1 ms; Raydo {tree_ms} ms. `observe --tree` without a session is still the not_ready path ({med('observe_tree_ms')} ms).")
 tap_ms = _fmt_stats(tap_stats)
 tap_changed = bool(tap_info.get("state_changed")) or any(
     r.get("state_changed") for r in (fw.get("tap_apk") or []))
@@ -718,7 +718,7 @@ add("M8", "Action-to-state latency", round(tap_ms / 1000.0, 6) if tap_ms else No
     None, "PASS" if (tap_ms and tap_changed) else "FAIL",
     "Keep the input path honest; the launched frame is not ART-scored." if tap_changed else
     "Land the tap: the input is acked but no state change is observed.",
-    f"`acos tap --text Increment` accepted={tap_info.get('accepted')} state_changed={tap_info.get('state_changed')} p50 {tap_ms} ms (tap -> applied state); the next tree dump in the M10 loop is {post_tree_ms} ms and the frame hash/frame-diff confirm the change. Legacy has no cleanly published action-to-state value, so this is a capability pass, not a D2 ratio.")
+    f"`raydo tap --text Increment` accepted={tap_info.get('accepted')} state_changed={tap_info.get('state_changed')} p50 {tap_ms} ms (tap -> applied state); the next tree dump in the M10 loop is {post_tree_ms} ms and the frame hash/frame-diff confirm the change. Legacy has no cleanly published action-to-state value, so this is a capability pass, not a D2 ratio.")
 conc = metrics.get("concurrent_sessions") or {}
 n20 = conc.get("20") or {}
 rss20 = (n20.get("rss_mib") or {}).get("p50")
@@ -746,10 +746,10 @@ add("M11", "Verified tasks / GiB-minute", m11.get("derived_bound") if m11_ok els
     "Run the T01-T12 suite with job-cgroup accounting; this is a single verified task, not yet the full suite." if m11_ok else "Run the T01-T12 suite with job-cgroup accounting.",
     f"verified_tasks={m11.get('verified_tasks')}; verified rate {m11.get('derived_bound')} tasks/GiB-min = 60 / (M10 wall seconds x M2 GiB per session) ({m11.get('basis')}). The M10 assert passed, so this is a measured rate for one verified task; it uses the in-process M2 per-session memory, not the separate-process M9 PSS.")
 add("L-launch", "Launch: cold process -> Vm ready", med("process_start"), None, "no legacy metric", None, "N/A",
-    "", "ACOS-native; no legacy baseline")
-add("L-boot", "Launch: framework boot -> attach", med("boot_attach"), None, "no legacy metric", None, "N/A", "", "ACOS-native")
+    "", "Raydo-native; no legacy baseline")
+add("L-boot", "Launch: framework boot -> attach", med("boot_attach"), None, "no legacy metric", None, "N/A", "", "Raydo-native")
 add("L-restore", "Launch: snapshot restore (Vm::restore)", med("launch_restore"), None, "no legacy metric", None, "N/A", "",
-    "ACOSSNAP; before arm = Vm::new + boot_app_process")
+    "RAYDOSNAP; before arm = Vm::new + boot_app_process")
 add("L-before", "Launch: before snapshot (Vm::new + boot)", med("launch_before"), None, "no legacy metric", None, "N/A", "", "")
 add("L-after", "Launch: after snapshot (restore + launch)", med("launch_after_total"), None, "no legacy metric", None, "N/A", "", "")
 add("P-create", "SessionPool create (N=5)", pool_create, None, "no legacy metric", None, "N/A", "", "Vm::restore per session")
@@ -766,13 +766,13 @@ add("X-daemon", "Daemon session reuse (ping)", (daemon.get("reuse_ms") or {}).ge
 
 vm_summary = {}
 for name, row in vm_rows.items():
-    a, j = row["acos"], row["java_xint"]
-    vm_summary[name] = {"acos_min": a["min"], "acos_median": a["median"],
+    a, j = row["raydo"], row["java_xint"]
+    vm_summary[name] = {"raydo_min": a["min"], "raydo_median": a["median"],
                         "java_min": j["min"], "java_median": j["median"],
-                        "acos_over_java": round(a["median"] / j["median"], 3) if j["median"] else None}
+                        "raydo_over_java": round(a["median"] / j["median"], 3) if j["median"] else None}
 
 doc = {
-    "schema": "acos-bench-v1/v1",
+    "schema": "raydo-bench-v1/v1",
     "commit": commit,
     "host": host,
     "fidelity": "native-runtime (not ART-verified)",
@@ -783,7 +783,7 @@ doc = {
         "memory_type": "anon+shmem (RssAnon+RssShmem) unless a row says PSS; never summed with PSS",
         "timed_paths": "no fixed sleeps; each command is wall-timed around process start->exit",
         "noise_flag": "spread_pct > 15 % of the median (other agents run concurrently)",
-        "guarded": "same child family as tools/bench/bench-acos.sh (tools/guard/guarded.sh bounds); this wrapper uses wall timeouts",
+        "guarded": "same child family as tools/bench/bench-raydo.sh (tools/guard/guarded.sh bounds); this wrapper uses wall timeouts",
     },
     "metrics": metrics,
     "rows": rows,
@@ -798,20 +798,20 @@ with open(OUT, "w") as f:
 print(f"\nACOS V1 benchmark  commit {commit[:12]}  rounds={ROUNDS}  profile=release")
 print(f"host: {host['loadavg']}  mem_available={host['mem_available_kib']//1024} MiB / {host['mem_total_kib']//1024} MiB")
 print(f"out:  {OUT}\n")
-print(f"{'#':<11} {'metric':<40} {'ACOS':>12} {'legacy':>12} {'ratio':>7}  verdict")
+print(f"{'#':<11} {'metric':<40} {'Raydo':>12} {'legacy':>12} {'ratio':>7}  verdict")
 print("-" * 100)
 for r in rows:
-    a = "—" if r["acos"] is None else (f"{r['acos']:.4g}" if isinstance(r["acos"], (int, float)) else str(r["acos"]))
+    a = "—" if r["raydo"] is None else (f"{r['raydo']:.4g}" if isinstance(r["raydo"], (int, float)) else str(r["raydo"]))
     l = "—" if r["legacy"] is None else (f"{r['legacy']:.4g}" if isinstance(r["legacy"], (int, float)) else str(r["legacy"]))
     ratio = "—" if r["ratio"] is None else f"{r['ratio']:.3f}"
     print(f"{r['id']:<11} {r['metric'][:40]:<40} {a:>12} {l:>12} {ratio:>7}  {r['verdict']}")
-print("\nVM throughput (median ms; ACOS / java -Xint):")
+print("\nVM throughput (median ms; Raydo / java -Xint):")
 for name, row in sorted(vm_summary.items()):
-    print(f"  {name:<20} acos={row['acos_median']:>10.2f}  java={row['java_median']:>10.2f}  x={row['acos_over_java']:>6.3f}")
+    print(f"  {name:<20} raydo={row['raydo_median']:>10.2f}  java={row['java_median']:>10.2f}  x={row['raydo_over_java']:>6.3f}")
 noisy = [k for k, v in metrics.items() if isinstance(v, dict) and (v.get("spread_pct") or 0) > 15]
 if noisy:
     print("\nnoisy rows (spread > 15%): " + ", ".join(noisy))
-print("\nnote: every row is renderer/runtime-measured here; no legacy value is an ACOS result.")
+print("\nnote: every row is renderer/runtime-measured here; no legacy value is an Raydo result.")
 PY
 
 echo

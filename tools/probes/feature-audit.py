@@ -20,7 +20,7 @@ Scans the ART dynamic-trace executed-method sets (console ``println``, app
 * ``sdk_gates.tsv``      — every ``Build.VERSION.*`` / ``SDK_INT`` comparison
                             along the path (field, branch op, constant).
 
-``REPORT.md`` summarises the counts, derives the exact values ACOS should
+``REPORT.md`` summarises the counts, derives the exact values Raydo should
 return from ``fixtures/reference/hello-views/art-api34-x86_64`` and lists what
 the references do *not* cover as GAPs, each with the exact ``adb`` command that
 would capture it (never executed here).
@@ -39,7 +39,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import acos_ambient as A  # noqa: E402
+import raydo_ambient as A  # noqa: E402
 
 ExecutedIndex = A.ExecutedIndex
 PHASE_ORDER = A.PHASE_ORDER
@@ -639,7 +639,7 @@ def report_markdown(summary, tables, reference_dir, boot_dir, props):
     ref_props = {}
     if cfg.get("build_fingerprint"):
         ref_props["ro.build.fingerprint"] = cfg["build_fingerprint"]
-    lines.append("## Exact values ACOS should return")
+    lines.append("## Exact values Raydo should return")
     lines.append("")
     lines.append("### Build / property identity")
     lines.append("")
@@ -728,13 +728,13 @@ def report_markdown(summary, tables, reference_dir, boot_dir, props):
             lines.append("* `%s` %s `%s`  _(%s)_" % (r["field"], r["site"], r["compared_value"], r["calling_method"]))
     else:
         lines.append("**No direct `SDK_INT` branch comparison executes on the hello-views path.**")
-        lines.append("The path instead reads these `Build.*` fields (value ACOS must serve):")
+        lines.append("The path instead reads these `Build.*` fields (value Raydo must serve):")
         lines.append("")
         for field, value in reads:
             lines.append("* `%s = %s`" % (field, value))
         lines.append("")
         lines.append("`Build.VERSION.RESOURCES_SDK_INT` is the effective `SDK_INT` used by")
-        lines.append("`ResourcesImpl.updateConfiguration`; ACOS still has to set")
+        lines.append("`ResourcesImpl.updateConfiguration`; Raydo still has to set")
         lines.append("`ro.build.version.sdk=34` because the zygote boot image hid the `SDK_INT`")
         lines.append("initialisation (see `sysprops.tsv`, `build_field=SDK_INT`).")
     lines.append("")
@@ -772,7 +772,7 @@ def report_markdown(summary, tables, reference_dir, boot_dir, props):
     lines.append("")
     lines.append("Generated feature-flag accessors read (%d): %s" % (len(ff), ", ".join("`%s`" % n for n in ff[:20]) or "none"))
     lines.append("")
-    lines.append("The reference capture has no `DeviceConfig`/flag dump; ACOS should serve the")
+    lines.append("The reference capture has no `DeviceConfig`/flag dump; Raydo should serve the")
     lines.append("AOSP defaults.  Capture the live values with:")
     lines.append("")
     lines.append("```bash")
@@ -792,7 +792,7 @@ def report_markdown(summary, tables, reference_dir, boot_dir, props):
     lines.append("")
     lines.append("Names requested by executed code (%d): %s" % (len(requested), ", ".join("`%s`" % n for n in requested) or "none"))
     lines.append("")
-    lines.append("`SystemServiceRegistry.<clinit>` registers %d names; ACOS must serve all of" % len(registered))
+    lines.append("`SystemServiceRegistry.<clinit>` registers %d names; Raydo must serve all of" % len(registered))
     lines.append("them (the registry runs on first `getSystemService`).  The reference")
     lines.append("capture has no `dumpsys` service list.  Capture with:")
     lines.append("")

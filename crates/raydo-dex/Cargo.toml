@@ -1,0 +1,22 @@
+[package]
+name = "raydo-dex"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Clean-room parser, instruction decoder, and structural verifier for Dalvik DEX files"
+
+[dependencies]
+thiserror.workspace = true
+# Derive-only serialization of the parsed id/string/type/method pools for the
+# on-disk boot cache. borsh is already in the workspace lock graph via raydo-vm.
+borsh = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+raydo-test-support = { path = "../raydo-test-support" }
+serde_json.workspace = true
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[[example]]
+name = "dexdump"
+path = "examples/dexdump.rs"

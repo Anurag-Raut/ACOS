@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# W46-A dogfood e2e: build nothing, run `acos launch` against the dogfood APKs
+# W46-A dogfood e2e: build nothing, run `raydo launch` against the dogfood APKs
 # and record exactly how far each launch gets, including every UNSUPPORTED_*
 # error found on the ladder.
 #
@@ -12,30 +12,30 @@
 #   tools/verify/e2e-dogfood.sh [name ...]        # default: all four dogfood apps
 #
 # Env:
-#   ACOS=/path/to/acos                     # override the binary
-#   ACOS_LAUNCH_TIMEOUT=300                # seconds (default 300)
+#   Raydo=/path/to/raydo                     # override the binary
+#   RAYDO_LAUNCH_TIMEOUT=300                # seconds (default 300)
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 OUT="$ROOT/results/dogfood/launch"
-TIMEOUT="${ACOS_LAUNCH_TIMEOUT:-300}"
+TIMEOUT="${RAYDO_LAUNCH_TIMEOUT:-300}"
 ALL_APPS=(sqlite-crud canvas-shapes service-provider two-activity list-scroll text-input dialog-menu todo-dogfood)
 
 die() { echo "e2e-dogfood: error: $*" >&2; exit 1; }
 
-# --- locate the acos binary ---------------------------------------------------
-if [ -z "${ACOS:-}" ]; then
+# --- locate the raydo binary ---------------------------------------------------
+if [ -z "${Raydo:-}" ]; then
     for cand in \
-        "$ROOT/.cache/target-w46a/release/acos" \
-        "$ROOT/.cache/target-w46a/debug/acos" \
-        "$ROOT/target/release/acos" \
-        "$ROOT/target/debug/acos"; do
-        if [ -x "$cand" ]; then ACOS="$cand"; break; fi
+        "$ROOT/.cache/target-w46a/release/raydo" \
+        "$ROOT/.cache/target-w46a/debug/raydo" \
+        "$ROOT/target/release/raydo" \
+        "$ROOT/target/debug/raydo"; do
+        if [ -x "$cand" ]; then Raydo="$cand"; break; fi
     done
 fi
-[ -n "${ACOS:-}" ] && [ -x "$ACOS" ] || die "no acos binary found; set ACOS=/path/to/acos"
-echo "e2e-dogfood: acos = $ACOS"
-"$ACOS" --version >/dev/null 2>&1 || true
+[ -n "${Raydo:-}" ] && [ -x "$Raydo" ] || die "no raydo binary found; set Raydo=/path/to/raydo"
+echo "e2e-dogfood: raydo = $Raydo"
+"$Raydo" --version >/dev/null 2>&1 || true
 
 mkdir -p "$OUT"
 
@@ -46,10 +46,10 @@ for app in "${APPS[@]}"; do
     apk="$ROOT/fixtures/build/apps/$app.apk"
     [ -f "$apk" ] || die "missing APK: $apk (run tools/build/build-dogfood-apps.sh $app)"
 
-    echo "e2e-dogfood: [$app] acos launch (timeout ${TIMEOUT}s)"
+    echo "e2e-dogfood: [$app] raydo launch (timeout ${TIMEOUT}s)"
     # A non-zero exit is expected while the runtime is partial; keep the JSON.
     "$ROOT/tools/guard/guarded.sh" --mem 4G --time "$TIMEOUT" -- \
-        "$ACOS" launch "$apk" --json > "$OUT/$app.json" 2> "$OUT/$app.stderr.txt"
+        "$Raydo" launch "$apk" --json > "$OUT/$app.json" 2> "$OUT/$app.stderr.txt"
     rc=$?
     echo "e2e-dogfood: [$app] exit=$rc"
 
@@ -184,7 +184,7 @@ for app in apps:
 json.dump(rows, open(os.path.join(out_dir, "SUMMARY.json"), "w"), indent=2)
 
 md = ["# W46-A dogfood launch evidence", "",
-      "`acos launch --json` per fixture. Partial results are honest partials.", "",
+      "`raydo launch --json` per fixture. Partial results are honest partials.", "",
       "| app | reached | last ok stage | blocked stage | blocker | UNSUPPORTED_* |",
       "|---|---|---|---|---|---|"]
 for r in rows:

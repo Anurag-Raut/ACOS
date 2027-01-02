@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
-"""Compare the natives ACOS invokes against the measured real-ART traces.
+"""Compare the natives Raydo invokes against the measured real-ART traces.
 
-Input: the `natives.tsv` emitted by `acos run-dex --corelib real
+Input: the `natives.tsv` emitted by `raydo run-dex --corelib real
 --trace-natives-file` and one of the `research/dynamic-trace/data/natives_*.tsv`
 files. Both use the columns
 
     enters  exits  first_order  call_site  class  method  signature
 
-ACOS records class *descriptors* (`Ljava/lang/String;`); the ART traces use
+Raydo records class *descriptors* (`Ljava/lang/String;`); the ART traces use
 dotted names (`java.lang.String`). `normalise_class` bridges the two.
 
 Reported:
-  * both      - native called by ACOS and ART
-  * acos_only - ACOS calls it, ART does not (usually a lower layer ACOS
+  * both      - native called by Raydo and ART
+  * raydo_only - Raydo calls it, ART does not (usually a lower layer Raydo
                 short-circuits, or a VM-internal native)
-  * art_only  - ART calls it, ACOS does not (a fidelity gap, or a native ACOS
+  * art_only  - ART calls it, Raydo does not (a fidelity gap, or a native Raydo
                 replaced with an override)
   * count     - invocation-count drift for natives in `both`
 
@@ -65,45 +65,45 @@ def fmt(key) -> str:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--acos", required=True)
+    ap.add_argument("--raydo", required=True)
     ap.add_argument("--art", required=True)
     ap.add_argument("--label", default="")
     ap.add_argument("--strict", action="store_true")
     ap.add_argument("--limit", type=int, default=40)
     args = ap.parse_args()
 
-    acos = load(args.acos)
+    raydo = load(args.raydo)
     art = load(args.art)
 
-    both = sorted(set(acos) & set(art))
-    acos_only = sorted(set(acos) - set(art))
-    art_only = sorted(set(art) - set(acos))
+    both = sorted(set(raydo) & set(art))
+    raydo_only = sorted(set(raydo) - set(art))
+    art_only = sorted(set(art) - set(raydo))
 
     print(f"== native-diff {args.label} ==")
-    print(f"ACOS natives: {len(acos)}   ART natives: {len(art)}   "
-          f"both: {len(both)}   acos-only: {len(acos_only)}   art-only: {len(art_only)}")
+    print(f"Raydo natives: {len(raydo)}   ART natives: {len(art)}   "
+          f"both: {len(both)}   raydo-only: {len(raydo_only)}   art-only: {len(art_only)}")
 
     if art_only:
-        print(f"\nART natives ACOS never invoked ({len(art_only)}):")
+        print(f"\nART natives Raydo never invoked ({len(art_only)}):")
         for k in art_only[: args.limit]:
             print(f"  - {fmt(k)}  art_enters={art[k][0]}")
     else:
-        print("\nART natives ACOS never invoked: none")
+        print("\nART natives Raydo never invoked: none")
 
-    if acos_only:
-        print(f"\nACOS natives ART never invoked ({len(acos_only)}):")
-        for k in acos_only[: args.limit]:
-            print(f"  + {fmt(k)}  acos_enters={acos[k][0]}")
+    if raydo_only:
+        print(f"\nACOS natives ART never invoked ({len(raydo_only)}):")
+        for k in raydo_only[: args.limit]:
+            print(f"  + {fmt(k)}  raydo_enters={raydo[k][0]}")
 
     drifted = [
-        (k, acos[k][0], art[k][0])
+        (k, raydo[k][0], art[k][0])
         for k in both
-        if acos[k][0] != art[k][0]
+        if raydo[k][0] != art[k][0]
     ]
     if drifted:
         print(f"\nInvocation-count drift ({len(drifted)}):")
         for k, a, b in drifted[: args.limit]:
-            print(f"  ~ {fmt(k)}  acos={a} art={b}")
+            print(f"  ~ {fmt(k)}  raydo={a} art={b}")
 
     if args.strict and art_only:
         return 1

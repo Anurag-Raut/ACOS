@@ -21,13 +21,13 @@
 #   tools/art-runtime/run-exclusive.sh --task NAME -- \
 #       tools/verify/accept-bundle.sh --task NAME -- tools/guard/guarded.sh --mem 8G <cmd>
 #
-# Env: ACOS_REPO_ROOT  repo root override (used by tools/tests only).
+# Env: RAYDO_REPO_ROOT  repo root override (used by tools/tests only).
 #
 # Exit: the command's exit code (0..255). A set SOURCE_CHANGED_DURING_RUN marker
 # is reported on stderr and in bundle.txt; the caller decides whether to trust it.
 set -uo pipefail
 
-ROOT="${ACOS_REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
+ROOT="${RAYDO_REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
 
 usage() {
     sed -n '2,30p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'

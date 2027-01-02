@@ -3,462 +3,6 @@
 version = 4
 
 [[package]]
-name = "acos-aidl"
-version = "0.11.1"
-dependencies = [
- "acos-dex",
- "acos-test-support",
- "serde",
- "serde_json",
- "thiserror",
-]
-
-[[package]]
-name = "acos-apk"
-version = "0.11.1"
-dependencies = [
- "acos-dex",
- "acos-test-support",
- "serde",
- "serde_json",
- "thiserror",
- "zip",
-]
-
-[[package]]
-name = "acos-arm64"
-version = "0.11.1"
-dependencies = [
- "acos-sandbox",
- "acos-test-support",
- "libc",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "acos-art"
-version = "0.11.1"
-dependencies = [
- "acos-apk",
- "acos-binder-peer",
- "acos-dex",
- "acos-gles-provider",
- "acos-netd",
- "acos-parcel",
- "acos-protocol",
- "acos-render",
- "acos-sandbox",
- "acos-services",
- "acos-test-support",
- "acos-webview",
- "acos-wm",
- "fdeflate",
- "image",
- "libc",
- "png 0.17.16",
- "serde",
- "serde_json",
- "thiserror",
-]
-
-[[package]]
-name = "acos-binder-peer"
-version = "0.11.1"
-dependencies = [
- "acos-aidl",
- "acos-parcel",
- "acos-services",
- "libc",
- "serde_json",
-]
-
-[[package]]
-name = "acos-cli"
-version = "0.11.1"
-dependencies = [
- "acos-apk",
- "acos-art",
- "acos-dex",
- "acos-gles-provider",
- "acos-jni",
- "acos-mcp",
- "acos-native-loader",
- "acos-netd",
- "acos-protocol",
- "acos-render",
- "acos-runtime",
- "acos-sandbox",
- "acos-services",
- "acos-test-support",
- "acos-verify",
- "acos-vm",
- "acos-webview",
- "acos-wm",
- "assert_cmd",
- "clap",
- "crc32fast",
- "image",
- "libc",
- "serde",
- "serde_json",
- "thiserror",
- "zip",
-]
-
-[[package]]
-name = "acos-dex"
-version = "0.11.1"
-dependencies = [
- "acos-test-support",
- "borsh",
- "serde_json",
- "thiserror",
- "zip",
-]
-
-[[package]]
-name = "acos-framework-natives"
-version = "0.11.1"
-dependencies = [
- "acos-apk",
- "acos-test-support",
- "memmap2",
- "serde_json",
- "thiserror",
- "zip",
-]
-
-[[package]]
-name = "acos-gles"
-version = "0.11.1"
-dependencies = [
- "acos-native-loader",
-]
-
-[[package]]
-name = "acos-gles-provider"
-version = "0.11.1"
-dependencies = [
- "libc",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "acos-jni"
-version = "0.11.1"
-dependencies = [
- "acos-dex",
- "acos-gles",
- "acos-native-loader",
- "acos-render",
- "acos-sandbox",
- "acos-test-support",
- "acos-vm",
- "cc",
- "libc",
- "png 0.17.16",
- "serde_json",
- "thiserror",
- "zip",
-]
-
-[[package]]
-name = "acos-mcp"
-version = "0.11.1"
-dependencies = [
- "acos-gles-provider",
- "acos-jni",
- "acos-netd",
- "acos-protocol",
- "acos-runtime",
- "acos-sandbox",
- "acos-services",
- "acos-test-support",
- "libc",
- "png 0.17.16",
- "serde",
- "serde_json",
- "thiserror",
-]
-
-[[package]]
-name = "acos-native-loader"
-version = "0.11.1"
-dependencies = [
- "acos-render",
- "acos-sandbox",
- "acos-test-support",
- "cc",
- "libc",
- "serde",
- "serde_json",
- "thiserror",
- "zip",
-]
-
-[[package]]
-name = "acos-netd"
-version = "0.11.1"
-dependencies = [
- "acos-netd-ctl",
- "acos-services",
- "acos-test-support",
- "libc",
- "serde",
- "serde_json",
- "thiserror",
-]
-
-[[package]]
-name = "acos-netd-ctl"
-version = "0.11.1"
-dependencies = [
- "acos-sandbox",
- "libc",
- "serde",
- "serde_json",
- "thiserror",
-]
-
-[[package]]
-name = "acos-parcel"
-version = "0.11.1"
-dependencies = [
- "proptest",
- "rustix",
- "thiserror",
-]
-
-[[package]]
-name = "acos-protocol"
-version = "0.11.1"
-dependencies = [
- "acos-test-support",
- "regex",
- "schemars",
- "serde",
- "serde_json",
- "serde_yaml_ng",
- "sha2",
- "thiserror",
-]
-
-[[package]]
-name = "acos-render"
-version = "0.11.1"
-dependencies = [
- "acos-test-support",
- "freetype-sys",
- "image-webp",
- "jpeg-decoder",
- "memmap2",
- "png 0.17.16",
- "proptest",
- "roxmltree",
- "rustybuzz",
- "serde",
- "serde_json",
- "sha2",
- "thiserror",
- "tiny-skia",
- "ttf-parser",
- "unicode-bidi",
- "unicode-script",
- "xxhash-rust",
-]
-
-[[package]]
-name = "acos-runtime"
-version = "0.11.1"
-dependencies = [
- "acos-aidl",
- "acos-apk",
- "acos-dex",
- "acos-gles",
- "acos-jni",
- "acos-native-loader",
- "acos-parcel",
- "acos-protocol",
- "acos-render",
- "acos-sandbox",
- "acos-services",
- "acos-test-support",
- "acos-vm",
- "acos-wm",
- "serde_json",
- "thiserror",
- "zip",
-]
-
-[[package]]
-name = "acos-sandbox"
-version = "0.11.1"
-dependencies = [
- "acos-test-support",
- "libc",
- "serde",
- "serde_json",
- "thiserror",
-]
-
-[[package]]
-name = "acos-seccomp-guard"
-version = "0.11.1"
-dependencies = [
- "acos-sandbox",
- "libc",
-]
-
-[[package]]
-name = "acos-services"
-version = "0.11.1"
-dependencies = [
- "acos-aidl",
- "acos-apk",
- "acos-dex",
- "acos-netd-ctl",
- "acos-parcel",
- "acos-protocol",
- "acos-sfgeom",
- "acos-shm",
- "acos-sqlite",
- "acos-test-support",
- "acos-wm",
- "aes",
- "aes-gcm",
- "cbc",
- "ctr",
- "dsa",
- "hmac",
- "image",
- "md-5",
- "memchr",
- "p256",
- "p384",
- "p521",
- "proptest",
- "roxmltree",
- "rsa",
- "rustix",
- "serde",
- "serde_json",
- "sha1",
- "sha2",
- "thiserror",
- "xxhash-rust",
- "zip",
-]
-
-[[package]]
-name = "acos-sfgeom"
-version = "0.11.1"
-dependencies = [
- "cc",
-]
-
-[[package]]
-name = "acos-shm"
-version = "0.11.1"
-dependencies = [
- "rustix",
-]
-
-[[package]]
-name = "acos-sqlite"
-version = "0.11.1"
-dependencies = [
- "rusqlite",
-]
-
-[[package]]
-name = "acos-test-support"
-version = "0.11.1"
-dependencies = [
- "libc",
-]
-
-[[package]]
-name = "acos-verify"
-version = "0.11.1"
-dependencies = [
- "acos-apk",
- "acos-protocol",
- "acos-runtime",
- "acos-test-support",
- "acos-vm",
- "png 0.17.16",
- "regex",
- "serde",
- "serde_json",
- "sha2",
- "thiserror",
-]
-
-[[package]]
-name = "acos-vm"
-version = "0.11.1"
-dependencies = [
- "acos-dex",
- "acos-framework-natives",
- "acos-parcel",
- "acos-render",
- "acos-sqlite",
- "acos-test-support",
- "aes",
- "aes-gcm",
- "borsh",
- "cbc",
- "ctr",
- "digest",
- "flate2",
- "getrandom 0.2.17",
- "hmac",
- "libc",
- "md-5",
- "rustix",
- "serde",
- "serde_json",
- "sha1",
- "sha2",
- "thiserror",
- "ttf-parser",
- "unicode-properties",
- "unicode-script",
- "zip",
-]
-
-[[package]]
-name = "acos-webview"
-version = "0.11.1"
-dependencies = [
- "acos-sandbox",
- "acos-test-support",
- "hex",
- "libc",
- "serde",
- "serde_json",
- "sha2",
- "thiserror",
-]
-
-[[package]]
-name = "acos-wm"
-version = "0.11.1"
-dependencies = [
- "acos-aidl",
- "acos-dex",
- "acos-parcel",
- "acos-protocol",
- "acos-render",
- "bytemuck",
- "proptest",
- "rustix",
- "thiserror",
-]
-
-[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1726,6 +1270,462 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "60aa6af80be32871323012e02e6e65f8a7cc7890931ae421d217ad8fe0df2ccf"
 dependencies = [
  "rand_core 0.10.1",
+]
+
+[[package]]
+name = "raydo-aidl"
+version = "0.12.0"
+dependencies = [
+ "raydo-dex",
+ "raydo-test-support",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "raydo-apk"
+version = "0.12.0"
+dependencies = [
+ "raydo-dex",
+ "raydo-test-support",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "zip",
+]
+
+[[package]]
+name = "raydo-arm64"
+version = "0.12.0"
+dependencies = [
+ "libc",
+ "raydo-sandbox",
+ "raydo-test-support",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "raydo-art"
+version = "0.12.0"
+dependencies = [
+ "fdeflate",
+ "image",
+ "libc",
+ "png 0.17.16",
+ "raydo-apk",
+ "raydo-binder-peer",
+ "raydo-dex",
+ "raydo-gles-provider",
+ "raydo-netd",
+ "raydo-parcel",
+ "raydo-protocol",
+ "raydo-render",
+ "raydo-sandbox",
+ "raydo-services",
+ "raydo-test-support",
+ "raydo-webview",
+ "raydo-wm",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "raydo-binder-peer"
+version = "0.12.0"
+dependencies = [
+ "libc",
+ "raydo-aidl",
+ "raydo-parcel",
+ "raydo-services",
+ "serde_json",
+]
+
+[[package]]
+name = "raydo-cli"
+version = "0.12.0"
+dependencies = [
+ "assert_cmd",
+ "clap",
+ "crc32fast",
+ "image",
+ "libc",
+ "raydo-apk",
+ "raydo-art",
+ "raydo-dex",
+ "raydo-gles-provider",
+ "raydo-jni",
+ "raydo-mcp",
+ "raydo-native-loader",
+ "raydo-netd",
+ "raydo-protocol",
+ "raydo-render",
+ "raydo-runtime",
+ "raydo-sandbox",
+ "raydo-services",
+ "raydo-test-support",
+ "raydo-verify",
+ "raydo-vm",
+ "raydo-webview",
+ "raydo-wm",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "zip",
+]
+
+[[package]]
+name = "raydo-dex"
+version = "0.12.0"
+dependencies = [
+ "borsh",
+ "raydo-test-support",
+ "serde_json",
+ "thiserror",
+ "zip",
+]
+
+[[package]]
+name = "raydo-framework-natives"
+version = "0.12.0"
+dependencies = [
+ "memmap2",
+ "raydo-apk",
+ "raydo-test-support",
+ "serde_json",
+ "thiserror",
+ "zip",
+]
+
+[[package]]
+name = "raydo-gles"
+version = "0.12.0"
+dependencies = [
+ "raydo-native-loader",
+]
+
+[[package]]
+name = "raydo-gles-provider"
+version = "0.12.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "raydo-jni"
+version = "0.12.0"
+dependencies = [
+ "cc",
+ "libc",
+ "png 0.17.16",
+ "raydo-dex",
+ "raydo-gles",
+ "raydo-native-loader",
+ "raydo-render",
+ "raydo-sandbox",
+ "raydo-test-support",
+ "raydo-vm",
+ "serde_json",
+ "thiserror",
+ "zip",
+]
+
+[[package]]
+name = "raydo-mcp"
+version = "0.12.0"
+dependencies = [
+ "libc",
+ "png 0.17.16",
+ "raydo-gles-provider",
+ "raydo-jni",
+ "raydo-netd",
+ "raydo-protocol",
+ "raydo-runtime",
+ "raydo-sandbox",
+ "raydo-services",
+ "raydo-test-support",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "raydo-native-loader"
+version = "0.12.0"
+dependencies = [
+ "cc",
+ "libc",
+ "raydo-render",
+ "raydo-sandbox",
+ "raydo-test-support",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "zip",
+]
+
+[[package]]
+name = "raydo-netd"
+version = "0.12.0"
+dependencies = [
+ "libc",
+ "raydo-netd-ctl",
+ "raydo-services",
+ "raydo-test-support",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "raydo-netd-ctl"
+version = "0.12.0"
+dependencies = [
+ "libc",
+ "raydo-sandbox",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "raydo-parcel"
+version = "0.12.0"
+dependencies = [
+ "proptest",
+ "rustix",
+ "thiserror",
+]
+
+[[package]]
+name = "raydo-protocol"
+version = "0.12.0"
+dependencies = [
+ "raydo-test-support",
+ "regex",
+ "schemars",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
+name = "raydo-render"
+version = "0.12.0"
+dependencies = [
+ "freetype-sys",
+ "image-webp",
+ "jpeg-decoder",
+ "memmap2",
+ "png 0.17.16",
+ "proptest",
+ "raydo-test-support",
+ "roxmltree",
+ "rustybuzz",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "tiny-skia",
+ "ttf-parser",
+ "unicode-bidi",
+ "unicode-script",
+ "xxhash-rust",
+]
+
+[[package]]
+name = "raydo-runtime"
+version = "0.12.0"
+dependencies = [
+ "raydo-aidl",
+ "raydo-apk",
+ "raydo-dex",
+ "raydo-gles",
+ "raydo-jni",
+ "raydo-native-loader",
+ "raydo-parcel",
+ "raydo-protocol",
+ "raydo-render",
+ "raydo-sandbox",
+ "raydo-services",
+ "raydo-test-support",
+ "raydo-vm",
+ "raydo-wm",
+ "serde_json",
+ "thiserror",
+ "zip",
+]
+
+[[package]]
+name = "raydo-sandbox"
+version = "0.12.0"
+dependencies = [
+ "libc",
+ "raydo-test-support",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "raydo-seccomp-guard"
+version = "0.12.0"
+dependencies = [
+ "libc",
+ "raydo-sandbox",
+]
+
+[[package]]
+name = "raydo-services"
+version = "0.12.0"
+dependencies = [
+ "aes",
+ "aes-gcm",
+ "cbc",
+ "ctr",
+ "dsa",
+ "hmac",
+ "image",
+ "md-5",
+ "memchr",
+ "p256",
+ "p384",
+ "p521",
+ "proptest",
+ "raydo-aidl",
+ "raydo-apk",
+ "raydo-dex",
+ "raydo-netd-ctl",
+ "raydo-parcel",
+ "raydo-protocol",
+ "raydo-sfgeom",
+ "raydo-shm",
+ "raydo-sqlite",
+ "raydo-test-support",
+ "raydo-wm",
+ "roxmltree",
+ "rsa",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2",
+ "thiserror",
+ "xxhash-rust",
+ "zip",
+]
+
+[[package]]
+name = "raydo-sfgeom"
+version = "0.12.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "raydo-shm"
+version = "0.12.0"
+dependencies = [
+ "rustix",
+]
+
+[[package]]
+name = "raydo-sqlite"
+version = "0.12.0"
+dependencies = [
+ "rusqlite",
+]
+
+[[package]]
+name = "raydo-test-support"
+version = "0.12.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "raydo-verify"
+version = "0.12.0"
+dependencies = [
+ "png 0.17.16",
+ "raydo-apk",
+ "raydo-protocol",
+ "raydo-runtime",
+ "raydo-test-support",
+ "raydo-vm",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
+name = "raydo-vm"
+version = "0.12.0"
+dependencies = [
+ "aes",
+ "aes-gcm",
+ "borsh",
+ "cbc",
+ "ctr",
+ "digest",
+ "flate2",
+ "getrandom 0.2.17",
+ "hmac",
+ "libc",
+ "md-5",
+ "raydo-dex",
+ "raydo-framework-natives",
+ "raydo-parcel",
+ "raydo-render",
+ "raydo-sqlite",
+ "raydo-test-support",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2",
+ "thiserror",
+ "ttf-parser",
+ "unicode-properties",
+ "unicode-script",
+ "zip",
+]
+
+[[package]]
+name = "raydo-webview"
+version = "0.12.0"
+dependencies = [
+ "hex",
+ "libc",
+ "raydo-sandbox",
+ "raydo-test-support",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
+name = "raydo-wm"
+version = "0.12.0"
+dependencies = [
+ "bytemuck",
+ "proptest",
+ "raydo-aidl",
+ "raydo-dex",
+ "raydo-parcel",
+ "raydo-protocol",
+ "raydo-render",
+ "rustix",
+ "thiserror",
 ]
 
 [[package]]

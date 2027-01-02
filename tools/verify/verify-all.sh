@@ -6,7 +6,7 @@
 # plain `cargo test` on a fresh clone can pass with zero evidence. This script:
 #
 #   1. builds the fixture corpus (DEX programs + fixture APKs + NDK GLES lib),
-#   2. exports ACOS_REQUIRE_FIXTURES=1, so any *remaining* missing artifact is a
+#   2. exports RAYDO_REQUIRE_FIXTURES=1, so any *remaining* missing artifact is a
 #      hard test failure instead of a SKIP,
 #   3. runs the fixture-dependent suite (the gate test plus every differential
 #      and end-to-end test that consumes fixtures).
@@ -47,7 +47,7 @@ if [ "$BUILD" = 1 ]; then
 fi
 
 # From here on a missing fixture is a failure, not a SKIP.
-export ACOS_REQUIRE_FIXTURES=1
+export RAYDO_REQUIRE_FIXTURES=1
 
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/.cache/target}"
 export CARGO_TARGET_DIR="$TARGET_DIR"
@@ -55,26 +55,26 @@ export CARGO_TARGET_DIR="$TARGET_DIR"
 # The fixture-dependent suite, one target per crate. Every one of these calls
 # `have_fixture`, so a missing artifact fails instead of skipping.
 FIXTURE_TESTS=(
-    "acos-vm:fixtures_required"
-    "acos-vm:ir_equivalence"
-    "acos-render:corpus"
-    "acos-cli:native_launch"
-    "acos-mcp:native_session"
-    "acos-runtime:provider_java"
-    "acos-jni:gles_fixture"
+    "raydo-vm:fixtures_required"
+    "raydo-vm:ir_equivalence"
+    "raydo-render:corpus"
+    "raydo-cli:native_launch"
+    "raydo-mcp:native_session"
+    "raydo-runtime:provider_java"
+    "raydo-jni:gles_fixture"
     # The boot-image cache and the product paths (W170-A H5/C3): these were
-    # absent, so `ACOS_REQUIRE_FIXTURES=1` CI could be green with zero
+    # absent, so `RAYDO_REQUIRE_FIXTURES=1` CI could be green with zero
     # boot-cache, interaction, M2, RN or Flutter coverage.
-    "acos-runtime:boot_image_cache"
-    "acos-runtime:counter_interaction"
-    "acos-runtime:m2"
-    "acos-runtime:rn_product"
-    "acos-runtime:rn_runtime"
-    "acos-runtime:rn_pixels"
-    "acos-mcp:flutter_session"
-    "acos-mcp:rn_session"
-    "acos-jni:flutter_hello"
-    "acos-jni:rn_bridge"
+    "raydo-runtime:boot_image_cache"
+    "raydo-runtime:counter_interaction"
+    "raydo-runtime:m2"
+    "raydo-runtime:rn_product"
+    "raydo-runtime:rn_runtime"
+    "raydo-runtime:rn_pixels"
+    "raydo-mcp:flutter_session"
+    "raydo-mcp:rn_session"
+    "raydo-jni:flutter_hello"
+    "raydo-jni:rn_bridge"
 )
 
 echo "verify-all: running the fixture gate + fixture-dependent tests"
@@ -88,7 +88,7 @@ done
 # STATUS.md is a doc claim, not a test, but a stale claim is exactly the
 # failure mode the honesty audit names (W170-A H1): the recorded HEAD drifted 10
 # commits behind and the doc still described closed bugs as open. So the drift
-# now FAILS the suite instead of warning. `ACOS_STATUS_MAX_LAG` still tunes how
+# now FAILS the suite instead of warning. `RAYDO_STATUS_MAX_LAG` still tunes how
 # many commits of drift are tolerated. See tools/verify/status-check.sh.
 if [ -x tools/verify/status-check.sh ]; then
     tools/verify/status-check.sh

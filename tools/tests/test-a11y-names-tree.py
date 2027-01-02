@@ -3,7 +3,7 @@
 
     tools/tests/test-a11y-names-tree.py <verify artifact dir>
 
-The directory is the output of `acos verify scenarios/a11y-names.yaml
+The directory is the output of `raydo verify scenarios/a11y-names.yaml
 --engine art` (it holds tree/<frame>.json). The expected values are what
 AccessibilityNodeInfo reports for each node (AOSP API 34 TextView/View code):
 
@@ -13,7 +13,7 @@ AccessibilityNodeInfo reports for each node (AOSP API 34 TextView/View code):
                  description counts, View.getContentDescription() alone is not
                  the reference)
 
-and, in particular, ACOS never publishes a name under an attribute the platform
+and, in particular, Raydo never publishes a name under an attribute the platform
 does not (a label as text, a placeholder as content-desc).
 """
 import glob

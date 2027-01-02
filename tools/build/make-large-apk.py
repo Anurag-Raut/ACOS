@@ -26,7 +26,7 @@ from apk_append import normalize_entry  # noqa: E402
 
 APPS = ROOT / "fixtures/build/apps"
 MIB = 1024 * 1024
-PAD_NAME = "assets/acos-padding/%05d.bin"
+PAD_NAME = "assets/raydo-padding/%05d.bin"
 CHUNK = 4 * MIB
 # Local header + central directory record + the entry name in both.
 ENTRY_OVERHEAD = 30 + 46 + 2 * len(PAD_NAME % 0)
@@ -70,7 +70,7 @@ def write_padded(base, out, target_bytes):
             # Even split: the first `padding % count` entries hold one more byte.
             size = padding // count + (1 if i < padding % count else 0)
             name = PAD_NAME % i
-            data = hashlib.shake_256(b"acos-large-apk-v1:%d" % i).digest(size)
+            data = hashlib.shake_256(b"raydo-large-apk-v1:%d" % i).digest(size)
             info, payload = normalize_entry(name, data, zipfile.ZIP_STORED)
             archive.writestr(info, payload)
     return padding

@@ -14,7 +14,7 @@
 static int logfd = -1;
 static void initlog(void) {
     if (logfd >= 0) return;
-    const char *p = getenv("ACOS_KILLWATCH_LOG");
+    const char *p = getenv("RAYDO_KILLWATCH_LOG");
     if (!p) { logfd = -2; return; }
     logfd = open(p, O_WRONLY | O_CREAT | O_APPEND, 0644);
     if (logfd < 0) logfd = -2;

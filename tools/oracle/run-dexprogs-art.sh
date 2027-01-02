@@ -4,7 +4,7 @@
 # ART (API 34 emulator) and capture the authoritative `art-reference` outputs.
 #
 # For each fixtures/build/dexprogs/<name>/classes.dex:
-#   * adb push to /data/local/tmp/acos/<name>/
+#   * adb push to /data/local/tmp/raydo/<name>/
 #   * run `dalvikvm64 -cp classes.dex Main` (dalvikvm64 is the ART CLI VM
 #     shipped in /apex/com.android.art/bin on API 34; app_process is not needed
 #     for a plain console main)
@@ -22,11 +22,11 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
 ADB="$SDK/platform-tools/adb"
-SERIAL="${ACOS_ORACLE_SERIAL:-emulator-5554}"
+SERIAL="${RAYDO_ORACLE_SERIAL:-emulator-5554}"
 BUILD_DIR="$ROOT/fixtures/build/dexprogs"
 OUT_DIR="$ROOT/fixtures/expected-art/dexprogs"
 RESULT_DIR="$ROOT/results/oracle"
-DEVICE_DIR="/data/local/tmp/acos"
+DEVICE_DIR="/data/local/tmp/raydo"
 RUNS=3
 
 log() { printf '[run-dexprogs-art] %s\n' "$*"; }

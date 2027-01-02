@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # main-root.sh -- print the main checkout, whose `.cache` holds the shared
 # prerequisites and Host-wide locks. Every git worktree prints the same path.
-# `$ACOS_MAIN_ROOT` overrides it; outside git it is this tree.
+# `$RAYDO_MAIN_ROOT` overrides it; outside git it is this tree.
 set -euo pipefail
-if [ -n "${ACOS_MAIN_ROOT:-}" ]; then
-    printf '%s\n' "$ACOS_MAIN_ROOT"
+if [ -n "${RAYDO_MAIN_ROOT:-}" ]; then
+    printf '%s\n' "$RAYDO_MAIN_ROOT"
     exit 0
 fi
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"

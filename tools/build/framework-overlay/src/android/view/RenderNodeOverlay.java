@@ -18,7 +18,7 @@ import java.util.Map;
 import java.util.WeakHashMap;
 
 /**
- * Draws a window that needs {@link RenderNode}s. An ACOS window has a software
+ * Draws a window that needs {@link RenderNode}s. An Raydo window has a software
  * canvas, and a software canvas cannot draw a node, its blur or its shadow.
  *
  * <pre>
@@ -184,7 +184,7 @@ public final class RenderNodeOverlay implements Runnable {
 
     /**
      * The answer of {@code isHardwareAccelerated()} for framework code that gives
-     * work to the RenderThread. No ACOS window has one.
+     * work to the RenderThread. No Raydo window has one.
      */
     public static boolean hasRenderThread(Object viewOrCanvas) {
         return false;

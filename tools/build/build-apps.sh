@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Build the ACOS real-APK fixtures without Gradle.
+# Build the Raydo real-APK fixtures without Gradle.
 #
 # Toolchain: aapt2 + javac + d8 + zipalign + apksigner from the Android SDK;
 # NDK clang for hello-jni. A throwaway debug keystore is generated under
@@ -28,7 +28,7 @@
 #   fixtures/build/apps/launcher.apk   (LAUNCHER2: minimal HOME launcher system app)
 #   fixtures/build/apps/settings.apk   (LAUNCHER2: minimal Settings stub system app)
 #   fixtures/build/apps/settings-probe.apk (LAUNCHER2: Settings intent probe)
-#   fixtures/build/apps/hot-reload-*.apk (one app in several builds for `acos session reload`)
+#   fixtures/build/apps/hot-reload-*.apk (one app in several builds for `raydo session reload`)
 #   fixtures/build/apps/jobs-probe.apk (JOBS: JobScheduler/AlarmManager state, framework-only)
 #   fixtures/build/apps/storage-probe.apk / storage-second.apk (W-STORAGE: MediaStore, shared storage, all-files)
 #   fixtures/build/apps/picker-probe.apk (W-STORAGE: PICK_IMAGES capture, tree picker select)
@@ -39,7 +39,7 @@
 #   fixtures/build/apps/app-language.apk (locale manager app locale changes)
 #
 #
-# `tools/verify/run-matrix.sh` calls this script with ACOS_APP_ONLY for any scenario
+# `tools/verify/run-matrix.sh` calls this script with RAYDO_APP_ONLY for any scenario
 # APK under fixtures/build/apps that is missing, so a stale fixtures/build can
 # never turn a correct matrix row into `APK_IO` (v0.3.0 gate finding F3).
 # Installation on a device is attempted only if one is already attached; no
@@ -71,9 +71,9 @@ NATIVE_PUBLIC_LIBS="-landroid -ljnigraphics -lnativewindow"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
 # Run the whole build under the host memory/time guard (ADR-0018).
-if [ -z "${ACOS_GUARDED:-}" ]; then
+if [ -z "${RAYDO_GUARDED:-}" ]; then
     exec "$ROOT/tools/guard/guarded.sh" --mem 6G --time 1800 -- \
-        env ACOS_GUARDED=1 "$0" "$@"
+        env RAYDO_GUARDED=1 "$0" "$@"
 fi
 
 APPS_DIR="$ROOT/fixtures/apps"
@@ -105,9 +105,9 @@ python3 "$KEYSTORE_PY" "$KEYSTORE" "$KEY_ALIAS" "$KEY_PASS" \
 #   Compiles resources + java + dex, appends extra payload, aligns and signs.
 build_apk() {
     local name="$1"; shift
-    # ROT8b: ACOS_BUILD_ONLY=<app> rebuilds a single fixture (other APKs keep
+    # ROT8b: RAYDO_BUILD_ONLY=<app> rebuilds a single fixture (other APKs keep
     # their bytes).
-    if [ -n "${ACOS_BUILD_ONLY:-}" ] && [ "$name" != "$ACOS_BUILD_ONLY" ]; then return 0; fi
+    if [ -n "${RAYDO_BUILD_ONLY:-}" ] && [ "$name" != "$RAYDO_BUILD_ONLY" ]; then return 0; fi
     local app_dir="$APPS_DIR/${APP_SRC_NAME:-$name}"
     local work="$BUILD_DIR/$name"
     local out="$BUILD_DIR/$name.apk"
@@ -146,7 +146,7 @@ build_apk() {
         --auto-add-overlay
 
     echo "build-apps: [$name] compiling java"
-    # The ACOS guest sources are a *runtime* classpath: `dev.acos.art.*` (the
+    # The Raydo guest sources are a *runtime* classpath: `dev.acos.art.*` (the
     # session's LaunchMain providers, e.g. `SoftwareKeyStore`) is compiled into
     # the boot dex at launch, never shipped in the APK. A fixture that calls one
     # (keystore-probe) therefore needs them on the javac sourcepath, exactly as
@@ -158,7 +158,7 @@ build_apk() {
     if [ -n "${APP_EXTRA_JAR:-}" ]; then javac_cp="$javac_cp:$APP_EXTRA_JAR"; fi
     # shellcheck disable=SC2046
     javac --release 11 -encoding UTF-8 -cp "$javac_cp" \
-        -sourcepath "$ROOT/crates/acos-art/guest/java" -implicit:none \
+        -sourcepath "$ROOT/crates/raydo-art/guest/java" -implicit:none \
         -d "$work/classes" \
         $(find "$app_dir/src" "$work/gen" -name '*.java')
 
@@ -234,7 +234,7 @@ build_time_probe() {
     build_apk time-probe "$jni_work:lib"
 }
 
-# hot-reload: one app in several builds for `acos session reload`. `base` is
+# hot-reload: one app in several builds for `raydo session reload`. `base` is
 # what a session starts with; each other build is `base` with some files
 # replaced, `all` is `members` and `resources` together.
 build_hot_reload() {
@@ -253,7 +253,7 @@ build_hot_reload() {
         esac
         APPS_DIR="$sources" build_apk "hot-reload-$build"
     done
-    if [ -n "${ACOS_BUILD_ONLY:-}" ]; then return 0; fi
+    if [ -n "${RAYDO_BUILD_ONLY:-}" ]; then return 0; fi
     local other="$BUILD_DIR/hot-reload-other.p12"
     [ -f "$other" ] || keytool -genkeypair -keystore "$other" -storetype PKCS12 \
         -alias "$KEY_ALIAS" -storepass "$KEY_PASS" -keyalg RSA -keysize 2048 \
@@ -265,7 +265,7 @@ build_hot_reload() {
 }
 
 build_split_lab() {
-    if [ -n "${ACOS_BUILD_ONLY:-}" ] && [ "split-lab" != "$ACOS_BUILD_ONLY" ]; then return 0; fi
+    if [ -n "${RAYDO_BUILD_ONLY:-}" ] && [ "split-lab" != "$RAYDO_BUILD_ONLY" ]; then return 0; fi
     local app_dir="$APPS_DIR/split-lab"
     local work="$BUILD_DIR/split-lab-work"
     local out_dir="$BUILD_DIR/split-lab"
@@ -536,7 +536,7 @@ build_proc_b() {
 }
 
 build_drag_recyclerview() {
-    if [ -n "${ACOS_BUILD_ONLY:-}" ] && [ "drag-recyclerview" != "$ACOS_BUILD_ONLY" ]; then return 0; fi
+    if [ -n "${RAYDO_BUILD_ONLY:-}" ] && [ "drag-recyclerview" != "$RAYDO_BUILD_ONLY" ]; then return 0; fi
     local ax="$BUILD_DIR/drag-recyclerview-androidx"
     rm -rf "$ax"
     mkdir -p "$ax"
@@ -551,10 +551,10 @@ build_drag_recyclerview() {
     build_apk drag-recyclerview
 }
 
-# K5b: `ACOS_APP_ONLY="a b"` builds just the named fixtures, so one app can be
+# K5b: `RAYDO_APP_ONLY="a b"` builds just the named fixtures, so one app can be
 # iterated without rebuilding the whole corpus.
 build_pkg_installer_fixtures() {
-    if [ -n "${ACOS_BUILD_ONLY:-}" ] && [ "pkg-installer-probe" != "$ACOS_BUILD_ONLY" ] && [ "pkg-installer-noperm" != "$ACOS_BUILD_ONLY" ] && [ "pkg-store" != "$ACOS_BUILD_ONLY" ]; then return 0; fi
+    if [ -n "${RAYDO_BUILD_ONLY:-}" ] && [ "pkg-installer-probe" != "$RAYDO_BUILD_ONLY" ] && [ "pkg-installer-noperm" != "$RAYDO_BUILD_ONLY" ] && [ "pkg-store" != "$RAYDO_BUILD_ONLY" ]; then return 0; fi
     local target_dir="$APPS_DIR/pkg-target"
     local work="$BUILD_DIR/pkg-installer-work"
     local assets_dir="$work/assets"
@@ -719,8 +719,8 @@ PY
     build_apk pkg-store "$assets_dir/pkg-target-v1.apk:assets/pkg-target-v1.apk"
 }
 
-if [ -n "${ACOS_APP_ONLY:-}" ]; then
-    for app in $ACOS_APP_ONLY; do
+if [ -n "${RAYDO_APP_ONLY:-}" ]; then
+    for app in $RAYDO_APP_ONLY; do
         if [ "$app" = "webview-provider" ]; then
             build_provider_apk "$app"
         elif [ "$app" = "webview-probe" ]; then
@@ -759,7 +759,7 @@ if [ -n "${ACOS_APP_ONLY:-}" ]; then
             build_apk "$app"
         fi
     done
-    echo "build-apps: done (ACOS_APP_ONLY=$ACOS_APP_ONLY) -> $BUILD_DIR"
+    echo "build-apps: done (RAYDO_APP_ONLY=$RAYDO_APP_ONLY) -> $BUILD_DIR"
     exit 0
 fi
 
@@ -872,7 +872,7 @@ build_apk task-start-probe
 # pms-parcel is the REL3P fixture: it calls
 # getPackageInfo(own package, GET_SIGNATURES|GET_META_DATA|GET_PERMISSIONS =
 # 0x100024c0) and shows the signature / requested-permission counts the
-# framework decoded from the ACOS PMS reply. It is the app-visible check that
+# framework decoded from the Raydo PMS reply. It is the app-visible check that
 # `PackageInfo.writeToParcel`'s String8 arrays are encoded as String8.
 build_apk pms-parcel
 build_apk compat-calls-probe
@@ -919,7 +919,7 @@ build_media_playback_probe
 # audio-effect-probe uses audio effects on the session of a playing AudioTrack.
 build_apk audio-effect-probe
 
-# audio-record-probe records from the ACOS microphone source and shows level and frequency.
+# audio-record-probe records from the Raydo microphone source and shows level and frequency.
 build_apk audio-record-probe
 
 # location-probe is the MODLOC fixture: it shows `getLastKnownLocation`, live
@@ -932,33 +932,33 @@ build_apk location-probe
 # id, openCamera permission/refusal) and tests the `hw.camera` off tombstone.
 build_apk camera-probe
 # Scripted-camera test frames (`camera-scripted` scenarios): generated, never committed.
-cargo run --offline -q --manifest-path "$ROOT/Cargo.toml" -p acos-services --example gen_camera_frames -- "$ROOT/fixtures/build/camera"
-if [ "${ACOS_BUILD_ONLY:-}" = "camerax-probe" ]; then
+cargo run --offline -q --manifest-path "$ROOT/Cargo.toml" -p raydo-services --example gen_camera_frames -- "$ROOT/fixtures/build/camera"
+if [ "${RAYDO_BUILD_ONLY:-}" = "camerax-probe" ]; then
     "$ROOT/tools/build/build-camerax-probe.sh"
-elif [ -z "${ACOS_BUILD_ONLY:-}" ] && [ -d "$ROOT/.cache/maven-camerax" ]; then
+elif [ -z "${RAYDO_BUILD_ONLY:-}" ] && [ -d "$ROOT/.cache/maven-camerax" ]; then
     "$ROOT/tools/build/build-camerax-probe.sh"
-elif [ -z "${ACOS_BUILD_ONLY:-}" ]; then
+elif [ -z "${RAYDO_BUILD_ONLY:-}" ]; then
     echo "build-apps: skipping camerax-probe (.cache/maven-camerax not present; run tools/fetch/fetch-camerax-deps.sh)"
 fi
-if [ "${ACOS_BUILD_ONLY:-}" = "appcompat-locale-probe" ]; then
+if [ "${RAYDO_BUILD_ONLY:-}" = "appcompat-locale-probe" ]; then
     "$ROOT/tools/build/build-appcompat-probe.sh"
-elif [ -z "${ACOS_BUILD_ONLY:-}" ] && [ -d "$ROOT/.cache/maven-appcompat" ]; then
+elif [ -z "${RAYDO_BUILD_ONLY:-}" ] && [ -d "$ROOT/.cache/maven-appcompat" ]; then
     "$ROOT/tools/build/build-appcompat-probe.sh"
-elif [ -z "${ACOS_BUILD_ONLY:-}" ]; then
+elif [ -z "${RAYDO_BUILD_ONLY:-}" ]; then
     echo "build-apps: skipping appcompat-locale-probe (.cache/maven-appcompat not present; run tools/fetch/fetch-appcompat-deps.sh)"
 fi
-if [ "${ACOS_BUILD_ONLY:-}" = "compose-layer-probe" ]; then
+if [ "${RAYDO_BUILD_ONLY:-}" = "compose-layer-probe" ]; then
     "$ROOT/tools/build/build-compose-layer-probe.sh"
-elif [ -z "${ACOS_BUILD_ONLY:-}" ] && [ -d "$ROOT/.cache/maven-compose" ]; then
+elif [ -z "${RAYDO_BUILD_ONLY:-}" ] && [ -d "$ROOT/.cache/maven-compose" ]; then
     "$ROOT/tools/build/build-compose-layer-probe.sh"
-elif [ -z "${ACOS_BUILD_ONLY:-}" ]; then
+elif [ -z "${RAYDO_BUILD_ONLY:-}" ]; then
     echo "build-apps: skipping compose-layer-probe (.cache/maven-compose not present; run tools/build/build-compose-layer-probe.sh)"
 fi
-if [ "${ACOS_BUILD_ONLY:-}" = "compose-instrumented" ]; then
+if [ "${RAYDO_BUILD_ONLY:-}" = "compose-instrumented" ]; then
     "$ROOT/tools/build/build-compose-instrumented.sh"
-elif [ -z "${ACOS_BUILD_ONLY:-}" ] && [ -d "$ROOT/.cache/maven-compose-instrumented" ]; then
+elif [ -z "${RAYDO_BUILD_ONLY:-}" ] && [ -d "$ROOT/.cache/maven-compose-instrumented" ]; then
     "$ROOT/tools/build/build-compose-instrumented.sh"
-elif [ -z "${ACOS_BUILD_ONLY:-}" ]; then
+elif [ -z "${RAYDO_BUILD_ONLY:-}" ]; then
     echo "build-apps: skipping compose-instrumented (.cache/maven-compose-instrumented not present; run tools/build/build-compose-instrumented.sh)"
 fi
 # MPROC4: the two-process pair (proc-a starts/binds components of proc-b).
@@ -997,7 +997,7 @@ build_apk feedback-lab
 
 # keystore-probe is the K5b AndroidKeyStore fixture: fidelity assertions plus
 # the cross-session reach probe. One launcher activity; the mode comes from
-# ACOS_ART_KEYPROBE_MODE (see results/compat/K5.md).
+# RAYDO_ART_KEYPROBE_MODE (see results/compat/K5.md).
 # --- net-check ---------------------------------------------------------------
 # SPIKE-NET fixture: apps that need the real network. HttpURLConnection GET of
 # https://example.com; the status code (or the exception class) goes into a
@@ -1056,17 +1056,17 @@ build_hot_reload
 # --- optional device smoke test ---------------------------------------------
 # Opt-in only (2026-11-12): a physical phone may be attached (the owner's own
 # device). Never install anything unless the caller names the target explicitly:
-#   ACOS_DEVICE_SMOKE=1 ANDROID_SERIAL=<emulator-serial> tools/build/build-apps.sh
-if [[ "${ACOS_DEVICE_SMOKE:-0}" == "1" && -n "${ANDROID_SERIAL:-}" ]] \
+#   RAYDO_DEVICE_SMOKE=1 ANDROID_SERIAL=<emulator-serial> tools/build/build-apps.sh
+if [[ "${RAYDO_DEVICE_SMOKE:-0}" == "1" && -n "${ANDROID_SERIAL:-}" ]] \
     && command -v adb >/dev/null 2>&1 \
     && adb -s "$ANDROID_SERIAL" get-state 2>/dev/null | grep -q device; then
-    echo "build-apps: ACOS_DEVICE_SMOKE=1, installing smoke test on $ANDROID_SERIAL"
+    echo "build-apps: RAYDO_DEVICE_SMOKE=1, installing smoke test on $ANDROID_SERIAL"
     for apk in hello-views hello-jni counter todo-list multi-activity form-validation; do
         adb -s "$ANDROID_SERIAL" install -r -g "$BUILD_DIR/$apk.apk"
     done
     echo "build-apps: device-verified (installed)"
 else
-    echo "build-apps: not device-verified (device smoke is opt-in: ACOS_DEVICE_SMOKE=1 ANDROID_SERIAL=...)"
+    echo "build-apps: not device-verified (device smoke is opt-in: RAYDO_DEVICE_SMOKE=1 ANDROID_SERIAL=...)"
 fi
 
 echo "build-apps: done -> $BUILD_DIR/*.apk"

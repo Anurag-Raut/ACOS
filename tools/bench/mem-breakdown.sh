@@ -4,12 +4,12 @@
 # Why this exists (W34 §6.7): `tools/verify/run-suite.sh` samples `memory.current` of
 # the cgroup the *runner* is in. Two problems make that denominator unusable:
 #
-#   1. SCOPE. `acos-art` creates the guest's cgroup with `systemd-run --scope`,
+#   1. SCOPE. `raydo-art` creates the guest's cgroup with `systemd-run --scope`,
 #      which lands as a *sibling* scope under app.slice, not as a child of the
 #      job scope. The job scope therefore does not contain the guest at all:
-#      run-suite's "job GiB.min" is python + acos + host-side page cache only.
+#      run-suite's "job GiB.min" is python + raydo + host-side page cache only.
 #   2. COMPOSITION. cgroup v2 charges shared read-only page cache (the 860 MiB
-#      ART sysroot, the 63 MiB debug `acos` binary, PNG/verdict writes) to
+#      ART sysroot, the 63 MiB debug `raydo` binary, PNG/verdict writes) to
 #      whichever cgroup faults it in first. That is not the task's cost; it
 #      makes the same binary swing >1.7x depending on what another live cgroup
 #      already cached.
@@ -20,7 +20,7 @@
 #   * every guest/child cgroup the run creates (discovered from the launcher's
 #     own `<run>/cgroup` evidence file and from sibling `run-*.scope` roots that
 #     hold our descendants);
-#   * per-process PSS/RSS (guest dalvikvm64, acos-art + bwrap, host acos).
+#   * per-process PSS/RSS (guest dalvikvm64, raydo-art + bwrap, host raydo).
 # and reports integrals (GiB.min) and peaks for each *component* and each
 # *phase* (boot | launch | steps | teardown), plus the labelled denominators:
 #
@@ -46,8 +46,8 @@
 #                    scenario path (default T07)
 #   --reps N         repetitions in this process (default 1; repeatability needs
 #                    fresh *scopes*, so call it once per guarded invocation)
-#   --acos PATH      acos binary (default $ACOS_SUITE_ACOS, then target/debug)
-#   --acos-art PATH  launcher binary (default $ACOS_ART_BIN, then target/debug)
+#   --raydo PATH      raydo binary (default $RAYDO_SUITE_RAYDO, then target/debug)
+#   --raydo-art PATH  launcher binary (default $RAYDO_ART_BIN, then target/debug)
 #   --env K=V        extra env for the task (repeatable) -- experiments
 #   --label TEXT     label stored in the JSON (e.g. "baseline", "heap-96m")
 #   --out FILE       JSON output (default results/bench/mem-<UTC>.json)
@@ -59,7 +59,7 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-export ACOS_MEM_ROOT="$ROOT"
+export RAYDO_MEM_ROOT="$ROOT"
 exec python3 -I - "$@" <<'PY'
 import datetime
 import json
@@ -69,7 +69,7 @@ import sys
 import time
 from pathlib import Path
 
-ROOT = Path(os.environ["ACOS_MEM_ROOT"])
+ROOT = Path(os.environ["RAYDO_MEM_ROOT"])
 sys.path.insert(0, str(ROOT / "tools/bench"))
 import benchlib  # noqa: E402  (sampler, denominators: shared with run-suite.sh W45)
 
@@ -94,12 +94,12 @@ def die(msg, code=2):
 
 
 def parse(argv):
-    o = {"task": "T07", "reps": 1, "acos": None, "acos_art": None, "env": [],
+    o = {"task": "T07", "reps": 1, "raydo": None, "raydo_art": None, "env": [],
          "label": "baseline", "out": None, "interval": 0.1, "host_gate": True}
     i = 0
     while i < len(argv):
         a = argv[i]
-        if a in ("--task", "--reps", "--acos", "--acos-art", "--env", "--label",
+        if a in ("--task", "--reps", "--raydo", "--raydo-art", "--env", "--label",
                  "--out", "--interval"):
             if i + 1 >= len(argv):
                 die(f"{a} needs a value")
@@ -226,18 +226,18 @@ def phase_windows(t_start, verdict, session_timing):
     }
 
 
-def one_rep(task, scenario, opts, acos, acos_art, rep, extra_env):
+def one_rep(task, scenario, opts, raydo, raydo_art, rep, extra_env):
     art = SCRATCH / stamp() / Path(scenario).stem / f"r{rep}"
     art.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ)
     env.update(extra_env)
-    env["ACOS_ART_BIN"] = acos_art
-    cmd = [acos, "verify", str(scenario), "--engine", "art", "--json",
+    env["RAYDO_ART_BIN"] = raydo_art
+    cmd = [raydo, "verify", str(scenario), "--engine", "art", "--json",
            "--artifacts", str(art)]
     job = benchlib.cgroup_path()
     if job is None:
         die("cannot resolve this process's cgroup (no cgroup v2 0:: entry)")
-    info_dirs = [env.get("ACOS_ART_DATA"), str(SCRATCH)]
+    info_dirs = [env.get("RAYDO_ART_DATA"), str(SCRATCH)]
     sampler = benchlib.ScopeSampler(job, interval=opts["interval"],
                                     info_dirs=info_dirs)
     sampler.start()
@@ -407,7 +407,7 @@ def aggregate(paths):
             "rows": rs,
             "stats": {f: benchlib.stats([x[f] for x in rs if x.get(f) is not None])
                       for f in fields}}
-    out = {"schema": "acos-mem-breakdown-aggregate/2", "utc": utc_now(),
+    out = {"schema": "raydo-mem-breakdown-aggregate/2", "utc": utc_now(),
            "rows": rows, "groups": stats}
     print("%-6s %-10s %-30s %3s %-10s %-10s %-10s %-9s" % (
         "task", "label", "env", "n", "primary", "resident", "job_all", "peakMiB"))
@@ -444,10 +444,10 @@ def main():
     scenario = scenario_path(opts["task"])
     if not scenario.exists():
         die(f"missing scenario {scenario}")
-    acos = opts["acos"] or os.environ.get("ACOS_SUITE_ACOS") or str(ROOT / "target/debug/acos")
-    acos_art = (opts["acos_art"] or os.environ.get("ACOS_ART_BIN")
-                or str(ROOT / "target/debug/acos-art"))
-    for b in (acos, acos_art):
+    raydo = opts["raydo"] or os.environ.get("RAYDO_SUITE_RAYDO") or str(ROOT / "target/debug/raydo")
+    raydo_art = (opts["raydo_art"] or os.environ.get("RAYDO_ART_BIN")
+                or str(ROOT / "target/debug/raydo-art"))
+    for b in (raydo, raydo_art):
         if not Path(b).exists():
             die(f"binary not found: {b}")
     extra_env = {}
@@ -456,7 +456,7 @@ def main():
         if not sep:
             die(f"--env expects K=V, got {kv!r}")
         extra_env[k] = v
-    inside_lock = bool(os.environ.get("ACOS_ART_DATA"))
+    inside_lock = bool(os.environ.get("RAYDO_ART_DATA"))
     gate = (benchlib.host_gate(ROOT, check_lock=not inside_lock)
             if opts["host_gate"] else None)
     if gate and not gate["ok"]:
@@ -464,7 +464,7 @@ def main():
               file=sys.stderr)
     reps = []
     for r in range(1, opts["reps"] + 1):
-        rep = one_rep(opts["task"], scenario, opts, acos, acos_art, r, extra_env)
+        rep = one_rep(opts["task"], scenario, opts, raydo, raydo_art, r, extra_env)
         if rep["rc"] != 0 or rep["verdict"] != "pass":
             # Observed on this host (W41): a fresh `systemd-run --user --scope`
             # created back-to-back with a retiring one can fail before the guest
@@ -472,7 +472,7 @@ def main():
             # the failed attempt in the record rather than hiding it.
             first = {k: rep.get(k) for k in ("rc", "verdict", "utc", "stderr_tail")}
             time.sleep(2)
-            rep = one_rep(opts["task"], scenario, opts, acos, acos_art, r, extra_env)
+            rep = one_rep(opts["task"], scenario, opts, raydo, raydo_art, r, extra_env)
             rep["retried_after"] = first
         reps.append(rep)
     fields = {
@@ -492,7 +492,7 @@ def main():
     summary = {k: benchlib.stats([v for v in vs if v is not None]) for k, vs in fields.items()}
     passed = [r for r in reps if r["verdict"] == "pass"]
     out = {
-        "schema": "acos-mem-breakdown/2",
+        "schema": "raydo-mem-breakdown/2",
         "utc_start": reps[0]["utc"] if reps else utc_now(),
         "retried": [r["rep"] for r in reps if r.get("retried_after")],
         "utc_finish": utc_now(),
@@ -500,7 +500,7 @@ def main():
         "label": opts["label"],
         "scenario": reps[0]["scenario"] if reps else None,
         "engine": "art",
-        "binaries": {"acos": acos, "acos_art": acos_art},
+        "binaries": {"raydo": raydo, "raydo_art": raydo_art},
         "env": extra_env,
         "host_gate": gate,
         "verified": f"{len(passed)}/{len(reps)}",

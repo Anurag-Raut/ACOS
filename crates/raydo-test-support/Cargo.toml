@@ -1,0 +1,15 @@
+[package]
+name = "raydo-test-support"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Shared test-only helpers for Raydo (workspace fixture gate)."
+
+[lib]
+name = "raydo_test_support"
+path = "src/lib.rs"
+
+[dependencies]
+# `prereq`: the per-process skip summary is printed from an `atexit` hook.
+libc = "0.2"

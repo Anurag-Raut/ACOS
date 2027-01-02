@@ -1,13 +1,13 @@
-# ACOS — Benchmarks
+# Raydo — Benchmarks
 
-**Status:** methodology defined; **ACOS measurements exist**. The single
+**Status:** methodology defined; **Raydo measurements exist**. The single
 authoritative V1 table is **§9.8** (W176-A rerun at committed HEAD `a39c610`,
 2026-11-11): **9 PASS / 2 FAIL (M5, M9), all 11 legacy-gated metrics
 measured**. §9.1 (W160-A) and §9.7 (W165-A) are the earlier tables and
 measurement notes and are retained as history; their M8/M10/M11 rows are stale.
 §8.x is the wave-by-wave history that led there. The legacy baseline below is copied from
-the frozen ACVM repo and is a *reference*, not an ACOS result; nothing outside
-§9 may be used as an ACOS speed claim. **The ART D2 table is §12** (W39 rows plus the
+the frozen ACVM repo and is a *reference*, not an Raydo result; nothing outside
+§9 may be used as an Raydo speed claim. **The ART D2 table is §12** (W39 rows plus the
 W52 M11 row); its latest M11 row is **NOT_COMPARABLE** to the legacy-derived 24.4 bar,
 so §12 has **0 PASS, 1 NOISY, 5 NOT_COMPARABLE, 5 NOT_MEASURED** and no ART D2 PASS is
 claimed. §9.8 remains the Rust-VM table.
@@ -90,7 +90,7 @@ appear in the visual/live cases. Unsupported inputs must escalate/refuse.
 
 ---
 
-## 3. Legacy ACVM baseline (reference only — not an ACOS result)
+## 3. Legacy ACVM baseline (reference only — not an Raydo result)
 
 Copied from the frozen repo; full citations in
 `docs/reference/ACVM_INVENTORY.md` §2. **Caveats:** these are one host, one
@@ -124,7 +124,7 @@ direction means this engine is frozen.
 Note on the two core rows (added W57, 2026-11-12): the legacy "workset" column is
 defined by the cited source as **the core cgroup's anon + shmem**
 (`docs/reference/ACVM_INVENTORY.md` §2, `cgroup_mem`), so it is the same
-`CGROUP_ANON_SHMEM` type this document's ACOS rows measure; the anon-only and
+`CGROUP_ANON_SHMEM` type this document's Raydo rows measure; the anon-only and
 `memory.current` components of the same W1/v9 runs are 203.4 / 285.7 MiB and
 301.1 / 409.9 MiB. §12.1 relies on this when it rejects the mixed-type M11 bar for
 its other two inputs, not for the 206.0 MiB core.
@@ -140,9 +140,9 @@ overrides correctness, compatibility or isolation.**
 
 ---
 
-## 4. ACOS results (superseded by §9)
+## 4. Raydo results (superseded by §9)
 
-The authoritative ACOS measurement table is **§9** (raw artifact
+The authoritative Raydo measurement table is **§9** (raw artifact
 `results/bench/v1-2026-11-11-051824.json`). This section is kept as the original
 blank template and must not be filled: a row may only be added with a
 reproducible artifact path and method record, never a pre-filled estimate.
@@ -155,7 +155,7 @@ reproducible artifact path and method record, never a pre-filled estimate.
 
 ```yaml
 date: 2026-...
-commit: <acos git sha>
+commit: <raydo git sha>
 host: {cpu, threads, ram_total, ram_available_at_start, loadavg1, zram/swap}
 fixture: {path, sha256, package, activity, api_level, abi}
 image/toolchain: {verified-built-by, rustc, sdk build-tools}
@@ -173,17 +173,17 @@ notes/regressions: ...
 Every tracked metric is an **acceptance gate for every capability**
 (`SPEC.md` D2). Each metric below must be reported against the legacy ACVM
 baseline with **≥20 repetitions, p50/p95**, the metric type stated and the
-cold/warm state stated. Every metric where ACOS is **worse than legacy must be
+cold/warm state stated. Every metric where Raydo is **worse than legacy must be
 listed explicitly with a plan** — regressions and gaps are reported, never
 hidden. Correctness and **zero false passes** gate every speed claim.
 
 Legacy values are reference only (`docs/reference/ACVM_INVENTORY.md` §2); they
 are one frozen host/image set and are not directly comparable across metric
-types. ACOS values: **measured in §9.1** (commit `67b3985`, 2026-11-11, release;
+types. Raydo values: **measured in §9.1** (commit `67b3985`, 2026-11-11, release;
 see §9 for the current 4 PASS / 7 FAIL result). The table below is the frozen
 gate definition; §9.1 is the result.
 
-| # | Metric | Definition (type) | Legacy baseline (ACVM) | ACOS (empty) | Gate |
+| # | Metric | Definition (type) | Legacy baseline (ACVM) | Raydo (empty) | Gate |
 |---|---|---|---|---|---|
 | M1 | Fixed idle core memory | settled core, anon+shmem (also `memory.current`, PSS) | W1 206.0 / v9 303.9 MiB; reads span 259–322 MiB across host states | — | V1 §6.1 |
 | M2 | Incremental memory per session at N=5 | `(loaded−bare)/5`, anon+shmem | 78.7 MiB (v9); 33.2 MiB (W2 opt-in) | — | V1 §6.1 |
@@ -218,14 +218,14 @@ versions. See `docs/V1.md` §6 and §4.1 method record.
   fresh frame (V1 §1.3).
 
 > **Note:** the existing legacy benchmark harness (`bench/compare.py`) encodes
-> the legacy must-have metric set; ACOS must implement its own runner for M1–M11.
-> Until then, **no ACOS benchmark row or speed claim exists.**
+> the legacy must-have metric set; Raydo must implement its own runner for M1–M11.
+> Until then, **no Raydo benchmark row or speed claim exists.**
 
 ---
 
 ## 7. Baseline comparisons still to obtain
 
-1. An **ACOS-native** H0 run (APK/DEX parse) on the fixture corpus.
+1. An **Raydo-native** H0 run (APK/DEX parse) on the fixture corpus.
 2. The first **H2** execution of a real compiled DEX fixture vs. `jvm-reference`,
    with an explicit fidelity label.
 3. A whole-job **GiB-minute** baseline, even a poor one, before any optimisation
@@ -235,23 +235,23 @@ versions. See `docs/V1.md` §6 and §4.1 method record.
 
 ---
 
-## 8. ACOS V1 metrics harness + first ACOS results (2026-11-10)
+## 8. Raydo V1 metrics harness + first Raydo results (2026-11-10)
 
-The harness now exists: `tools/bench/bench-acos.sh` drives `acos bench <metric>`
-(`crates/acos-cli/src/bench.rs`). Every command emits a standard
-`acos-protocol` envelope (re-parsed and invariant-checked before printing), and
+The harness now exists: `tools/bench/bench-raydo.sh` drives `raydo bench <metric>`
+(`crates/raydo-cli/src/bench.rs`). Every command emits a standard
+`raydo-protocol` envelope (re-parsed and invariant-checked before printing), and
 every result carries its metric type, unit and cold/warm state.
 
 ```sh
-tools/bench/bench-acos.sh                     # measure everything that exists today (>=20 samples)
-tools/bench/bench-acos.sh --quick             # 3 samples: smoke test, NOT a claim
-tools/bench/bench-acos.sh --check             # regression gate vs results/bench/baseline.json
-tools/bench/bench-acos.sh --check --from-run results/bench/run-<stamp>.json
-tools/bench/bench-acos.sh --profile dev       # unoptimised build (default: release)
+tools/bench/bench-raydo.sh                     # measure everything that exists today (>=20 samples)
+tools/bench/bench-raydo.sh --quick             # 3 samples: smoke test, NOT a claim
+tools/bench/bench-raydo.sh --check             # regression gate vs results/bench/baseline.json
+tools/bench/bench-raydo.sh --check --from-run results/bench/run-<stamp>.json
+tools/bench/bench-raydo.sh --profile dev       # unoptimised build (default: release)
 ```
 
 Artifacts: `results/bench/run-<stamp>.json` (envelopes + host/commit/method
-record), `results/bench/REPORT.md` (ACOS-vs-legacy table for every row above),
+record), `results/bench/REPORT.md` (Raydo-vs-legacy table for every row above),
 `results/bench/baseline.json` (committed gate: 14 rows, tolerance 25 % or the
 measured p95/p50 spread, whichever is larger; exits non-zero on a regression).
 
@@ -262,7 +262,7 @@ profile, 20 samples/metric (memory: 5 fresh processes per N), host 32 threads /
 60 GiB, kernel 7.2.11-arch1-1, rustc 1.90.0, loadavg1 3.01. Fidelity
 `native-runtime` — **not** ART-verified.
 
-| Metric | ACOS | Type | Cold/warm | Evidence |
+| Metric | Raydo | Type | Cold/warm | Evidence |
 |---|---|---|---|---|
 | process spawn → `Vm` ready | 20.841 ms p50 / 21.873 ms p95 | wall (parent-measured) | cold | `result.process-start` |
 | `Vm::new` (boot classpath) | 16.415 / 17.125 ms | wall | cold | `result.boot-attach.vm_ready_ms` |
@@ -288,9 +288,9 @@ profile, 20 samples/metric (memory: 5 fresh processes per N), host 32 threads /
 | interpreter `05_branches_loops` | 22.663 / 22.905 ms, 49 732 insns, 2.19 M insn/s | wall + counters | cold | `result.interpreter` |
 | interpreter `09_strings` | 24.559 / 25.260 ms, 143 608 insns, 5.85 M insn/s | wall + counters | cold | `result.interpreter` |
 
-### 8.2 ACOS vs legacy (§3/§5), every row
+### 8.2 Raydo vs legacy (§3/§5), every row
 
-| Row | Legacy | ACOS | Verdict |
+| Row | Legacy | Raydo | Verdict |
 |---|---|---|---|
 | M1 fixed idle core | 206.0 MiB (W1) / 303.9 MiB (v9) anon+shmem | 155.0 MiB anon+shmem booted; 26.2 MiB Vm-only | **better** (−24.8 % vs W1); states differ (see note) |
 | M2 per-session at N=5 | 78.7 MiB (v9) anon+shmem | 43.0 MiB/session | **better** (−45.3 %) |
@@ -315,9 +315,9 @@ profile, 20 samples/metric (memory: 5 fresh processes per N), host 32 threads /
 ### 8.3 Worse than legacy — explicit, with plan
 
 1. **RESOLVED for N≥2: per-session memory.** The immutable boot classpath is
-   now shared through `acos_dex::cache::BootCache` (raw bytes + parsed
+   now shared through `raydo_dex::cache::BootCache` (raw bytes + parsed
    `DexFile` + compact class index, keyed by file fingerprint) and
-   `acos_vm::codecache` (decoded `MethodCode`, keyed by `DexFile::id` +
+   `raydo_vm::codecache` (decoded `MethodCode`, keyed by `DexFile::id` +
    `code_off`), both process-global `Arc` caches. Measured: N=5 incremental
    **43.0 MiB/session vs 78.7 MiB legacy (−45.3 %, better)**, marginal N=5→10
    **14.3 vs ~99.3 MiB (−85.6 %, better)**, N=20 total **430.0 MiB** for 20
@@ -329,9 +329,9 @@ profile, 20 samples/metric (memory: 5 fresh processes per N), host 32 threads /
    sessions; zygote-like template proposed for untrusted N):
    `results/bench/MEMORY_PROFILE.md`.
 2. **Vm-only core is not comparable to the legacy bare core as a like-for-like
-   claim.** ACOS parses boot-classpath DEX lazily (40 classes at `Vm` ready), so
+   claim.** Raydo parses boot-classpath DEX lazily (40 classes at `Vm` ready), so
    its 26.2 MiB is a leaner state than a legacy core that had its image loaded.
-   The honest ACOS number to quote against a booted legacy core is the 155.0 MiB
+   The honest Raydo number to quote against a booted legacy core is the 155.0 MiB
    booted state.
 3. **M9 is only half-measured.** `Runtime::with_host` installs one
    process-global Binder transport (`install_transport`), so N live runtimes are
@@ -343,9 +343,9 @@ profile, 20 samples/metric (memory: 5 fresh processes per N), host 32 threads /
 
 | Metric | Dependency |
 |---|---|
-| cold start → first correct frame (M3) | `acos-render` is not bound to the graphics natives; no frame exists to be correct |
+| cold start → first correct frame (M3) | `raydo-render` is not bound to the graphics natives; no frame exists to be correct |
 | worker create → correct frame (M4) | no worker-create path + renderer |
-| fresh screenshot (M5) | `acos-render` capture + request/cause frame sequencing |
+| fresh screenshot (M5) | `raydo-render` capture + request/cause frame sequencing |
 | reset → ready (M6) | no reset implementation (`ResetRequest` is protocol-only) |
 | UI tree with text (M7) | UI-tree bridge not wired (`UiNode`/`UiTree` are protocol-only) |
 | action → state (M8) | input injection + UI tree |
@@ -353,7 +353,7 @@ profile, 20 samples/metric (memory: 5 fresh processes per N), host 32 threads /
 | verified tasks / GiB-minute (M11) | T01–T12 suite + job-cgroup accounting |
 | N=20 workers (V1 §5.1) | per-session Binder transports (see 8.3.3) |
 
-`acos bench <metric>` for any of these returns `status: unsupported` with the
+`raydo bench <metric>` for any of these returns `status: unsupported` with the
 dependency in the message — it never returns a number.
 
 ### 8.5 Method notes / limits of this run
@@ -363,7 +363,7 @@ dependency in the message — it never returns a number.
   `likelySubtags` resource bundle) and the phase wall time is reported as-is,
   not as a success.
 - Boot-stage timings are produced by a probe that mirrors
-  `acos_runtime::boot::boot_app_process` call-for-call (same public API, same
+  `raydo_runtime::boot::boot_app_process` call-for-call (same public API, same
   order) and fails loudly if the attach handshake is not recorded. Per-stage
   class/`<clinit>`/instruction/native counts come from one extra **traced**
   probe so tracing overhead never inflates a timed sample.
@@ -372,7 +372,7 @@ dependency in the message — it never returns a number.
 - Idle-CPU windows are 5 s each in a fresh process after boot+bind; 20 windows.
 - No `/usr/bin/time`, no `/tmp` scratch, one `tools/guard/guarded.sh` scope per
   metric, `CARGO_TARGET_DIR` respected.
-- This section is the only place ACOS results are recorded; §4's table stays
+- This section is the only place Raydo results are recorded; §4's table stays
   empty on purpose (single authoritative table, §8.1).
 
 ### 8.6 Interpreter hot-path wave w25a (2026-11-10, commit f1b0876)
@@ -380,7 +380,7 @@ dependency in the message — it never returns a number.
 Profile: no `perf`/`samply` on the host, so the profile used the interpreter's
 own counters (`vmbench --ops`, which routes every instruction through the
 general path and prints the opcode histogram) plus per-opcode before/after wall
-time on the `crates/acos-vm/benches/java` programs. Builds: `release`, own
+time on the `crates/raydo-vm/benches/java` programs. Builds: `release`, own
 `CARGO_TARGET_DIR=.cache/target-w25a`, `CARGO_BUILD_JOBS=6`, every command under
 `tools/guard/guarded.sh`. Each timed row is **p50 over 5 fresh processes, each
 `best-of-2` internal repetitions** (10 samples per program); spread is
@@ -441,13 +441,13 @@ Correctness for the wave (all on commit f1b0876 + these changes):
   and GC stress).
 * `tools/verify/diff-dexprogs.sh --corelib real`: **25 pass / 0 fail**; `--gc-stress`:
   **25 pass / 0 fail**.
-* `cargo test --release -p acos-vm -- --skip thousand_events`: every target
+* `cargo test --release -p raydo-vm -- --skip thousand_events`: every target
   green except the two `res_natives` cases, which **already fail at HEAD without
   these changes** (verified by reverting the wave patch and re-running);
-  `clippy --release -p acos-vm` reports no warning in any touched file (the one
+  `clippy --release -p raydo-vm` reports no warning in any touched file (the one
   warning is the pre-existing `let_unit_value` in `natives/fwk_surface.rs`).
 
-Interpreter-metric rerun (`tools/bench/bench-acos.sh interpreter`,
+Interpreter-metric rerun (`tools/bench/bench-raydo.sh interpreter`,
 `run-2026-11-10-205045.json`, loadavg1 4.80): `02_int_arith` 16.048 ms p50 /
 18.218 p95, `05_branches_loops` 15.054 / 16.372, `09_strings` 19.730 / 25.791.
 That metric's wall covers `Vm::new` (boot/native bring-up) as well as
@@ -490,14 +490,14 @@ application DEX), so its numbers are a different scope from `sessions-shared`
 Determinism / isolation in this run: all five `N` produced exactly **one**
 distinct `(exit_code, stdout)` (`distinct_outputs_max = 1`), `failed = 0`,
 `panics = 0`, `timeouts = 0`, `restore_failures = 0`. The acceptance tests
-(`crates/acos-runtime/tests/session_pool.rs`) additionally prove determinism
+(`crates/raydo-runtime/tests/session_pool.rs`) additionally prove determinism
 across `N`, `catch_unwind` panic isolation with lazy replacement, reset
 equivalence on a stateful program, and wall-watchdog killing of an infinite
 loop.
 
 Comparison (different scope — stated, never a like-for-like speed claim):
 
-| Row | Legacy | ACOS SessionPool | Verdict |
+| Row | Legacy | Raydo SessionPool | Verdict |
 |---|---|---|---|
 | `reset --app` cmd / → frame | 110.3 ms / 748.1 ms p50 | 2.41 ms p50 (N=1) restore-to-clean core | `not-comparable` (legacy is app-scoped and frame-timed) |
 | per-session memory | 78.7 MiB N=5 (v9) anon+shmem | 39.06 MiB total at N=5 (7.81 MiB/session) | `better`, different scope (core VM, not booted app) |
@@ -506,7 +506,7 @@ Comparison (different scope — stated, never a like-for-like speed claim):
 | concurrent N | N=5 scorecard, N=10 | N=1/2/5/10/20 executed concurrently, deterministic | **M9 correctness half now measured** (for the agent's trusted, in-process core-VM workload) |
 
 Worse-than-legacy rows: none in the measurable set. This is **not** a win claim:
-legacy's frame/reset-to-ready numbers still have no ACOS counterpart.
+legacy's frame/reset-to-ready numbers still have no Raydo counterpart.
 
 Isolation (honest, full analysis in `results/bench/POOL_DESIGN.md`): the shared
 boot DEX and decoded code are immutable, but this pool is **in-process**. A
@@ -548,7 +548,7 @@ change was measured alone before being kept.
 The `java -Xint` column is OpenJDK 17 `-Xint` (confirmed `interpreted mode`,
 `TieredCompilation=false`) measured with the same wall-clock method on the same host,
 so it is a like-for-like **interpreted** comparison (it includes ~50-80 ms of JVM
-startup, so the steady-state gap is slightly larger than the raw ratio). The ACOS
+startup, so the steady-state gap is slightly larger than the raw ratio). The Raydo
 interpreter is still 3.6-5.6x behind HotSpot's template interpreter on the
 pure-dispatch loops (`Array` 3.6x, `Arith` 3.9x, `Loop` 4.4x, `Fields` 5.6x),
 1.16-1.51x behind on call-heavy programs (`StaticCall` 1.16x, `VirtualCall` 1.24x,
@@ -604,7 +604,7 @@ Correctness for the wave (worktree at `f1b0876` + these changes):
   added *after* `f1b0876` in a later commit; the `f1b0876` binary reports it
   unsupported, so it is excluded from this wave's 25/25 — `diff-dexprogs` classifies
   it as "unsupported", not "fail".)
-* `cargo clippy --release -p acos-vm --all-targets -- -D warnings`: clean in the
+* `cargo clippy --release -p raydo-vm --all-targets -- -D warnings`: clean in the
   worktree; on the current main tree the only two errors are pre-existing
   `unnecessary_cast` in `natives/fwk_input.rs` (a file this wave does not touch).
 
@@ -613,15 +613,15 @@ has since moved past `f1b0876` with W33-A/W35-A work in `interp.rs`/`vm.rs`/`hea
 so the patches were re-read and applied against the current text, never by
 overwriting whole files). Re-run on that tree:
 
-* `cargo check --release -p acos-vm --lib`: passes.
-* `cargo test --release -p acos-vm --test fast_path_equivalence`: 2/2 pass.
-* `cargo test --release -p acos-vm --test dexprogs -- --skip thousand_events`: 2/2
+* `cargo check --release -p raydo-vm --lib`: passes.
+* `cargo test --release -p raydo-vm --test fast_path_equivalence`: 2/2 pass.
+* `cargo test --release -p raydo-vm --test dexprogs -- --skip thousand_events`: 2/2
   pass (the main tree's newer corelib supports `26_regex_matrix`, so the full
   26/26 corpus is green).
 * `tools/verify/diff-dexprogs.sh --corelib real`: **26 pass / 0 fail / 0 unsupported**;
   `--gc-stress`: **26 pass / 0 fail / 0 unsupported**.
 
-Interpreter-metric rerun (`tools/bench/bench-acos.sh interpreter --runs 10`,
+Interpreter-metric rerun (`tools/bench/bench-raydo.sh interpreter --runs 10`,
 `run-2026-11-10-223843.json`, loadavg1 2.56, release): `02_int_arith`
 6.548 ms p50 / 7.434 p95, `05_branches_loops` 6.183 / 6.523, `09_strings`
 8.001 / 8.996. The metric's wall covers `Vm::new` (boot/native bring-up) as well as
@@ -638,10 +638,10 @@ Target: the §8.8 residuals on the pure-dispatch loops (`BenchLoop` 4.4x,
 This wave adds an **opt-in** typed-IR tier: each DEX method body is decoded once
 into a compact `&[Op]` program (operands pre-resolved, branch targets as IR
 indices, hot pairs fused into superinstructions) executed by a tight `match`
-loop over the same register file. It is enabled only by `ACOS_EXEC=ir`;
+loop over the same register file. It is enabled only by `RAYDO_EXEC=ir`;
 **default behaviour is unchanged**.
 
-Design (all in new file `crates/acos-vm/src/exec.rs`; hooks are localized):
+Design (all in new file `crates/raydo-vm/src/exec.rs`; hooks are localized):
 
 * `Op` is a small enum. The fused op this wave adds is `ArithLitIf` — any
   `<arith>/lit` (0xd0-0xe2) immediately followed by a conditional branch where
@@ -664,8 +664,8 @@ Design (all in new file `crates/acos-vm/src/exec.rs`; hooks are localized):
 
 Method: **10 interleaved off/on rounds per program, `vmbench` best-of-1 per
 round, p50 over the 10 samples**; `java -Xint` p50 over 5 runs, same host/window.
-Base = current main tree with `ACOS_EXEC` unset; tier = the same binary with
-`ACOS_EXEC=ir`. Builds `release`, own `CARGO_TARGET_DIR=.cache/target-w36a`,
+Base = current main tree with `RAYDO_EXEC` unset; tier = the same binary with
+`RAYDO_EXEC=ir`. Builds `release`, own `CARGO_TARGET_DIR=.cache/target-w36a`,
 every command under `tools/guard/guarded.sh` (ADR-0018).
 
 | Program | off p50 (ms) | ir p50 (ms) | speedup | off spread | ir spread | `java -Xint` p50 (ms) | ir / `-Xint` |
@@ -686,7 +686,7 @@ every command under `tools/guard/guarded.sh` (ADR-0018).
 Verdict: the tier is a clear win on the dispatch-bound loops (2.0-2.7x, closing
 roughly half the gap to `java -Xint`: Loop 4.4x → 2.1x, Arith 3.9x → 1.6x,
 Array 3.6x → 2.2x) and a small win or wash elsewhere. It is **kept, but default
-off** (`ACOS_EXEC=ir`), because `BenchFields`/`BenchGc` are still 4.7-5.6x behind:
+off** (`RAYDO_EXEC=ir`), because `BenchFields`/`BenchGc` are still 4.7-5.6x behind:
 the tier deliberately does not execute field ops, so the graph walk stays on the
 general path. Next step is per-VM quickening (resolved field offsets in a side
 vector indexed by IR instruction) so `iget`/`iput`/`sget`/`sput` become IR ops,
@@ -708,13 +708,13 @@ Rejected during the wave (measured, then reverted):
 Correctness for the wave (worktree = current main tree + `exec.rs`/frame/`interp`
 hooks):
 
-* `crates/acos-vm/tests/ir_equivalence.rs`: **2/2 pass** — every DEX corpus
+* `crates/raydo-vm/tests/ir_equivalence.rs`: **2/2 pass** — every DEX corpus
   program, byte-identical stdout/exit for IR vs the general interpreter, normal
   and GC-stress.
-* `tools/verify/diff-dexprogs.sh --corelib real` with `ACOS_EXEC=ir`: **26 pass / 0 fail
+* `tools/verify/diff-dexprogs.sh --corelib real` with `RAYDO_EXEC=ir`: **26 pass / 0 fail
   / 0 unsupported**; `--gc-stress`: **26 pass / 0 fail / 0 unsupported**.
-* `cargo clippy --release -p acos-vm --lib --tests -- -D warnings`: clean.
-* With `ACOS_EXEC` unset the only differences in the interpreter loop are a
+* `cargo clippy --release -p raydo-vm --lib --tests -- -D warnings`: clean.
+* With `RAYDO_EXEC` unset the only differences in the interpreter loop are a
   `Frame` field and a hoisted `exec::enabled()` check, so the default path is
   byte-for-byte the previous one (`ir_equivalence` also covers this via
   `count_opcodes`).
@@ -745,10 +745,10 @@ widths** (`0x52`-`0x6d`) into the IR and gives the tier its own quickening:
 
 Method: identical to §8.9 — **10 interleaved off/on rounds per program,
 `vmbench` best-of-1 per round, p50 over the 10 samples**; `java -Xint` p50 over
-5 runs, same host/window. Base = this wave's tree with `ACOS_EXEC` unset; tier
-= the same binary with `ACOS_EXEC=ir`. Builds `release`, own
+5 runs, same host/window. Base = this wave's tree with `RAYDO_EXEC` unset; tier
+= the same binary with `RAYDO_EXEC=ir`. Builds `release`, own
 `CARGO_TARGET_DIR=.cache/target-w39a`, every command under `tools/guard/guarded.sh`
-(ADR-0018). `ACOS_CORELIB=real`.
+(ADR-0018). `RAYDO_CORELIB=real`.
 
 | Program | off p50 (ms) | ir p50 (ms) | speedup | off spread | ir spread | `java -Xint` p50 (ms) | ir / `-Xint` |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -788,18 +788,18 @@ Decisions taken from measurement:
 
 Correctness for w39a (worktree = main tree + `exec.rs`/`interp.rs`/`vm.rs`):
 
-* `crates/acos-vm/tests/ir_equivalence.rs`: **2/2 pass** — every DEX corpus
+* `crates/raydo-vm/tests/ir_equivalence.rs`: **2/2 pass** — every DEX corpus
   program, byte-identical stdout/exit for IR vs the general interpreter, normal
   and GC-stress.
-* `tools/verify/diff-dexprogs.sh --corelib real` with `ACOS_EXEC=ir`: **27 pass / 0 fail
+* `tools/verify/diff-dexprogs.sh --corelib real` with `RAYDO_EXEC=ir`: **27 pass / 0 fail
   / 0 unsupported**; `--gc-stress`: **27 pass / 0 fail / 0 unsupported** (the
   27th fixture, `27_annotations_reflection`, landed concurrently with W38-A).
-* `cargo clippy --release -p acos-vm --lib --tests -- -D warnings`: clean.
-* Full `cargo test -p acos-vm --tests`: green except the two pre-existing
+* `cargo clippy --release -p raydo-vm --lib --tests -- -D warnings`: clean.
+* Full `cargo test -p raydo-vm --tests`: green except the two pre-existing
   `res_natives` `resolve=true` failures, reproduced with this wave’s three
   source files stashed (i.e. present on the base tree, unrelated to the tier).
 
-Default-on recommendation: **keep default-off.** With `ACOS_EXEC=ir` the tier is
+Default-on recommendation: **keep default-off.** With `RAYDO_EXEC=ir` the tier is
 now correct and a large win where it applies, but it is still a net wash on the
 allocation/GC-bound program and no faster than `fast_run` on some straight-line
 bodies (hence the loop gate). `ir_equivalence` plus the `--corelib real` 27/27
@@ -808,26 +808,26 @@ extra per-VM quickening state argue for an explicit opt-in until allocation is
 also tiered.
 
 
-### 8.10 Framework-init snapshot (ACOSSNAP): launch latency, W45-A (2026-11-11)
+### 8.10 Framework-init snapshot (RAYDOSNAP): launch latency, W45-A (2026-11-11)
 
-Target: cut app-launch latency (time from `acos launch` to `app_created` /
+Target: cut app-launch latency (time from `raydo launch` to `app_created` /
 first resume) by booting the framework once, snapshotting the quiescent
-`ActivityThread`-attached `Vm` (ACOSSNAP), and restoring per launch instead of
-re-running the framework boot. Ownership: `crates/acos-vm/src/snapshot.rs`,
-`crates/acos-runtime/src/session_pool.rs`, `crates/acos-cli/src/bench.rs`,
-`tools/bench/bench-acos.sh`.
+`ActivityThread`-attached `Vm` (RAYDOSNAP), and restoring per launch instead of
+re-running the framework boot. Ownership: `crates/raydo-vm/src/snapshot.rs`,
+`crates/raydo-runtime/src/session_pool.rs`, `crates/raydo-cli/src/bench.rs`,
+`tools/bench/bench-raydo.sh`.
 
 Run `results/bench/run-2026-11-11-001239.json` (commit `4687540`, `dev`
 profile, 20 samples/metric, host 32 threads / 60 GiB, `corelib real`,
 fixture `fixtures/build/apps/hello-views.apk`). New reproducible row:
-`tools/bench/bench-acos.sh --profile dev launch` (the `launch` metric is in the
-default `METRICS` list; `acos bench launch --runs 20 --warmup 2`). Fidelity
+`tools/bench/bench-raydo.sh --profile dev launch` (the `launch` metric is in the
+default `METRICS` list; `raydo bench launch --runs 20 --warmup 2`). Fidelity
 `native-runtime` — **not** ART-verified.
 
 `bench launch` measures two paths in one process (so the process-global boot
 DEX/decoded-code caches are equally warm):
 
-* **before** — the `acos launch` path today: `Runtime::standard_with`
+* **before** — the `raydo launch` path today: `Runtime::standard_with`
   (`Vm::new`) + `boot_app_process` (`open-apk`, `load-app-dex`,
   `prepare-main-looper`, `instantiate-activity-thread`, `attach-application`) +
   `bindApplication` + `Application.onCreate` + the launch `ClientTransaction` +
@@ -841,7 +841,7 @@ DEX/decoded-code caches are equally warm):
 |---|---:|---:|---|
 | `Vm` ready (`Vm::new`) | 5.396 / 11.522 | — | part of `restore_ms` after |
 | framework boot (`boot_app_process` stages) | 66.545 / 126.268 | — | replaced by `restore_ms` |
-| `Vm::restore` from ACOSSNAP | — | 55.282 / 62.592 | re-links 332 classes from the boot DEX |
+| `Vm::restore` from RAYDOSNAP | — | 55.282 / 62.592 | re-links 332 classes from the boot DEX |
 | app DEX load/short stage | — | 0.048 / 0.055 | |
 | `attachApplication` → `bindApplication` | 9.445 / 17.847 | 11.134 / 12.389 | |
 | `Application.onCreate` phase | 0.0 / 0.0 | 0.0 / 0.0 | blocked in both (see below) |
@@ -852,14 +852,14 @@ DEX/decoded-code caches are equally warm):
 Template (paid once, amortized over launches): boot `92.413 ms`, snapshot
 `0.956 ms`, snapshot size **221 324 B**, 332 classes.
 
-ACOS-vs-legacy (BENCHMARKS.md §3 / `results/bench/baseline.json`):
+Raydo-vs-legacy (BENCHMARKS.md §3 / `results/bench/baseline.json`):
 
-| row | legacy ACVM | ACOS before | ACOS after | verdict |
+| row | legacy ACVM | Raydo before | Raydo after | verdict |
 |---|---|---|---|---|
 | `M3` cold start → first correct frame | 3.620 s | 144.407 ms (`launch` before, no frame) | 141.714 ms (no frame) | `not-comparable` (no renderer; different metric) |
 | `M4` worker create → correct frame | 1.251–1.343 s | — | 84.494 ms launch phases | `not-comparable` (no frame) |
-| `boot-attach.boot_ms.p50` (`baseline.json`) | 95.115 ms (ACOS baseline) | 66.545 ms | — | framework boot only; the `launch` row is larger |
-| `bind-app.attach_to_bind_ms.p50` (`baseline.json`) | 3.760 ms (ACOS baseline) | 9.445 ms | 11.134 ms | same order; host load differs |
+| `boot-attach.boot_ms.p50` (`baseline.json`) | 95.115 ms (Raydo baseline) | 66.545 ms | — | framework boot only; the `launch` row is larger |
+| `bind-app.attach_to_bind_ms.p50` (`baseline.json`) | 3.760 ms (Raydo baseline) | 9.445 ms | 11.134 ms | same order; host load differs |
 
 **Correctness.** `tools/verify/diff-dexprogs.sh --corelib real` on the same worktree:
 **27 pass / 0 fail / 0 unsupported** (`results/vm/dexprogs-w45a-real.json`).
@@ -905,7 +905,7 @@ sampling profile (`LD_PRELOAD=/usr/lib/libprofiler.so`, 500 Hz,
 release binary's debug info.
 
 **Profile (BenchGc, 1546 samples).** Time is dominated by dispatch, not the
-allocator: `acos_vm::dispatch::fast_op` + `advance`, `acos_vm::interp::execute`,
+allocator: `raydo_vm::dispatch::fast_op` + `advance`, `raydo_vm::interp::execute`,
 and `Arc<MethodCode>` clone/drop in the frame push/pop path. `Vm::alloc`
 (`interp.rs:860` in the base binary) is ~1.4 % of samples, the mark/sweep ~9 %
 (53 ms of a 0.6 s run is `gc_ms`), and the libc allocator frames are low single
@@ -931,7 +931,7 @@ the tier deliberately never holds `&mut Vm` (see §8.9.1).
 
 Method: **5 interleaved before/after rounds per program, `vmbench` best-of-3
 per round, min reported**; `java -Xint` is OpenJDK 17, the same wall method.
-`ACOS_CORELIB=real` except `BenchString`, which hangs under `real` at HEAD for
+`RAYDO_CORELIB=real` except `BenchString`, which hangs under `real` at HEAD for
 both binaries and is measured with the default bootstrap corelib (as in §8.8).
 Host 32 threads, loadavg1 3–5 (other agents building concurrently).
 
@@ -953,9 +953,9 @@ arena, both outside a semantics-preserving patch of this size.
 Correctness for the wave (worktree = HEAD `ca5e527` + the kept change):
 
 * `tools/verify/diff-dexprogs.sh --corelib real`: **27 pass / 0 fail / 0 unsupported**;
-  `--gc-stress`: **27 / 0 / 0**; `ACOS_EXEC=ir`: **27 / 0 / 0**; `ACOS_EXEC=ir`
+  `--gc-stress`: **27 / 0 / 0**; `RAYDO_EXEC=ir`: **27 / 0 / 0**; `RAYDO_EXEC=ir`
   `--gc-stress`: **27 / 0 / 0**.
-* `cargo clippy --release -p acos-vm --lib --tests -- -D warnings`: clean.
+* `cargo clippy --release -p raydo-vm --lib --tests -- -D warnings`: clean.
 * `#![forbid(unsafe_code)]` untouched; the change only moves the existing
   `array_len_fits` check onto the hot path and copies no `String` on success.
 
@@ -965,10 +965,10 @@ allocation-tier design, not more heap bookkeeping.
 
 ### 8.13 Shared linked boot metadata: `Vm::restore` cost, W64-A / T-43 (2026-11-11)
 
-Target: cut `Vm::restore` (the framework ACOSSNAP restore of §8.10) and the
+Target: cut `Vm::restore` (the framework RAYDOSNAP restore of §8.10) and the
 per-session class re-link by sharing the **immutable linked class metadata**
-across VMs. Ownership: `crates/acos-vm/src/snapshot.rs`, `crates/acos-vm/src/vm.rs`
-(class link/cache construction), `crates/acos-runtime/src/session_pool.rs`.
+across VMs. Ownership: `crates/raydo-vm/src/snapshot.rs`, `crates/raydo-vm/src/vm.rs`
+(class link/cache construction), `crates/raydo-runtime/src/session_pool.rs`.
 
 **What changed.** `Vm::snapshot()` now records, once per
 `(boot-DEX fingerprint, corelib, order-sensitive class-descriptor hash)`, an
@@ -989,7 +989,7 @@ from the image falls back to the old relink path and records its own image; the
 **first** restore of a class set in a fresh process still pays that relink.
 
 Measurements (worktree of HEAD `aac0502`, `dev` profile,
-`CARGO_TARGET_DIR=.cache/target-w64a`, `tools/bench/bench-acos.sh --profile dev launch`,
+`CARGO_TARGET_DIR=.cache/target-w64a`, `tools/bench/bench-raydo.sh --profile dev launch`,
 20 samples, host 32 threads / 60 GiB, loadavg ≈ 5–6 during the runs, corelib
 `real`, fixture `fixtures/build/apps/hello-views.apk`). "before" = the same
 tree with the T-43 diff stashed (relink path); "after" = the diff applied.
@@ -1020,7 +1020,7 @@ total; the remaining 159.2 ms is the launch chain outside this change
 framework work, not a stubbed pass). That arm is owned by the runtime/launch
 waves, not T-43.
 
-**SessionPool memory** (`acos bench sessions-pool --sessions 5,16 --runs 3`,
+**SessionPool memory** (`raydo bench sessions-pool --sessions 5,16 --runs 3`,
 fresh child per N, `anon+shmem` p50, real corelib, `02_int_arith`):
 
 | metric | before | after |
@@ -1039,13 +1039,13 @@ bounded.
 * `tools/verify/diff-dexprogs.sh --corelib real`: **27 pass / 0 fail / 0 unsupported**
   (`results/vm/dexprogs-w64a-real-normal.json`); `--gc-stress`: **27 / 0 / 0**
   (`results/vm/dexprogs-w64a-real-gc-stress.json`).
-* `cargo test -p acos-vm --test snapshot`: **16 passed** (determinism,
+* `cargo test -p raydo-vm --test snapshot`: **16 passed** (determinism,
   idempotence, 100-cycle stability, mismatch refusal, real regex);
-  `cargo test -p acos-runtime --test session_pool`: **4 passed** (reset
+  `cargo test -p raydo-runtime --test session_pool`: **4 passed** (reset
   isolation, panic isolation, deterministic across worker counts, wall guard).
-* `cargo clippy -p acos-vm -p acos-dex --lib --no-deps -- -D warnings`: clean.
+* `cargo clippy -p raydo-vm -p raydo-dex --lib --no-deps -- -D warnings`: clean.
   (A workspace-wide `cargo clippy --all-targets -D warnings` still fails on a
-  pre-existing `acos-framework-natives` lint at HEAD, unrelated to this diff.)
+  pre-existing `raydo-framework-natives` lint at HEAD, unrelated to this diff.)
 * `snapshot_probe --corelib real --dex 09_strings --iters 5`: outputs
   **5/5 identical** to the fresh path, `determinism_byte_equal` and
   `idempotence_byte_equal` true; 40-class restore p50 2.34 ms (from 5.8 ms).
@@ -1061,34 +1061,34 @@ here; (b) the launch-total target needs the launch chain, not restore.
 ### 8.14 On-disk boot-image cache (T-43b / W96-A): cold-process framework bring-up (2026-11-11)
 
 Target: let a fresh process skip the framework boot by loading the
-framework-init `ACOSSNAP` (W45-A) from a content-addressed on-disk cache
-(T-43b). Ownership: `crates/acos-runtime/src/boot_image_cache.rs` (new),
-`crates/acos-runtime/src/session_pool.rs`, `crates/acos-vm/src/snapshot.rs`
+framework-init `RAYDOSNAP` (W45-A) from a content-addressed on-disk cache
+(T-43b). Ownership: `crates/raydo-runtime/src/boot_image_cache.rs` (new),
+`crates/raydo-runtime/src/session_pool.rs`, `crates/raydo-vm/src/snapshot.rs`
 (additive `boot_dir_fingerprint`). The cache key is FNV-1a over the
 boot-classpath definition plus the path/size/mtime of every
-`dex/<jar>/classes*.dex`, the ACOS package version and the cache format
-version. Entries are validated on load by magic, format version, ACOS version,
+`dex/<jar>/classes*.dex`, the Raydo package version and the cache format
+version. Entries are validated on load by magic, format version, Raydo version,
 key, payload length and a 64-bit FNV-1a payload checksum; a
 short/oversized/corrupt entry is a **miss** that falls back to the real boot.
-Writes are `tmp + fsync + rename` into a private `0700` dir (`ACOS_CACHE_DIR`
-or `~/.cache/acos`), guarded by an `O_EXCL` lock, with size-bounded LRU
+Writes are `tmp + fsync + rename` into a private `0700` dir (`RAYDO_CACHE_DIR`
+or `~/.cache/raydo`), guarded by an `O_EXCL` lock, with size-bounded LRU
 eviction. The crate is `#![forbid(unsafe_code)]`, so an entry is read into a
 `Vec` under a 64 MiB cap (no `mmap`).
 
 Method: clean worktree of HEAD `7360183`, `CARGO_TARGET_DIR=.cache/target-w96a`,
 `CARGO_PROFILE_DEV_DEBUG=0`, `dev` profile, host 32 threads / 60 GiB, corelib
 `real`, fixture `fixtures/build/apps/counter.apk`. 5 interleaved before/after
-rounds, each round a fresh process running `acos bench launch --runs 1`:
-**before** = `ACOS_BOOT_CACHE=0` (full `Vm::new` + `prepareMainLooper` +
-`new ActivityThread` + `attach` + ACOSSNAP capture); **after** = warm
-`ACOS_CACHE_DIR` (disk load + checksum + `Vm::restore`, which relinks the 338
+rounds, each round a fresh process running `raydo bench launch --runs 1`:
+**before** = `RAYDO_BOOT_CACHE=0` (full `Vm::new` + `prepareMainLooper` +
+`new ActivityThread` + `attach` + RAYDOSNAP capture); **after** = warm
+`RAYDO_CACHE_DIR` (disk load + checksum + `Vm::restore`, which relinks the 338
 classes and captures the in-process `BootImage`). Raw:
 `results/bench/w96a-cache.json`.
 
 | row | before p50 / max (ms) | after p50 / max (ms) | change |
 |---|---:|---:|---|
 | framework bring-up (`RuntimeTemplate::boot`) | **94.221 / 95.912** | **65.676 / 69.192** | **1.44x / 1.39x** |
-| ACOSSNAP capture (before) / cache load+restore (after) | 6.698 / 6.903 | 65.402 / 68.901 | cache load pays the relink |
+| RAYDOSNAP capture (before) / cache load+restore (after) | 6.698 / 6.903 | 65.402 / 68.901 | cache load pays the relink |
 | per-launch `Vm::restore` (in-process image, after) | — | 10.931 / 12.458 | W64-A image path |
 | `from_cache` | false (5/5) | true (5/5) | — |
 
@@ -1100,8 +1100,8 @@ restore still pays the ~54 ms class relink because the linked `BootImage`
 itself is not yet serialized — a content-addressed on-disk *linked-class* image
 is the next lever.
 
-**`acos launch` is intentionally not wired to this cache yet.** Restoring the
-post-attach ACOSSNAP in a fresh process leaves the Java `ActivityThread`'s
+**`raydo launch` is intentionally not wired to this cache yet.** Restoring the
+post-attach RAYDOSNAP in a fresh process leaves the Java `ActivityThread`'s
 `BinderProxy` handles bound to the boot process's parcel registry, so the
 launch regresses to `IllegalArgumentException: unknown binder handle 0x24` at
 `application_on_create` instead of reaching the current `client_transaction`
@@ -1111,25 +1111,25 @@ processes, `results/bench/w96a-launch.json`):
 
 | row | value | legacy ACVM (§3) | verdict |
 |---|---:|---|---|
-| `acos launch counter.apk` wall | 5465 ms p50 | M3 cold → first frame 3.620 s | `not-comparable` (no renderer/frame) |
-| `acos launch` peak RSS | 542 298 112 B (≈517 MiB) | — | control |
-| `acos run-dex 02_int_arith --corelib real` | 451 ms off / 453 ms on | — | unchanged (cache unused) |
+| `raydo launch counter.apk` wall | 5465 ms p50 | M3 cold → first frame 3.620 s | `not-comparable` (no renderer/frame) |
+| `raydo launch` peak RSS | 542 298 112 B (≈517 MiB) | — | control |
+| `raydo run-dex 02_int_arith --corelib real` | 451 ms off / 453 ms on | — | unchanged (cache unused) |
 
 Correctness (worktree = HEAD `7360183` + this diff): `tools/verify/diff-dexprogs.sh
 --corelib real` **27 pass / 0 fail / 0 unsupported**
-(`results/vm/dexprogs-real-normal.json`); `cargo test -p acos-vm --test
+(`results/vm/dexprogs-real-normal.json`); `cargo test -p raydo-vm --test
 snapshot` **16 passed**; the new cache tests **10 unit + 3 integration passed**
 (round trip, corrupt/truncated/oversized fall back, concurrent writers, key
 invalidation on boot-dir content change, LRU eviction, private dir, warm
-template hit, corrupt-entry repair); `cargo clippy -p acos-vm -p acos-runtime
--p acos-cli --lib --tests --no-deps -- -D warnings` clean; `cargo check
+template hit, corrupt-entry repair); `cargo clippy -p raydo-vm -p raydo-runtime
+-p raydo-cli --lib --tests --no-deps -- -D warnings` clean; `cargo check
 --workspace --all-targets` clean.
 
 ---
 
 ## 9. V1 measured benchmark (2026-11-11, W160-A)
 
-This is the authoritative ACOS measurement table. Every number below was
+This is the authoritative Raydo measurement table. Every number below was
 produced by `tools/bench/bench-v1.sh --rounds 3` with a release build at
 `CARGO_TARGET_DIR=.cache/target-w160a`, under `tools/guard/guarded.sh`; raw per-round
 samples are in `results/bench/v1-2026-11-11-061354.json`. The binary was built
@@ -1140,7 +1140,7 @@ test and this wave does not commit. The script's `commit` field is `215d33a`
 while the run was in flight. Rows without a measurement are `NOT_MEASURED`
 with the reason; no estimate is present. **M3 now scores the default warm launch
 path** (`launch_default`, boot cache on); W148-A had to fall back to
-`ACOS_NO_BOOT_CACHE` because the restore path was broken, which W154-A fixed
+`RAYDO_NO_BOOT_CACHE` because the restore path was broken, which W154-A fixed
 and W160-A keeps correct.
 
 > **Superseded for the V1 verdict by §9.8 (W176-A, committed HEAD `a39c610`):
@@ -1162,48 +1162,48 @@ profile: release
 rounds: 3 (self-contained/new-capability rows: 5)
 interleaving: every metric timed in one host window; Bench* vs `java -Xint`
               alternated per round in the same window
-fidelity: native-runtime (ACOS executes the code); NOT ART-verified
+fidelity: native-runtime (Raydo executes the code); NOT ART-verified
 memory_type: anon+shmem (RssAnon+RssShmem) unless the row says PSS;
              never summed with PSS or a cgroup value
 report: min and median (p50); spread = (max-min)/median; p95 where n>=5
 noise: rows with spread > 15 % are flagged `noisy` (host load, not code)
-cache: ACOS_CACHE_DIR=results/tmp/w160a-bench-cache (private, fixed),
-       ACOS_PROFILE_OUT fixed so the snapshot property_hash is stable
+cache: RAYDO_CACHE_DIR=results/tmp/w160a-bench-cache (private, fixed),
+       RAYDO_PROFILE_OUT fixed so the snapshot property_hash is stable
 ```
 
 ### 9.1 Owner directive D2 — every legacy-tracked metric
 
-D2 (`SPEC.md`) makes every legacy metric an acceptance gate: ACOS must **beat**
-the legacy ACVM value. Verdicts: `PASS` = same metric type/state and ACOS is
-lower; `FAIL` = ACOS is worse, or the capability is missing; a missing
+D2 (`SPEC.md`) makes every legacy metric an acceptance gate: Raydo must **beat**
+the legacy ACVM value. Verdicts: `PASS` = same metric type/state and Raydo is
+lower; `FAIL` = Raydo is worse, or the capability is missing; a missing
 measurement is `NOT_MEASURED` and never a pass. Reproduce with
 `tools/bench/bench-v1.sh --rounds 3`.
 
-| # | Metric | ACOS (measured) | Legacy ACVM (§3) | Ratio | Verdict (D2) | Plan / caveat |
+| # | Metric | Raydo (measured) | Legacy ACVM (§3) | Ratio | Verdict (D2) | Plan / caveat |
 |---|---|---|---|---|---|---|
 | M1 | Fixed idle core memory (anon+shmem, booted framework) | **133.86 MiB** (Vm-only 21.72; PSS 142.45) | 206.0 MiB (W1); 303.9 MiB (v9) | **0.650** | **PASS** | 33.9 MiB above the 100–150 MiB research target; not a D2 failure |
 | M2 | Incremental memory per session at N=5 (anon+shmem) | **39.47 MiB/session** (N=1 133.86, N=2 74.90, N=10 27.63) | 78.7 MiB (v9); 33.2 MiB (W2 opt-in) | **0.502** | **PASS** (vs v9; still loses to W2 opt-in) | Close the W2 gap with the zygote-like template (`results/bench/MEMORY_PROFILE.md` §5) |
-| M3 | Cold start → first correct frame | **0.8062 s p50** framework-bound `acos launch counter.apk` → `first_frame`, **DEFAULT warm path** (boot cache on, 5/5; min 0.7978, max 0.8303). Cold control (cache off): 1.0731 s p50, 5/5 | 3.620 s (v12) | **0.223** | **PASS** (default path) | ⚠ The launched frame is **not** ART-scored. The old boot-image restore bug is fixed (W154-A/W160-A). |
+| M3 | Cold start → first correct frame | **0.8062 s p50** framework-bound `raydo launch counter.apk` → `first_frame`, **DEFAULT warm path** (boot cache on, 5/5; min 0.7978, max 0.8303). Cold control (cache off): 1.0731 s p50, 5/5 | 3.620 s (v12) | **0.223** | **PASS** (default path) | ⚠ The launched frame is **not** ART-scored. The old boot-image restore bug is fixed (W154-A/W160-A). |
 | M4 | Worker create → correct frame | 1.19 ms SessionPool restore (N=5) — no frame | 1.251–1.343 s p50 | — | **FAIL** | Add a worker-create path that owns a frame; pool restore is a quiescent VM |
 | M5 | Fresh screenshot | **50.08 ms p50** daemon-session completed-frame retrieval (min 49.23, max 51.75; renderer-only warm encode 8.25 ms) | 0.066–0.067 s p50 | **0.753** | **PASS** | Process stdout is wall-timed and includes PNG encode+write; the value is not a pure retrieval |
 | M6 | Reset-to-ready | 2.26 ms SessionPool reset-to-clean (N=5) — no app, no frame | 110.3 ms cmd / 748.1 ms → frame p50 | — | **FAIL** | Implement app-scoped reset → first frame; pool reset drops the VM only |
 | M7 | UI tree with text | **49.81 ms p50** live View tree from a kept daemon session (min 28.01, p95 50.4) | one-shot 538–768 ms; persistent 4.1 ms; structure 14–87 ms | **0.093** | **PASS** (vs one-shot) | Loses to the legacy *persistent* 4.1 ms; tree text is not yet diffed against `ui_initial.xml` |
-| M8 | Action-to-state latency | `acos tap --text Increment` 49.87 ms p50, `accepted: true`, **`state_changed: false`** | not cleanly published | — | **FAIL** | Tap is acked but does not land; W144-A/W152-A leash work pending |
+| M8 | Action-to-state latency | `raydo tap --text Increment` 49.87 ms p50, `accepted: true`, **`state_changed: false`** | not cleanly published | — | **FAIL** | Tap is acked but does not land; W144-A/W152-A leash work pending |
 | M9 | Concurrent workloads | N=20 pool 57.61 MiB total (create 3.24 ms, reset 4.10 ms); independent state/input **not** proven | N=5 scorecard, N=10 measured | — | **FAIL** | Per-session Binder transports, then assert independent state/input at N |
-| M10 | End-to-end verify wall | not measured (`acos verify` stops at the first UI step) | ~19 s install-bound dev loop | — | **NOT_MEASURED** | Land launch/assert/evidence/reset/cleanup |
+| M10 | End-to-end verify wall | not measured (`raydo verify` stops at the first UI step) | ~19 s install-bound dev loop | — | **NOT_MEASURED** | Land launch/assert/evidence/reset/cleanup |
 | M11 | Verified tasks / GiB-minute | not measured | not published | — | **NOT_MEASURED** | Run the T01–T12 suite with job-cgroup accounting |
 
 **Result against D2: 5 PASS / 4 FAIL / 2 NOT_MEASURED among the 11 legacy-gated
 metrics** (M1, M2, M3, M5, M7 pass; M4, M6, M8, M9 fail; M10, M11 not
 measured). Counting a non-measurement as a non-pass gives **5 PASS / 6
 not-pass**. The M3 caveat from the previous run is closed: the **default**
-`acos launch` with a warm cache now reaches `first_frame` 5/5, at 0.8062 s p50
+`raydo launch` with a warm cache now reaches `first_frame` 5/5, at 0.8062 s p50
 (vs the 1.0731 s p50 cold control).
 
-### 9.2 ACOS-native rows (no legacy baseline)
+### 9.2 Raydo-native rows (no legacy baseline)
 
 Not legacy-tracked, so D2 does not gate them; the honest current performance of
-the paths ACOS has. min / p50 over the stated n.
+the paths Raydo has. min / p50 over the stated n.
 
 | Metric | min | p50 | p95 | Type / state | Evidence |
 |---|---:|---:|---:|---|---|
@@ -1221,18 +1221,18 @@ the paths ACOS has. min / p50 over the stated n.
 | Peak RSS, cold framework launch → `first_frame` | 647.1 | **648.0 MiB** | 648.7 | RSS (peak) | `fw.launch_nocache` |
 | Peak RSS, default (cache-on) launch | 658.7 | **659.1 MiB** | 660.1 | RSS (peak) | `fw.launch_default` |
 | Live View tree, kept daemon session | 28.0 ms | **49.8 ms** | 50.4 | wall, warm session | `fw.daemon.tree` |
-| `acos tap --text` (kept daemon session) | 44.2 | **49.9 ms** | 55.0 | wall, warm; `state_changed=false` | `fw.daemon.tap` |
-| `acos observe --apk --tree` (launch + tree) | 1 048.2 | **1 059.9 ms** | 1 075.8 | wall, cold | `fw.observe_tree_apk` |
-| `acos observe --apk --screenshot` (launch + frame) | 1 134.1 | **1 140.3 ms** | 1 149.4 | wall, cold + PNG write | `fw.observe_screenshot_apk` |
+| `raydo tap --text` (kept daemon session) | 44.2 | **49.9 ms** | 55.0 | wall, warm; `state_changed=false` | `fw.daemon.tap` |
+| `raydo observe --apk --tree` (launch + tree) | 1 048.2 | **1 059.9 ms** | 1 075.8 | wall, cold | `fw.observe_tree_apk` |
+| `raydo observe --apk --screenshot` (launch + frame) | 1 134.1 | **1 140.3 ms** | 1 149.4 | wall, cold + PNG write | `fw.observe_screenshot_apk` |
 | Renderer cold first frame (hello-views, standalone) | 2.22 ms | **2.22 ms** | — | wall, cold | `bench_render.helloColdMs` |
 | Renderer warm re-render | 0.78 ms | **0.81 ms** | 1.14 | wall, warm | `bench_render.helloWarmMs` |
 | PNG `FastFiltered` 1080×2400 | 8.25 ms | **8.25 ms** | — | wall, warm | `bench_render.encoding` |
-| `acos observe --tree` (no session, not_ready path) | 1.16 ms | **1.50 ms** | 1.56 | wall, no tree `noisy` | `observe_tree_ms` |
-| `acos frame-diff` 1080×2400 | 145.2 ms | **146.9 ms** | 160.7 | wall | `frame_diff_ms` |
-| `acos inspect` hello-views APK | 1.23 ms | **1.61 ms** | 1.78 | wall, static `noisy` | `apk_inspect_ms` |
-| MCP `tools/call acos_inspect` / bare CLI | — | **3 ms / 1 ms** p50 | 4 / 2 | wall, warm server | `bench-overhead.sh` |
+| `raydo observe --tree` (no session, not_ready path) | 1.16 ms | **1.50 ms** | 1.56 | wall, no tree `noisy` | `observe_tree_ms` |
+| `raydo frame-diff` 1080×2400 | 145.2 ms | **146.9 ms** | 160.7 | wall | `frame_diff_ms` |
+| `raydo inspect` hello-views APK | 1.23 ms | **1.61 ms** | 1.78 | wall, static `noisy` | `apk_inspect_ms` |
+| MCP `tools/call raydo_inspect` / bare CLI | — | **3 ms / 1 ms** p50 | 4 / 2 | wall, warm server | `bench-overhead.sh` |
 | Daemon ping, reused connection | 0.0040 ms | **0.0049 ms** | 0.0112 | wall, warm | `daemon.reuse_ms` |
-| `acos session list` process spawn through daemon | 49.94 ms | **50.13 ms** | 50.34 | wall, process spawn | `daemon.cli_process_ms` |
+| `raydo session list` process spawn through daemon | 49.94 ms | **50.13 ms** | 50.34 | wall, process spawn | `daemon.cli_process_ms` |
 | Interpreter `02_int_arith` / `05_branches_loops` | 6.24 / 5.90 | **6.64 / 5.95 ms** | — | wall, cold | `interpreter` |
 
 Noisy rows (spread > 15 %): `observe_tree_ms`, `apk_inspect_ms`. The live-tree
@@ -1242,10 +1242,10 @@ path.
 ### 9.3 VM throughput: `Bench*` vs `java -Xint` (3 interleaved rounds)
 
 Both binaries are timed the same way (process start → exit, wall clock) in the
-same window; `java` is OpenJDK 17 `-Xint`. `x` = ACOS median ÷ `java -Xint`
+same window; `java` is OpenJDK 17 `-Xint`. `x` = Raydo median ÷ `java -Xint`
 median (lower is better).
 
-| Program | ACOS p50 | `-Xint` p50 | x | Program | ACOS p50 | `-Xint` p50 | x |
+| Program | Raydo p50 | `-Xint` p50 | x | Program | Raydo p50 | `-Xint` p50 | x |
 |---|---:|---:|---:|---|---:|---:|---:|
 | `BenchArith` | 843.9 | 528.7 | 1.596 | `BenchStaticCall` | 3 100.6 | 2 936.1 | 1.056 |
 | `BenchLoop` | 655.1 | 418.3 | 1.566 | `BenchVirtualCall` | 3 069.4 | 2 938.6 | 1.044 |
@@ -1254,10 +1254,10 @@ median (lower is better).
 | `BenchFib` | 522.7 | 333.0 | 1.570 | `BenchGc` | 337.1 | 131.2 | **2.570** |
 | `BenchString` | 128.0 | 624.3 | **0.205** | `BenchCollections` | 132.1 | 81.4 | 1.622 |
 
-ACOS beats `java -Xint` only on `BenchString`; `BenchStaticCall` and
+Raydo beats `java -Xint` only on `BenchString`; `BenchStaticCall` and
 `BenchVirtualCall` are near parity. The largest gaps are allocation/GC-bound
 (`BenchGc` 2.57×) and dispatch/loop (`BenchArith` 1.60×, `BenchLoop` 1.57×,
-`BenchFib` 1.57×). The IR tier (`ACOS_EXEC=ir`) is still not default-on. These
+`BenchFib` 1.57×). The IR tier (`RAYDO_EXEC=ir`) is still not default-on. These
 `Bench*` medians are much lower than the §8/W148-A run because the host load at
 the start of this window was lower (loadavg1 1.99 vs 4.07); the *ratios* are the
 stable comparison.
@@ -1269,9 +1269,9 @@ Two different numbers exist and must not be mixed (W94-A #12, W101-A):
 | Source | Provenance | SSIM vs ART | What it measures |
 |---|---|---|---|
 | `results/render/corpus/*` (canvas-shapes, counter, …) | **hand-authored** reconstruction of the ART UI dump | canvas-shapes **0.9953**, counter **0.9944** | how well the scene was authored — **not** a VM-drawn frame |
-| `results/render/corpus/corpus-pipeline-metrics.json` | **pipeline-generated** (real `View.measure/layout/draw` → `RecordingCanvas` → `HardwareRenderer` → `acos-render`) | counter global **0.0143** / masked **0.9407**; canvas-shapes global **0.2612** / masked **0.8907** | the real draw pipeline, fair but lower |
+| `results/render/corpus/corpus-pipeline-metrics.json` | **pipeline-generated** (real `View.measure/layout/draw` → `RecordingCanvas` → `HardwareRenderer` → `raydo-render`) | counter global **0.0143** / masked **0.9407**; canvas-shapes global **0.2612** / masked **0.8907** | the real draw pipeline, fair but lower |
 | `results/render/hello-views.png` vs ART (`m3-hello-views-vs-art.json`) | standalone renderer frame | global **0.9941**, mean **0.9938** | renderer rasterisation on the hello-views scene |
-| `acos launch counter.apk` → `first_frame` | real launched Activity, `ThreadedRenderer.draw` → `FrameStore` (W133-A) | **not yet scored** | a real frame exists; no ART-diff has been recorded for it |
+| `raydo launch counter.apk` → `first_frame` | real launched Activity, `ThreadedRenderer.draw` → `FrameStore` (W133-A) | **not yet scored** | a real frame exists; no ART-diff has been recorded for it |
 
 Flutter: `FlutterSession` reaches a first frame and a successful tap (masked
 SSIM **0.9987 / 0.9968**, W130-A) through the test harness; the confined-child
@@ -1281,7 +1281,7 @@ product routing is partial (W142-A).
 
 1. **[CLOSED] Boot-image restore for launch.** W154-A (embed regions) and
    W160-A (source-recorded regions) fixed the ICU `DatPackageReader` warm-restore
-   crash. `acos launch counter.apk` now reaches `first_frame` **5/5** on the
+   crash. `raydo launch counter.apk` now reaches `first_frame` **5/5** on the
    default warm path at 0.8062 s p50; the cache entry is back to 25.58 MB.
    Remaining caveat: the launched frame is still not ART-scored.
 2. **[CLOSED] M5 screenshot routing.** The kept-session `observe --screenshot`
@@ -1290,7 +1290,7 @@ product routing is partial (W142-A).
    legacy value. The number includes PNG encode+write.
 3. **M8 tap does not land.** Input is accepted (`accepted=true`) but
    `state_changed=false` and the counter stays `0`. Plan: land the W144-A/W152-A
-   leash fix (`crates/acos-vm/src/natives/fwk_input.rs`).
+   leash fix (`crates/raydo-vm/src/natives/fwk_input.rs`).
 4. **M9 is a memory experiment.** The process-global Binder transport means N
    pool sessions are not independent workers.
 5. **VM throughput is behind `java -Xint` on 11/12 programs.** Plan: make the IR
@@ -1318,14 +1318,14 @@ product routing is partial (W142-A).
 # release build from db7a169 (W152-A) + the uncommitted W160-A patch
 # (main advanced to 215d33a/65856f2 while the run was in flight)
 CARGO_TARGET_DIR=$PWD/.cache/target-w160a CARGO_PROFILE_DEV_DEBUG=0 \
-  CARGO_BUILD_JOBS=2 cargo build --release -p acos-cli -p acos-mcp \
-  -p acos-vm --example vmbench -p acos-render --example bench_render
-ACOS_BIN=$PWD/.cache/target-w160a/release/acos \
-ACOS_MCP_BIN=$PWD/.cache/target-w160a/release/acos-mcp \
+  CARGO_BUILD_JOBS=2 cargo build --release -p raydo-cli -p raydo-mcp \
+  -p raydo-vm --example vmbench -p raydo-render --example bench_render
+RAYDO_BIN=$PWD/.cache/target-w160a/release/raydo \
+RAYDO_MCP_BIN=$PWD/.cache/target-w160a/release/raydo-mcp \
 VMBENCH_BIN=$PWD/.cache/target-w160a/release/examples/vmbench \
 RENDER_BIN=$PWD/.cache/target-w160a/release/examples/bench_render \
-ACOS_CACHE_DIR=$PWD/results/tmp/w160a-bench-cache \
-ACOS_PROFILE_OUT=$PWD/results/tmp/w160a-profile.json \
+RAYDO_CACHE_DIR=$PWD/results/tmp/w160a-bench-cache \
+RAYDO_PROFILE_OUT=$PWD/results/tmp/w160a-profile.json \
   tools/bench/bench-v1.sh --rounds 3
 ```
 
@@ -1334,11 +1334,11 @@ the one in §9.1.
 
 ---
 
-### 9.7 M4/M6/M9/M10/M11: legacy methodology and the ACOS measurement (W165-A)
+### 9.7 M4/M6/M9/M10/M11: legacy methodology and the Raydo measurement (W165-A)
 
 The V1 gate has to compare like with like, so this section states exactly how
-the frozen ACVM measured each remaining non-pass and how ACOS measures it now.
-Every ACOS number here comes from the same `tools/bench/bench-v1.sh` run as §9.1.
+the frozen ACVM measured each remaining non-pass and how Raydo measures it now.
+Every Raydo number here comes from the same `tools/bench/bench-v1.sh` run as §9.1.
 
 #### Legacy method (frozen ACVM; reference only)
 
@@ -1350,10 +1350,10 @@ Every ACOS number here comes from the same `tools/bench/bench-v1.sh` run as §9.
 | M10 | End-to-end verify wall | The U2 dev loop: build → install → launch → assert → evidence → reset → cleanup, wall-timed; the ~19 s figure is install-bound. | `docs/handoff/04`; §3 |
 | M11 | Verified tasks / GiB-minute | Not published. Defined as correctly completed predeclared tasks ÷ ∫(job memory GiB × minutes), with 0 false passes; requires the T01–T12 suite and job-cgroup accounting. | BENCHMARKS.md §1/§2 |
 
-#### ACOS measurement (this run)
+#### Raydo measurement (this run)
 
-* **M4** — `acos bench worker-create-frame` (implemented in
-  `crates/acos-cli/src/bench.rs`). One `RuntimeTemplate` is booted (or loaded
+* **M4** — `raydo bench worker-create-frame` (implemented in
+  `crates/raydo-cli/src/bench.rs`). One `RuntimeTemplate` is booted (or loaded
   from the warm on-disk boot cache) **outside** the timed region; each sample is
   `Vm::restore` → counter.apk `bindApplication` → `Activity.onCreate` →
   `ThreadedRenderer.draw` into the process `FrameStore`. A sample counts only
@@ -1365,7 +1365,7 @@ Every ACOS number here comes from the same `tools/bench/bench-v1.sh` run as §9.
   Binder transport is replaced. The comparison value is the legacy
   `reset --app → frame` 748.1 ms.
 * **M9** — `tools/bench/bench-v1.sh` runs N=5/10/20 **separate OS processes**, each
-  `acos observe --apk counter --tree` (launch + live tree), concurrently. Wall
+  `raydo observe --apk counter --tree` (launch + live tree), concurrently. Wall
   is parent-measured; per-session memory is each child's own `/proc/<pid>/status`
   `VmHWM` sampled while it is alive, reported as RSS (not PSS, not summed with a
   cgroup value). Independence at the *input* level (tap in one session not
@@ -1402,11 +1402,11 @@ invalidation was added (W167-A), so the M8/M10/M11 rows were re-measured. The
 build is a clean worktree of committed HEAD, with one recorded exception below.
 
 **Build-record exception (honesty):** committed HEAD `a39c610` does **not**
-build standalone: `crates/acos-mcp/src/session_backend.rs` (committed) calls
-`acos_runtime::private_root::ensure_private_root`, but
-`crates/acos-runtime/src/private_root.rs` is an **untracked W172-A in-flight
+build standalone: `crates/raydo-mcp/src/session_backend.rs` (committed) calls
+`raydo_runtime::private_root::ensure_private_root`, but
+`crates/raydo-runtime/src/private_root.rs` is an **untracked W172-A in-flight
 file** and the `pub mod private_root;` declaration in
-`crates/acos-runtime/src/lib.rs` was **uncommitted**. The release build below
+`crates/raydo-runtime/src/lib.rs` was **uncommitted**. The release build below
 was made from HEAD plus exactly those two W172-A pieces (private_root.rs
 sha256 `12f4a0c0841563d6888725144b5c23bf5f9d3778b2a4c8179039b057b9f94ba4`, and
 one `pub mod private_root;` line). No other uncommitted patch is in the binary.
@@ -1426,23 +1426,23 @@ profile: release
 rounds: 3 (self-contained/new-capability rows: 5)
 interleaving: every metric timed in one host window; Bench* vs `java -Xint`
               alternated per round in the same window
-fidelity: native-runtime (ACOS executes the code); NOT ART-verified
+fidelity: native-runtime (Raydo executes the code); NOT ART-verified
 memory_type: anon+shmem (RssAnon+RssShmem) unless the row says PSS;
              PSS divides shared pages; never summed with PSS or a cgroup value
 report: min and median (p50); spread = (max-min)/median; p95 where n>=5
 noise: rows with spread > 15 % are flagged `noisy`
-cache: ACOS_CACHE_DIR=results/tmp/w176a-bench-cache (private, fixed),
-       ACOS_PROFILE_OUT fixed so the snapshot property_hash is stable
+cache: RAYDO_CACHE_DIR=results/tmp/w176a-bench-cache (private, fixed),
+       RAYDO_PROFILE_OUT fixed so the snapshot property_hash is stable
 raw: results/bench/v1-2026-11-11-071510.json (copy: v1-w176a.json)
 ```
 
 #### 9.8.1 Legacy-gated table (D2)
 
-| # | Metric | ACOS (measured) | Legacy ACVM | Ratio | Verdict | Plan / caveat |
+| # | Metric | Raydo (measured) | Legacy ACVM | Ratio | Verdict | Plan / caveat |
 |---|---|---|---|---|---|---|
 | M1 | Fixed idle core memory (anon+shmem, booted framework) | **133.90 MiB** (Vm-only 21.74; PSS 141.81) | 206.0 MiB (W1) | **0.650** | **PASS** | unchanged vs §9.1 |
 | M2 | Incremental memory per session at N=5 (anon+shmem) | **39.40 MiB/session** (N=1 133.89, N=2 74.86, N=10 27.57; marginal ~15.8) | 78.7 MiB (v9) | **0.501** | **PASS** | still loses to W2 opt-in 33.2 |
-| M3 | Cold start → first correct frame | **0.9368 s p50** `acos launch counter.apk` → `first_frame`, default warm path, 5/5 | 3.620 s (v12) | **0.259** | **PASS** | slower than §9.1's 0.8062 s under host load; frame still not ART-scored |
+| M3 | Cold start → first correct frame | **0.9368 s p50** `raydo launch counter.apk` → `first_frame`, default warm path, 5/5 | 3.620 s (v12) | **0.259** | **PASS** | slower than §9.1's 0.8062 s under host load; frame still not ART-scored |
 | M4 | Worker create → correct frame | **0.7188 s p50** (3/3 fresh frames) | 1.297 s p50 | **0.554** | **PASS** | frame not ART-scored |
 | M5 | Fresh screenshot | **99.35 ms p50** daemon-session completed-frame retrieval (raw 98.9–120.7, spread 22 % `noisy`) | 0.0665 s p50 | **1.494** | **FAIL** | **regressed from §9.1's 50.08 ms at HEAD**; the daemon path now writes the 10.37 MB PNG (verified) and is ~2× the legacy value. The renderer-only warm encode is 8.19 ms |
 | M6 | Reset-to-ready | **714.7 ms p50** (3/3 fresh frames) | 748.1 ms → frame p50 | **0.955** | **PASS** | template reset, not in-place app state |
@@ -1459,7 +1459,7 @@ regression at HEAD and is not hidden.
 #### 9.8.2 M9 memory: VmHWM is not mostly shared page cache
 
 Each M9 child is a **separate OS process** running
-`acos observe --apk counter --tree` (launch + live tree). At N=20, sampled while
+`raydo observe --apk counter --tree` (launch + live tree). At N=20, sampled while
 alive from `/proc/<pid>/smaps_rollup` + `/proc/<pid>/status`:
 
 | Per session (N=20, p50) | MiB | What it is |
@@ -1474,7 +1474,7 @@ alive from `/proc/<pid>/smaps_rollup` + `/proc/<pid>/status`:
 Findings:
 
 * The ~114 MiB of file-backed RSS is **shared page cache** (chiefly
-  `framework-res.apk`, mapped several times per process, plus the `acos`
+  `framework-res.apk`, mapped several times per process, plus the `raydo`
   binary and libc). PSS divides it to **3.5 MiB/session at N=20** (6.3 MiB at
   N=5). Reporting `VmHWM`/RSS as per-session memory therefore overstates it by
   ~112 MiB at N=20.
@@ -1496,7 +1496,7 @@ Findings:
   idle; no cheap per-allocation reduction was found. The structural fix remains
   the zygote-like template (`MEMORY_PROFILE.md` §5).
 
-#### 9.8.3 ACOS-native rows (from the same run)
+#### 9.8.3 Raydo-native rows (from the same run)
 
 | Metric | p50 | Type / state |
 |---|---:|---|
@@ -1511,10 +1511,10 @@ Findings:
 | Renderer warm re-render | 0.820 ms | wall, warm |
 | PNG `FastFiltered` 1080×2400 | 7.37 ms | wall, warm |
 | `frame-diff` 1080×2400 | 145.2 ms | wall |
-| `acos inspect` hello-views APK | 1.47 ms | wall, static |
+| `raydo inspect` hello-views APK | 1.47 ms | wall, static |
 | `observe --tree` (no session, not_ready) | 1.72 ms | wall, `noisy` (14.7 %) |
 
-All ACOS-native rows are `native-runtime`; none is ART-verified.
+All Raydo-native rows are `native-runtime`; none is ART-verified.
 
 **Reproduce** (from a clean worktree of `a39c610`, after adding the W172-A
 `private_root.rs` + `pub mod private_root;` needed to compile):
@@ -1522,16 +1522,16 @@ All ACOS-native rows are `native-runtime`; none is ART-verified.
 ```sh
 CARGO_TARGET_DIR=$PWD/.cache/target-w176a CARGO_PROFILE_DEV_DEBUG=0 \
   CARGO_BUILD_JOBS=2 tools/guard/guarded.sh --mem 12G --time 3600 -- \
-  cargo build --release -p acos-cli -p acos-mcp --bins
+  cargo build --release -p raydo-cli -p raydo-mcp --bins
 CARGO_TARGET_DIR=$PWD/.cache/target-w176a CARGO_PROFILE_DEV_DEBUG=0 \
   CARGO_BUILD_JOBS=2 tools/guard/guarded.sh --mem 12G --time 3600 -- \
-  cargo build --release -p acos-vm --example vmbench -p acos-render --example bench_render
-ACOS_BIN=$PWD/.cache/target-w176a/release/acos \
-ACOS_MCP_BIN=$PWD/.cache/target-w176a/release/acos-mcp \
+  cargo build --release -p raydo-vm --example vmbench -p raydo-render --example bench_render
+RAYDO_BIN=$PWD/.cache/target-w176a/release/raydo \
+RAYDO_MCP_BIN=$PWD/.cache/target-w176a/release/raydo-mcp \
 VMBENCH_BIN=$PWD/.cache/target-w176a/release/examples/vmbench \
 RENDER_BIN=$PWD/.cache/target-w176a/release/examples/bench_render \
-ACOS_CACHE_DIR=$PWD/results/tmp/w176a-bench-cache \
-ACOS_PROFILE_OUT=$PWD/results/tmp/w176a-profile.json \
+RAYDO_CACHE_DIR=$PWD/results/tmp/w176a-bench-cache \
+RAYDO_PROFILE_OUT=$PWD/results/tmp/w176a-profile.json \
   tools/guard/guarded.sh --mem 40G --time 3600 -- tools/bench/bench-v1.sh --rounds 3
 ```
 
@@ -1549,12 +1549,12 @@ fixed; M9 is measured and its allocator levers are quantified and rejected.
 **Method.** `CARGO_TARGET_DIR=.cache/target-w183a`,
 `CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_BUILD_JOBS=2`, release build under
 `tools/guard/guarded.sh`. M5 uses the exact `dm["screenshot"]` method of
-`tools/bench/bench-v1.sh` §13: one daemon (`ACOS_NO_BOOT_CACHE=1`, private socket),
+`tools/bench/bench-v1.sh` §13: one daemon (`RAYDO_NO_BOOT_CACHE=1`, private socket),
 `launch counter --keep`, then each sample is a **separate**
-`acos observe --screenshot <path> --session s_cli --json` process timed wall;
-n=25. The A/B ran in one host window: old = `.cache/target-w176a/release/acos`
+`raydo observe --screenshot <path> --session s_cli --json` process timed wall;
+n=25. The A/B ran in one host window: old = `.cache/target-w176a/release/raydo`
 (the §9.8 binary, `a39c610` + W172-A), new = W183-A. M9 uses the
-`concurrent_observe` method: N separate `acos observe --apk counter --tree`
+`concurrent_observe` method: N separate `raydo observe --apk counter --tree`
 processes, per-PID peak PSS from `/proc/<pid>/smaps_rollup` (peak of 20 ms
 samples), p50.
 
@@ -1571,7 +1571,7 @@ samples), p50.
 A bare daemon `observe` (no `--screenshot`) is p50 **1.81 ms** under W183-A vs
 **50.03 ms** under the old binary; this isolates the two independent costs:
 
-1. **~50 ms accept-poll floor.** `acos serve` used
+1. **~50 ms accept-poll floor.** `raydo serve` used
    `listener.set_nonblocking(true)` and `thread::sleep(50 ms)` on `WouldBlock`,
    so every new CLI connection waited up to a full poll interval before it was
    accepted. Replaced with `libc::poll(POLLIN, 50 ms)`, which wakes on the
@@ -1608,7 +1608,7 @@ Allocator A/B at N=5 (W183-A), against the launch wall of the same path:
 | `MALLOC_ARENA_MAX=1 MALLOC_TRIM_THRESHOLD_=0` | **493.30 MiB (−36.6)** | **2324 ms (2.25×)** |
 
 `M_ARENA_MAX` saves only ~7 MiB (1.4 %); `M_TRIM_THRESHOLD=0` saves ~37 MiB
-but costs 2.25× launch wall, so **neither is landed**. An `ACOS_PROFILE=1`
+but costs 2.25× launch wall, so **neither is landed**. An `RAYDO_PROFILE=1`
 census of one launch (`observe --apk counter --tree`) reproduces W146-A: the
 largest anonymous mappings are 133.8 / 79.9 / 67.1 / 66.8 / 65.1 / 56.5 / 42.5
 / 38.8 MiB and hold the named live buckets (`dex_raw` 66.2, `dex_parsed_tables`
@@ -1626,16 +1626,16 @@ M9 stays **FAIL** (input-level independence is still not proven), unchanged.
 
 | gate | result |
 |---|---|
-| `cargo test -p acos-runtime` (boot cache, snapshot, session encode + new CRC/Adler vectors) | **36 unit + all integration suites pass, 0 failed** |
-| `cargo test -p acos-cli` | all pass (serving/verify 2/2) **except** the pre-existing, fixture-gated `native_launch::wrong_abi_apk_is_rejected_before_any_execution`: the source emits `WRONG_ABI` while the test expects `UNSUPPORTED_ABI` for `rn-hello-arm64.apk`. This predates W183-A and touches no daemon/PNG path; it only runs when the gitignored `fixtures/build/apps/rn-hello-arm64.apk` exists (a fresh `git worktree add` does not copy it). **Corrected (E1, 2026-11-11):** the mismatch was the daemon RN backend's `WRONG_ABI`; the CLI gate and the daemon RN/Flutter backends now all report `UNSUPPORTED_ABI` (ADR-0018 E1 note). The W183-A row is kept as the historical result at that commit. |
-| `cargo test -p acos-mcp` (incl. `e2e`) | **pass** after the same fixture placement + `target/release/acos` link |
-| `cargo clippy -p acos-runtime -p acos-cli -p acos-mcp --all-targets --no-deps -- -D warnings` | **clean (exit 0)** |
+| `cargo test -p raydo-runtime` (boot cache, snapshot, session encode + new CRC/Adler vectors) | **36 unit + all integration suites pass, 0 failed** |
+| `cargo test -p raydo-cli` | all pass (serving/verify 2/2) **except** the pre-existing, fixture-gated `native_launch::wrong_abi_apk_is_rejected_before_any_execution`: the source emits `WRONG_ABI` while the test expects `UNSUPPORTED_ABI` for `rn-hello-arm64.apk`. This predates W183-A and touches no daemon/PNG path; it only runs when the gitignored `fixtures/build/apps/rn-hello-arm64.apk` exists (a fresh `git worktree add` does not copy it). **Corrected (E1, 2026-11-11):** the mismatch was the daemon RN backend's `WRONG_ABI`; the CLI gate and the daemon RN/Flutter backends now all report `UNSUPPORTED_ABI` (ADR-0018 E1 note). The W183-A row is kept as the historical result at that commit. |
+| `cargo test -p raydo-mcp` (incl. `e2e`) | **pass** after the same fixture placement + `target/release/raydo` link |
+| `cargo clippy -p raydo-runtime -p raydo-cli -p raydo-mcp --all-targets --no-deps -- -D warnings` | **clean (exit 0)** |
 | `cargo check --workspace --all-targets` | **pass (exit 0)** |
 | `tools/verify/diff-dexprogs.sh --corelib real` | **27/27 pass** |
 | `tools/verify/diff-dexprogs.sh --corelib real --gc-stress` | **27/27 pass** |
 
-**Files:** `crates/acos-cli/src/serve.rs` (event-driven accept poll),
-`crates/acos-runtime/src/session.rs` (CRC-32 table, Adler-32 batching, a
+**Files:** `crates/raydo-cli/src/serve.rs` (event-driven accept poll),
+`crates/raydo-runtime/src/session.rs` (CRC-32 table, Adler-32 batching, a
 known-answer unit test). No other tracked file. The emitted PNG is unchanged.
 
 ---
@@ -1643,7 +1643,7 @@ known-answer unit test). No other tracked file. The emitted PNG is unchanged.
 ## 10. W12 — per-session cost of the real interactive ART session (2026-11-11)
 
 First measurement of **Option A's actual per-session cost** (stock `ViewRootImpl` /
-`Choreographer` / BLAST / HWUI on the ACOS C1 + `IWindowSession`), on commit `1d1b38b`
+`Choreographer` / BLAST / HWUI on the Raydo C1 + `IWindowSession`), on commit `1d1b38b`
 with the W10 BLAST-pool workaround (`DEFAULT_MAX_ACQUIRED_BUFFERS = 24`, no env override).
 Harness and full report: `results/art-runtime/W12.md`; raw run:
 `results/bench/W12-session-memory.json`. One rep per (mode, N); host 61.9 GiB, 32 threads,
@@ -1657,9 +1657,9 @@ tools/art-runtime/bench-session.sh --n "1 10 20" --modes "full launch render" \
 # re-derive tables without running ART: add --analyze .cache/bench-session/w12-…
 ```
 
-Modes: `full` = `acos verify --engine art` on counter.apk (interactive: launch → live tree →
-tap Increment → capture → reset → tap; the product path); `launch` = `acos-art launch
---until activity-resumed` (same window stack, no interaction); `render` = `acos-art
+Modes: `full` = `raydo verify --engine art` on counter.apk (interactive: launch → live tree →
+tap Increment → capture → reset → tap; the product path); `launch` = `raydo-art launch
+--until activity-resumed` (same window stack, no interaction); `render` = `raydo-art
 render-app` (real ART + framework `Activity` + stock libhwui, but the **non-windowed** path:
 zeroed `ViewRootImpl` stand-in, no BLAST/C1/window session).
 
@@ -1697,14 +1697,14 @@ Headline readings:
   buffers excluded); (`Σ cgroup`) **297.4 / 291.9 MiB** (per-session bound, sharing counted
   per cgroup).
 * Legacy ACVM reference (different metric type, not summed): per-session N=1 130.3 MiB
-  anon+shmem, so ACOS-on-ART is ~2× today and ~0.85× expected after the pool fix, while
+  anon+shmem, so Raydo-on-ART is ~2× today and ~0.85× expected after the pool fix, while
   running the real framework path.
 * Correctness: 1/1, 10/10, 20/20 `verify` passes, three taps each with fresh frames,
   0 cgroup OOM kills, MemAvailable never below 44 GiB.
 
 Caveats: one rep; host deltas contaminated by a concurrent agent (W11) and by ~9.5 MB/frame
 PNG page cache; debug binaries; one-shot `launch`/`render` rows are 100 ms-sampled peaks;
-`render-app` is a memory comparator, never verification evidence. `acos-art session` (the
+`render-app` is a memory comparator, never verification evidence. `raydo-art session` (the
 older headless route used by `bench-n.sh`) exits rc=1 after `activity-resumed` at this commit
 and could not be used as the comparator — recorded in `W12.md` §8.
 
@@ -1712,7 +1712,7 @@ and could not be used as the comparator — recorded in `W12.md` §8.
 
 ## 11. Benchmark methodology (decided 2026-11-12)
 
-**Status:** this section is the method that binds every future ACOS benchmark row. It is
+**Status:** this section is the method that binds every future Raydo benchmark row. It is
 implemented in `tools/bench/benchlib.py` (with unit tests in `tools/tests/test-benchlib.py`),
 `tools/art-runtime/bench-release.sh`, `tools/art-runtime/bench-session.sh`,
 `tools/art-runtime/bench-n.sh`, `tools/verify/run-matrix.sh` and
@@ -1725,7 +1725,7 @@ history only. Until an ART D2 table exists, no row in this document is an ART ve
 ### 11.1 Release-only builds and provenance
 
 * Benchmarks that can feed a verdict are built **release only**:
-  `cargo build --release -p acos-cli -p acos-art` via
+  `cargo build --release -p raydo-cli -p raydo-art` via
   `tools/art-runtime/bench-release.sh` (it builds, stamps, and then runs a harness).
 * Every result JSON written by the W29 harnesses stamps: `profile`, **full SHA-256 of each binary**, the
   `git status --porcelain` SHA-256 (dirty-tree fingerprint), `git rev-parse HEAD`, `rustc -V`,
@@ -1746,13 +1746,13 @@ ci95_low, ci95_high` (percentile bootstrap of the median, 2000 resamples, fixed 
 
 ```
 spread = (p95 - p5) / p50                      # fraction; > 0.15 => noisy
-noise  = max(spread(acos), spread(legacy), 0.05)
+noise  = max(spread(raydo), spread(legacy), 0.05)
 PASS   iff same metric type AND same state
-          AND acos n >= 3 and legacy n >= 3
+          AND raydo n >= 3 and legacy n >= 3
           AND neither row noisy (spread <= 0.15)
-          AND acos_p50 <= legacy_p50 * (1 - noise)      # lower is better
-TIE    iff legacy_p50*(1-noise) < acos_p50 <= legacy_p50*(1+noise)   # NOT a pass
-FAIL   iff acos_p50 > legacy_p50*(1+noise)
+          AND raydo_p50 <= legacy_p50 * (1 - noise)      # lower is better
+TIE    iff legacy_p50*(1-noise) < raydo_p50 <= legacy_p50*(1+noise)   # NOT a pass
+FAIL   iff raydo_p50 > legacy_p50*(1+noise)
 ```
 
 * A row with `spread > 15 %` is `NOISY` and **cannot pass**, whatever the p50 says (the M5
@@ -1760,7 +1760,7 @@ FAIL   iff acos_p50 > legacy_p50*(1+noise)
   spread and is therefore `NOISY`/unmeasurable for verdict purposes.
 * A **TIE is not a pass**; missing data is `NOT_MEASURED` (not a pass); insufficient samples
   are `INSUFFICIENT` (not a pass). Higher-is-better metrics (throughput) use the mirrored
-  rule: `acos >= legacy * (1 + noise)`.
+  rule: `raydo >= legacy * (1 + noise)`.
 * Latency rows still require **≥20 samples** for p50/p95 per §2 rule 2; memory rows require
   **≥5 fresh-process reps**. The verdict function refuses fewer than 3 samples outright.
 
@@ -1826,8 +1826,8 @@ that cannot reach the 60 s settle are reported with `anon_shmem_settled_mib: nul
 
 ### 11.7 Cold/warm states and what is measured today
 
-Three states are named in the schema: `first-run` (empty `ACOS_CACHE_DIR`), `cold-process`
-(no ACOS process alive, caches warm) and `warm` (session/pool already up). Today's `acos
+Three states are named in the schema: `first-run` (empty `RAYDO_CACHE_DIR`), `cold-process`
+(no Raydo process alive, caches warm) and `warm` (session/pool already up). Today's `raydo
 verify --engine art` path is **cold-process per task**; it exits before a 60 s settle, so the
 legacy-comparable anon+shmem column is NOT_MEASURED for it and the legacy comparison is
 NOT_COMPARABLE by construction. This is a limitation of the current session lifetime, not a
@@ -1849,8 +1849,8 @@ not a performance result**; one run per row, no repetitions, no legacy compariso
 `dalvik.vm.heap*` values ART's `AndroidRuntime` turns into `-Xms`/`-Xmx`/
 `-XX:HeapGrowthLimit=`/`-XX:HeapMinFree=`/`-XX:HeapMaxFree=`/
 `-XX:HeapTargetUtilization=` can be overridden at launch with
-`ACOS_ART_HEAPSTARTSIZE`, `ACOS_ART_HEAPGROWTHLIMIT`, `ACOS_ART_HEAPSIZE`,
-`ACOS_ART_HEAPMINFREE`, `ACOS_ART_HEAPMAXFREE`, `ACOS_ART_HEAPTARGETUTILIZATION`
+`RAYDO_ART_HEAPSTARTSIZE`, `RAYDO_ART_HEAPGROWTHLIMIT`, `RAYDO_ART_HEAPSIZE`,
+`RAYDO_ART_HEAPMINFREE`, `RAYDO_ART_HEAPMAXFREE`, `RAYDO_ART_HEAPTARGETUTILIZATION`
 (`<int>[kmg]`; the utilization a decimal in `(0,1)`), validated for format and for
 `start ≤ growthlimit ≤ heapsize`. An invalid value is a structured
 `INVALID_HEAP_CONFIG` before any guest starts — never a silent default — and the
@@ -1866,14 +1866,14 @@ attribute a memory effect to the heap. Detail: `results/art-runtime/W48.md` §1.
 **The harnesses cannot fill the host disk.** On 2026-11-11/12 `bench-d2` kept
 36 GB of per-rep artifacts and the filesystem reached 100 %. Both
 `tools/art-runtime/bench-d2.sh` and `tools/art-runtime/bench-n.sh` now (a) refuse
-to start when the output filesystem has less than `ACOS_BENCH_MIN_FREE_GB`
+to start when the output filesystem has less than `RAYDO_BENCH_MIN_FREE_GB`
 (default 40) free, exiting non-zero with a `HOST_DISK_FULL:` message, and (b) after
 each rep's row is recorded, delete that rep's bulky artifacts (frames, live
 frames, tree dumps, logs, PNGs, the seeded per-agent `/data`) while keeping the
 row's evidence — `verdict.json`, `resources.json`, `steps/`, `repro.*`,
 `summary.json`, the host record, and the two session records in `art-frames/`
 (`session-exit.json`, which carries the heap configuration of §11.9, and
-`live-session.json`). `ACOS_BENCH_KEEP_ARTIFACTS=1` disables the
+`live-session.json`). `RAYDO_BENCH_KEEP_ARTIFACTS=1` disables the
 pruning for diagnosis. Measured on a tiny run: `bench-d2 --quick` 950 MB kept vs
 **1.4 MB pruned**; `bench-n art 1 --reps 1` 1.1 MB vs **208 KB**. Detail:
 `results/art-runtime/W48.md` §2.
@@ -1900,10 +1900,10 @@ anon+shmem job+guest; an independent host-level union integral agrees within noi
 (4.495 %). The 24.4 bar is **not derivable from anon+shmem/warm legacy inputs**
 (§12.1), so the row is **NOT_COMPARABLE**, not a D2 PASS. W45's N=1 row is 67.81.
 
-**W57 update (M1, M2, M5, M6, M7 measured WARM on a held `acos serve` session).**
+**W57 update (M1, M2, M5, M6, M7 measured WARM on a held `raydo serve` session).**
 Those five rows were NOT_MEASURED/NOT_COMPARABLE in the table below only because
-ACOS measured a cold-process one-shot `acos verify` while legacy measured a warm
-held session. `acos serve` now holds a real ART session (W50), so they are
+Raydo measured a cold-process one-shot `raydo verify` while legacy measured a warm
+held session. `raydo serve` now holds a real ART session (W50), so they are
 measured in the same state and type: **M1 PASS, M2 FAIL, M5 FAIL, M6 TIE, M7 PASS**
 (§12.2, `results/bench/d2-warm-20261112T061838Z.json`). The cold-process cells for
 M1, M2, M5, M6 and M7 in the table below are kept as history and are
@@ -1914,12 +1914,12 @@ M1, M2, M5, M6 and M7 in the table below are kept as history and are
 ```yaml
 date: 2026-11-12T03:00:16Z -> 2026-11-12T03:05:03Z (one full run: 20 latency samples,
       5 memory reps for each of N=1/5/10/20, suite 3 expressible tasks)
-engine: art                       # every row is `acos verify --engine art`
+engine: art                       # every row is `raydo verify --engine art`
 profile: release                  # debug/unknown refused before any guest starts (exit 5)
 git_head: 7eeed32e67cac0fe9b0cdd17498e56225cbad10f   # HEAD advanced after the run (other agents); the binary sha256 identifies the build
 git_dirty: true, 119 files, git status --porcelain sha256 5fa7b3b0bc1cebf3
-binaries: {acos: ab69923f0b800f32455107f1022e01bb82f4426c4f0d77b2c71e8f0e94eb0991,
-           acos-art: c08214f8abe72a76c41f90fbc37da898fcbcbc6bc369408478d4337c383acd25}
+binaries: {raydo: ab69923f0b800f32455107f1022e01bb82f4426c4f0d77b2c71e8f0e94eb0991,
+           raydo-art: c08214f8abe72a76c41f90fbc37da898fcbcbc6bc369408478d4337c383acd25}
 apk: fixtures/build/apps/counter.apk sha256 e037aee210471283479f04339235e783c1d344aa560f82a22ae1b53ee6610366
 scenario: scenarios/v2-art-counter.yaml sha256 cc270776f42796f8a64d9acd4bf507f86b478f34c59dacfba203f2c1e515e2b0
 rustc: rustc 1.90.0 (1159e78c4 2025-09-14)
@@ -1934,19 +1934,19 @@ rules: spread=(p95-p5)/p50; >15% => NOISY, never PASS; noise=max(spread,5%); TIE
       estimated. A contaminated sample/rep is recorded and excluded from the verdict.
 ```
 
-| # | Metric | ACOS-ART value | n | 95% CI (p50) | spread | state / type | Legacy ACVM | Legacy type / state | Same type+state | Verdict | Reason |
+| # | Metric | Raydo-ART value | n | 95% CI (p50) | spread | state / type | Legacy ACVM | Legacy type / state | Same type+state | Verdict | Reason |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| M1 | Fixed idle core memory (booted framework, no interaction, 60 s settle) | not measured | 0 | n/a | n/a | warm / CGROUP_ANON_SHMEM | 206.00 MiB | CGROUP_ANON_SHMEM / warm | yes | **NOT_MEASURED** | ACOS row missing (NOT_MEASURED = not pass) NOT MEASURED: needs a held ART session that stays alive 60 s after first frame to settle cgroup memory.stat anon+shmem; `acos verify --engine art` exits after its assertion and this build has no held-session ART path (BENCHMARKS.md 11.7). Not estimated. |
-| M2 | Per-session memory at N=5 (incremental and marginal) | 93.45 MiB/session | 5 | 92.23..95.19 | 2.9% | cold-process / CGROUP_ANON_SHMEM | 78.70 MiB | CGROUP_ANON_SHMEM / warm | no | **NOT_COMPARABLE** | state mismatch: cold-process vs warm ACOS value is cgroup memory.stat anon+shmem at process exit, NOT settled 60 s after first frame; legacy 78.7 MiB is warm/60 s. Same type name, different state/settle => NOT_COMPARABLE (benchlib.compare_memory rule). |
-| M3 | Cold start -> first correct frame | 265.5 ms | 16 | 260.00..293.20 | 75.7% | cold / WALL_MS | 3620.00 ms | WALL_MS / cold | yes | **NOISY** | ACOS row noisy: spread 75.7% > 15% gate ACOS state is cold-process (no ACOS process alive, page cache warm), the same cold category as legacy. First frame = cumulative step ms through the first step with frame_seq>=1 plus the measured engine-timer overhead (resources.wall_ms - sum(step durations)); host exec/lock/guard startup is excluded. The scenario's count=0 assertion binds correctness at that frame. measured spread 75.7% > 15%: this row is noisy and cannot PASS |
-| M4 | Worker create -> correct frame (warm core) | not measured | 0 | n/a | n/a | warm / WALL_MS | 1297.00 ms | WALL_MS / warm | yes | **NOT_MEASURED** | ACOS row missing (NOT_MEASURED = not pass) NOT MEASURED: requires a pre-booted warm ART guest pool (ADVISOR item 7); `acos verify --engine art` boots a fresh guest per task (ArtSession::start), so no warm create exists to time. Not estimated. |
+| M1 | Fixed idle core memory (booted framework, no interaction, 60 s settle) | not measured | 0 | n/a | n/a | warm / CGROUP_ANON_SHMEM | 206.00 MiB | CGROUP_ANON_SHMEM / warm | yes | **NOT_MEASURED** | Raydo row missing (NOT_MEASURED = not pass) NOT MEASURED: needs a held ART session that stays alive 60 s after first frame to settle cgroup memory.stat anon+shmem; `raydo verify --engine art` exits after its assertion and this build has no held-session ART path (BENCHMARKS.md 11.7). Not estimated. |
+| M2 | Per-session memory at N=5 (incremental and marginal) | 93.45 MiB/session | 5 | 92.23..95.19 | 2.9% | cold-process / CGROUP_ANON_SHMEM | 78.70 MiB | CGROUP_ANON_SHMEM / warm | no | **NOT_COMPARABLE** | state mismatch: cold-process vs warm Raydo value is cgroup memory.stat anon+shmem at process exit, NOT settled 60 s after first frame; legacy 78.7 MiB is warm/60 s. Same type name, different state/settle => NOT_COMPARABLE (benchlib.compare_memory rule). |
+| M3 | Cold start -> first correct frame | 265.5 ms | 16 | 260.00..293.20 | 75.7% | cold / WALL_MS | 3620.00 ms | WALL_MS / cold | yes | **NOISY** | Raydo row noisy: spread 75.7% > 15% gate Raydo state is cold-process (no Raydo process alive, page cache warm), the same cold category as legacy. First frame = cumulative step ms through the first step with frame_seq>=1 plus the measured engine-timer overhead (resources.wall_ms - sum(step durations)); host exec/lock/guard startup is excluded. The scenario's count=0 assertion binds correctness at that frame. measured spread 75.7% > 15%: this row is noisy and cannot PASS |
+| M4 | Worker create -> correct frame (warm core) | not measured | 0 | n/a | n/a | warm / WALL_MS | 1297.00 ms | WALL_MS / warm | yes | **NOT_MEASURED** | Raydo row missing (NOT_MEASURED = not pass) NOT MEASURED: requires a pre-booted warm ART guest pool (ADVISOR item 7); `raydo verify --engine art` boots a fresh guest per task (ArtSession::start), so no warm create exists to time. Not estimated. |
 | M5 | Fresh screenshot retrieval | 240.0 ms | 16 | 237.00..253.00 | 8.9% | cold-process / WALL_MS | 66.50 ms | WALL_MS / warm | no | **NOT_COMPARABLE** | state mismatch: cold-process vs warm state/scope: capture step inside a cold-process verify session and the CLI writes the PNG; legacy 66.5 ms is a warm-session retrieval without a PNG write. Gate would need the no-write row, which this CLI does not expose. |
-| M6 | Reset -> ready | not measured | 0 | n/a | n/a | warm / WALL_MS | 748.10 ms | WALL_MS / warm | yes | **NOT_MEASURED** | ACOS row missing (NOT_MEASURED = not pass) NOT MEASURED: the ART launch engine has no session reset command (scenarios/v2-art-counter.yaml: Reset is the app's own button); tapping the app's Reset and observing state is not a reset->ready metric. The app-reset tap->assert value is recorded in detail, never substituted for M6. |
-| M7 | UI tree with text | 2.0 ms | 16 | 1.50..2.00 | 150.0% | cold-process / WALL_MS | 538.00 ms | WALL_MS / warm | no | **NOT_COMPARABLE** | state mismatch: cold-process vs warm ACOS value is the first assert_text observation on the live tree inside a cold-process verify session. Legacy one-shot text tree 538-768 ms is warm; the legacy persistent route is 4.1 ms. A state mismatch is NOT_COMPARABLE; ACOS has no warm held-session tree row yet. measured spread 150.0% > 15%: this row is noisy and cannot PASS |
+| M6 | Reset -> ready | not measured | 0 | n/a | n/a | warm / WALL_MS | 748.10 ms | WALL_MS / warm | yes | **NOT_MEASURED** | Raydo row missing (NOT_MEASURED = not pass) NOT MEASURED: the ART launch engine has no session reset command (scenarios/v2-art-counter.yaml: Reset is the app's own button); tapping the app's Reset and observing state is not a reset->ready metric. The app-reset tap->assert value is recorded in detail, never substituted for M6. |
+| M7 | UI tree with text | 2.0 ms | 16 | 1.50..2.00 | 150.0% | cold-process / WALL_MS | 538.00 ms | WALL_MS / warm | no | **NOT_COMPARABLE** | state mismatch: cold-process vs warm Raydo value is the first assert_text observation on the live tree inside a cold-process verify session. Legacy one-shot text tree 538-768 ms is warm; the legacy persistent route is 4.1 ms. A state mismatch is NOT_COMPARABLE; Raydo has no warm held-session tree row yet. measured spread 150.0% > 15%: this row is noisy and cannot PASS |
 | M8 | Action -> state latency | 1358.5 ms | 16 | 1353.00..1375.00 | 4.0% | cold-process / WALL_MS | not published | WALL_MS / warm | no | **NOT_MEASURED** | legacy row missing (NOT_MEASURED = not pass) capability verified on ART (16/20 runs pass all steps, tap Increment 0->1 bound to a fresh frame), but the legacy ACVM never published a scalar action->state value, so the D2 comparison is NOT_MEASURED (BENCHMARKS.md 9.8 called it a capability pass, not a ratio). |
-| M9 | Concurrent workloads | 103.52 MiB/session (cgroup peak) | 50 | 102.98..103.81 | 5.2% | cold-process / CGROUP_MEMORY_CURRENT | not published | CGROUP_MEMORY_CURRENT / warm | no | **NOT_MEASURED** | legacy row missing (NOT_MEASURED = not pass) NOT MEASURED as a D2 row: legacy M9 is a scorecard (N=5 plus 10 virtual displays), not a scalar of this type; ACOS correctness here is N=10 50/50 and N=20 84/100 passes, but independent state with a distinct count k per session is not implemented, and the legacy-comparable workset column does not exist. 16 of 150 sessions failed; the structured error of each failure is in the run JSON, and a failure is never re-labelled as app behaviour. cgroup peak per session is reported, never compared to legacy anon+shmem. 4 sample(s) recorded a failed host gate (loadavg1 > 4 or MemAvailable < 30 GiB) and are excluded from the verdict |
-| M10 | End-to-end verify wall | 2253.0 ms | 3 | 389.00..4537.00 | 165.7% | cold-process / WALL_MS | 19000.00 ms | WALL_MS / warm | no | **NOT_COMPARABLE** | state mismatch: cold-process vs warm NOT COMPARABLE on scope/state: ACOS value is `acos verify --engine art` on prebuilt fixture APKs (no build/install stage) inside a cold process; legacy ~19 s is the U2 dev loop build->install->launch->assert->evidence->reset->cleanup (install-bound, warm). Suite: 3/3 good tasks pass; a wall on a failing task is still a cost sample, never a pass. 3 sample(s) recorded a failed host gate (loadavg1 > 4 or MemAvailable < 30 GiB) and are excluded from the verdict measured spread 165.7% > 15%: this row is noisy and cannot PASS |
-| M11 | Verified tasks / GiB-minute (north star) | **62.84** (N=10; N=1 67.81) | 66 runs / 3 rounds | 45.45..98.60 | 13.46 % | cold-process / CGROUP_ANON_SHMEM per-task integral | **24.4** | mixed: workset core + `memory.current` marginal + warm install wall | **no** | **NOT_COMPARABLE** | ACOS row measured: `results/bench/suite-W52-r4.json`, release, N=10 x 3 rounds, 66 distinct fresh scopes, false_pass 0; primary = anon+shmem of job+every guest cgroup, 100 ms + closing sample, sampler's same-type charge subtracted; host-level union integral agrees 4.495 %. CI low 45.45 > 25.62, so the numeric rule would pass, but the legacy bar's own inputs are NOT anon+shmem warm: 206.0 MiB W1 bare core is **workset** (203.4 anon / 285.7 current), 112.1 MiB marginal is **`memory.current`** (paired ws 99.3), and 19 s is the **install-bound portion** (74–81 %) of a warm dev loop. A mixed-type/state bar cannot gate this row => NOT_COMPARABLE, never PASS. Detail and flake list: `results/art-runtime/W52.md`; N=1 (W45) 67.81 CI 47.91–110.28. |
+| M9 | Concurrent workloads | 103.52 MiB/session (cgroup peak) | 50 | 102.98..103.81 | 5.2% | cold-process / CGROUP_MEMORY_CURRENT | not published | CGROUP_MEMORY_CURRENT / warm | no | **NOT_MEASURED** | legacy row missing (NOT_MEASURED = not pass) NOT MEASURED as a D2 row: legacy M9 is a scorecard (N=5 plus 10 virtual displays), not a scalar of this type; Raydo correctness here is N=10 50/50 and N=20 84/100 passes, but independent state with a distinct count k per session is not implemented, and the legacy-comparable workset column does not exist. 16 of 150 sessions failed; the structured error of each failure is in the run JSON, and a failure is never re-labelled as app behaviour. cgroup peak per session is reported, never compared to legacy anon+shmem. 4 sample(s) recorded a failed host gate (loadavg1 > 4 or MemAvailable < 30 GiB) and are excluded from the verdict |
+| M10 | End-to-end verify wall | 2253.0 ms | 3 | 389.00..4537.00 | 165.7% | cold-process / WALL_MS | 19000.00 ms | WALL_MS / warm | no | **NOT_COMPARABLE** | state mismatch: cold-process vs warm NOT COMPARABLE on scope/state: Raydo value is `raydo verify --engine art` on prebuilt fixture APKs (no build/install stage) inside a cold process; legacy ~19 s is the U2 dev loop build->install->launch->assert->evidence->reset->cleanup (install-bound, warm). Suite: 3/3 good tasks pass; a wall on a failing task is still a cost sample, never a pass. 3 sample(s) recorded a failed host gate (loadavg1 > 4 or MemAvailable < 30 GiB) and are excluded from the verdict measured spread 165.7% > 15%: this row is noisy and cannot PASS |
+| M11 | Verified tasks / GiB-minute (north star) | **62.84** (N=10; N=1 67.81) | 66 runs / 3 rounds | 45.45..98.60 | 13.46 % | cold-process / CGROUP_ANON_SHMEM per-task integral | **24.4** | mixed: workset core + `memory.current` marginal + warm install wall | **no** | **NOT_COMPARABLE** | Raydo row measured: `results/bench/suite-W52-r4.json`, release, N=10 x 3 rounds, 66 distinct fresh scopes, false_pass 0; primary = anon+shmem of job+every guest cgroup, 100 ms + closing sample, sampler's same-type charge subtracted; host-level union integral agrees 4.495 %. CI low 45.45 > 25.62, so the numeric rule would pass, but the legacy bar's own inputs are NOT anon+shmem warm: 206.0 MiB W1 bare core is **workset** (203.4 anon / 285.7 current), 112.1 MiB marginal is **`memory.current`** (paired ws 99.3), and 19 s is the **install-bound portion** (74–81 %) of a warm dev loop. A mixed-type/state bar cannot gate this row => NOT_COMPARABLE, never PASS. Detail and flake list: `results/art-runtime/W52.md`; N=1 (W45) 67.81 CI 47.91–110.28. |
 
 **Verdict counts (this cold-process run, kept as history): 0 PASS, 1 NOISY (M3), 5
 NOT_COMPARABLE (M2, M5, M7, M10, M11), 5
@@ -1975,8 +1975,8 @@ the 5 % noise floor (`SCOPE_MISMATCH`).
 | W52 `suite-W52-r4.json` | 10 | 3 | 66 / 66 | **62.84** | 45.45–98.60 | 58.00 / 64.72 / 66.46, 13.459 % | 11/11, 11/11 | 0 | **NOT_COMPARABLE** (numeric CI low 45.45 > 25.62) |
 
 W52 method record: release binaries built at git HEAD
-`3029a9c1796c2bdf4ef4b3172148b5e3314a9dc0` (05:04:07Z), `acos` sha256
-`2fb5813bc123655958a1795f5b21f17488a3d6117a6c59cca9799d77fd5f537f`, `acos-art` sha256
+`3029a9c1796c2bdf4ef4b3172148b5e3314a9dc0` (05:04:07Z), `raydo` sha256
+`2fb5813bc123655958a1795f5b21f17488a3d6117a6c59cca9799d77fd5f537f`, `raydo-art` sha256
 `75d7b448ae431e855d5fd945926e4ffd57852cfc3be3871d7b4986d3b38acffb`; host gate at start
 loadavg1 2.46, MemAvailable 41.87 GiB; 05:30:13Z–05:30:53Z; per-round denominator mean
 0.175044 GiB·min; host-level vs per-run 4.495 % (rounds 4.964 / 4.367 / 4.089 %);
@@ -1997,8 +1997,8 @@ PASS. No pure anon+shmem/warm legacy M11 bound exists in the record.
 `GUEST_EXITED` (status 126) at `reset`, task_ok 10/11, round 3 inflated → spread 25.5 %
 NOISY. r2: T01–T06 good+wrong r3 all `GUEST_KILLED_BY_SIGNAL` (signal 9, ~150 ms,
 peak 7 MiB, `oom_kills: 0`) with `utc_ms` within 3 ms of each other, plus
-`INTERNAL: cannot write to acos-art: Broken pipe` at `assert_log` (T07-wrong, T12-wrong)
-and `INTERNAL: acos-art session exited` at `tap` (T10-good) — another agent's debug ART
+`INTERNAL: cannot write to raydo-art: Broken pipe` at `assert_log` (T07-wrong, T12-wrong)
+and `INTERNAL: raydo-art session exited` at `tap` (T10-good) — another agent's debug ART
 run was live in that window (user journal 05:23:19–22). r3: correctness clean but round 2
 was 1.4× slower under other agents' CPU load → spread 35.5 % NOISY. r4 is the accepted
 record with no flakes. Full detail: `results/art-runtime/W52.md`.
@@ -2006,13 +2006,13 @@ record with no flakes. Full detail: `results/art-runtime/W52.md`.
 **Honest notes on this run (do not read them as a W39 regression)**
 
 * Four latency samples (lat-010..013, 03:01:54-03:02:20Z) failed with a structured
-  `INTERNAL: acos-art session exited` at a tap step; one N=1 rep (4-5) and two N=5 reps
+  `INTERNAL: raydo-art session exited` at a tap step; one N=1 rep (4-5) and two N=5 reps
   (1-2) failed the same way in the same window, while the N=10 cohorts are 50/50 and the
   later N=5 reps are 15/15 and the untagged N=20 reps 80/80. The window is 26 s wide, the
   fault hits N=1 as well as N=20, and the host gate flagged four *other* reps in the same
   run.
-* It is not the W39 staging cache: 20 fresh `acos verify` sessions run back to back
-  (03:09:38-03:11:26Z) pass **20/20 with `ACOS_ART_BUILD_CACHE` on and 20/20 with it
+* It is not the W39 staging cache: 20 fresh `raydo verify` sessions run back to back
+  (03:09:38-03:11:26Z) pass **20/20 with `RAYDO_ART_BUILD_CACHE` on and 20/20 with it
   off**. The failure hypothesis (host contention during a tap settle killing the
   session) is recorded as **untested** in `results/art-runtime/W39.md` §7; the smallest
   next step is to capture the session's own exit path (session.rs, W38-owned) when it
@@ -2029,7 +2029,7 @@ record with no flakes. Full detail: `results/art-runtime/W52.md`.
   pass fraction and says a failure is never re-labelled as app behaviour.
 * Launch-wall evidence behind these rows is in `results/art-runtime/W39.md`: exec ->
   `activity-resumed` p50 **2156.0 ms** with the cache off vs **503.0 ms** with it on
-  (20 cold launches each, same release binary, `ACOS_ART_STAGE_TIMING` markers), of which
+  (20 cold launches each, same release binary, `RAYDO_ART_STAGE_TIMING` markers), of which
   all APK-independent staging is now 0-10 ms.
 * M1/M2/M4/M6/M7 still need a warm or held session; M9/M11 still need a scalar legacy
   workset and the N=10 suite runner; M3 needs the timer moved to `exec` (W33 residual 1)
@@ -2045,10 +2045,10 @@ M3/M9 (M3 NOISY, M9 N=10 10/10 twice).
 **Reproduce** (`.cache/w39-target` used here):
 
 ```sh
-CARGO_TARGET_DIR=.cache/w39-target cargo build --release -p acos-cli -p acos-art
+CARGO_TARGET_DIR=.cache/w39-target cargo build --release -p raydo-cli -p raydo-art
 tools/art-runtime/bench-d2.sh --target-dir .cache/w39-target --no-build
 # stage table / launch wall (W39): results/art-runtime/evidence/W39-measure.sh before|after 20
-#   with ACOS_ART_STAGE_TIMING=1; parser results/art-runtime/evidence/W39-stages.py
+#   with RAYDO_ART_STAGE_TIMING=1; parser results/art-runtime/evidence/W39-stages.py
 ```
 
 **Residuals:** (1) M3's composite is noisy whenever the host is shared (this run) — report
@@ -2059,11 +2059,11 @@ legacy workset and the N=10 suite runner (W30-owned).
 
 ---
 
-### 12.2 Warm D2 rows on a held `acos serve` ART session (W57, 2026-11-12)
+### 12.2 Warm D2 rows on a held `raydo serve` ART session (W57, 2026-11-12)
 
 **Status:** the five D2 rows that were only NOT_MEASURED or NOT_COMPARABLE because of
-**state** (legacy measured a warm, held session; ACOS measured a cold-process one-shot
-`verify`) are now measured in the legacy state: a held `acos serve` ART session
+**state** (legacy measured a warm, held session; Raydo measured a cold-process one-shot
+`verify`) are now measured in the legacy state: a held `raydo serve` ART session
 (W50), cgroup anon+shmem 60 s after the first frame, and warm screenshot / tree /
 reset requests over the daemon's real Unix socket. Raw record:
 `results/bench/d2-warm-20261112T061838Z.json` (+ `.md`, every sample and rep, per-rep
@@ -2077,12 +2077,12 @@ tie is not a pass, same type AND state or NOT_COMPARABLE.
 ```yaml
 date: 2026-11-12T05:58:10Z -> 2026-11-12T06:18:34Z (M1 5 reps, M2 9 attempts / 7 clean-ish,
       M5 n=20, M6 n=10, M7 n=20, each rep its own run-exclusive.sh acquisition)
-engine: art                       # held `acos serve --engine art` session, one ART guest per session
+engine: art                       # held `raydo serve --engine art` session, one ART guest per session
 profile: release                  # a non-release binary path is refused (exit 2) before any guest
 git_head: cc8678f (detached worktree .cache/w57-wt at build time;
           the shared tree's HEAD advanced to 6504df0 during the run)
-binaries: {acos: c0ea1e7536515388e6d2efd381318341a646a75429afdda6d560f617d69bd5cb,
-           acos-art: 74ac8711a6ba59d7e560059c2fefd11d5e01f98b40daeb48b80174903e35f8aa}
+binaries: {raydo: c0ea1e7536515388e6d2efd381318341a646a75429afdda6d560f617d69bd5cb,
+           raydo-art: 74ac8711a6ba59d7e560059c2fefd11d5e01f98b40daeb48b80174903e35f8aa}
 build: CARGO_TARGET_DIR=.cache/w57-target, release, from a clean detached worktree of
        the commit above (the shared tree was dirty with W54/W55/W56 work; the dirty
        fingerprint in the JSON therefore does NOT describe the measured binary)
@@ -2098,13 +2098,13 @@ rules: spread=(p95-p5)/p50; >15% => NOISY, never PASS; noise=max(spread,5%); TIE
        PASS; a type/state/settle mismatch is NOT_COMPARABLE; nothing is estimated
 ```
 
-| # | Metric | ACOS-ART warm value | n | 95% CI (p50) | spread | state / type | Legacy ACVM | Same type+state | Verdict | Reason |
+| # | Metric | Raydo-ART warm value | n | 95% CI (p50) | spread | state / type | Legacy ACVM | Same type+state | Verdict | Reason |
 |---|---|---|---|---|---|---|---|---|---|---|
-| M1 | Fixed idle core memory (held ART session, no interaction, 60 s settle) | **117.50 MiB** | 5 | 114.08..118.66 | 3.4% | warm / CGROUP_ANON_SHMEM | 206.00 MiB | yes (settle 60 s both) | **PASS** | ACOS row is `acos serve` + one launched, untouched counter session (the ACOS analogue of an idle core: the framework only exists inside a session), 60 s after its first frame, reads only. Legacy 206.0 MiB is a bare core with **no** app session, so this row charges ACOS for a session legacy's number does not carry (daemon alone p50 **1.36 MiB**; guest process tree p50 **87.82 MiB**). Type checked, not assumed: the inventory defines legacy "workset" as the core cgroup's anon+shmem (`docs/reference/ACVM_INVENTORY.md` §2), the same column measured here. p50 117.50 <= 206.0 x 0.95 = 195.7. |
-| M2 | Per-session memory at N=5 (incremental and marginal) | **107.50 MiB/session** | 5 | 105.72..113.61 | 7.0% | warm / CGROUP_ANON_SHMEM | 78.70 MiB | yes (settle 60 s both) | **FAIL** | 5 held sessions, settled 60 s after the last first frame; incremental = (total − daemon-only)/5 per rep (the legacy `(loaded−bare)/5` formula; the "bare" baseline here is the `acos serve` daemon alone because ACOS has no booted framework without a session — stated, not hidden). Marginal (N=5 − N=1)/4 = **107.67 MiB/session** agrees, so the result is not an artefact of the baseline. p50 107.50 > 78.7 x 1.070 = 84.18: ACOS costs 1.37x the legacy v9 per-session anon+shmem. Two of nine N=5 attempts were excluded: rep2/rep3 failed the host gate (loadavg1 4.87) and are recorded, not dropped silently. |
-| M5 | Fresh screenshot retrieval (warm, held session) | **80.08 ms** | 20 | 79.74..80.71 | 6.6% | warm / WALL_MS | 66.50 ms | yes | **FAIL** | One `acos_observe {png:true, screenshot:path}` on the already-held session, request write -> reply: host capture + PNG write of a 9,545,882-byte 1080x2400 frame. Freshness is part of every sample (frame_seq > previous_seq, PNG magic, non-zero bytes): 20/20 ok. p50 80.08 > 66.5 x 1.0657 = 70.87. The legacy row is retrieval latency of a request-sequenced fresh frame; the PNG write is inside the shipped verb, so this is not a like-for-like removal candidate — it is a real 1.20x regression on a warm retrieval. |
-| M6 | Reset -> ready (warm, held session) | **681.79 ms** | 10 | 658.44..714.38 | 14.1% | warm / WALL_MS | 748.10 ms | yes | **TIE** | serve's `acos_reset` (stop the guest, relaunch the same APK with empty app-data, bind a fresh frame) timed request-write to reply; the reply is only sent once the fresh frame is bound, so the value IS reset -> ready. Readiness and correctness bound in every sample: frame_seq > previous_frame_seq, the app was tapped to a non-zero count first, and the post-reset tree reads 0 — 10/10 ok. p50 681.79 sits inside the noise band (642.40..785.50): a TIE is **not** a pass. Legacy's command-only value (110.3 ms) is never substituted for the ->frame value. Spread 14.1% is inside the 15% gate but close to it. |
-| M7 | UI tree with text (warm, held session) | **251.93 ms** | 20 | 251.14..252.41 | 8.8% | warm / WALL_MS | 538.00 ms | yes | **PASS** | One `acos_observe_tree` on the already-held session (guest traversal + serialization, text in every node, 12 nodes / 4 text nodes / 4,101 B, never truncated): 20/20 ok. The legacy comparable row is the **shipped** one-shot `ui --text` tree (538 ms p50, warm); the 4.1 ms persistent-observe number is research, not a shipped route, so it is not the bar. p50 251.93 <= 538 x 0.912 = 490.57 (2.14x faster). |
+| M1 | Fixed idle core memory (held ART session, no interaction, 60 s settle) | **117.50 MiB** | 5 | 114.08..118.66 | 3.4% | warm / CGROUP_ANON_SHMEM | 206.00 MiB | yes (settle 60 s both) | **PASS** | Raydo row is `raydo serve` + one launched, untouched counter session (the Raydo analogue of an idle core: the framework only exists inside a session), 60 s after its first frame, reads only. Legacy 206.0 MiB is a bare core with **no** app session, so this row charges Raydo for a session legacy's number does not carry (daemon alone p50 **1.36 MiB**; guest process tree p50 **87.82 MiB**). Type checked, not assumed: the inventory defines legacy "workset" as the core cgroup's anon+shmem (`docs/reference/ACVM_INVENTORY.md` §2), the same column measured here. p50 117.50 <= 206.0 x 0.95 = 195.7. |
+| M2 | Per-session memory at N=5 (incremental and marginal) | **107.50 MiB/session** | 5 | 105.72..113.61 | 7.0% | warm / CGROUP_ANON_SHMEM | 78.70 MiB | yes (settle 60 s both) | **FAIL** | 5 held sessions, settled 60 s after the last first frame; incremental = (total − daemon-only)/5 per rep (the legacy `(loaded−bare)/5` formula; the "bare" baseline here is the `raydo serve` daemon alone because Raydo has no booted framework without a session — stated, not hidden). Marginal (N=5 − N=1)/4 = **107.67 MiB/session** agrees, so the result is not an artefact of the baseline. p50 107.50 > 78.7 x 1.070 = 84.18: Raydo costs 1.37x the legacy v9 per-session anon+shmem. Two of nine N=5 attempts were excluded: rep2/rep3 failed the host gate (loadavg1 4.87) and are recorded, not dropped silently. |
+| M5 | Fresh screenshot retrieval (warm, held session) | **80.08 ms** | 20 | 79.74..80.71 | 6.6% | warm / WALL_MS | 66.50 ms | yes | **FAIL** | One `raydo_observe {png:true, screenshot:path}` on the already-held session, request write -> reply: host capture + PNG write of a 9,545,882-byte 1080x2400 frame. Freshness is part of every sample (frame_seq > previous_seq, PNG magic, non-zero bytes): 20/20 ok. p50 80.08 > 66.5 x 1.0657 = 70.87. The legacy row is retrieval latency of a request-sequenced fresh frame; the PNG write is inside the shipped verb, so this is not a like-for-like removal candidate — it is a real 1.20x regression on a warm retrieval. |
+| M6 | Reset -> ready (warm, held session) | **681.79 ms** | 10 | 658.44..714.38 | 14.1% | warm / WALL_MS | 748.10 ms | yes | **TIE** | serve's `raydo_reset` (stop the guest, relaunch the same APK with empty app-data, bind a fresh frame) timed request-write to reply; the reply is only sent once the fresh frame is bound, so the value IS reset -> ready. Readiness and correctness bound in every sample: frame_seq > previous_frame_seq, the app was tapped to a non-zero count first, and the post-reset tree reads 0 — 10/10 ok. p50 681.79 sits inside the noise band (642.40..785.50): a TIE is **not** a pass. Legacy's command-only value (110.3 ms) is never substituted for the ->frame value. Spread 14.1% is inside the 15% gate but close to it. |
+| M7 | UI tree with text (warm, held session) | **251.93 ms** | 20 | 251.14..252.41 | 8.8% | warm / WALL_MS | 538.00 ms | yes | **PASS** | One `raydo_observe_tree` on the already-held session (guest traversal + serialization, text in every node, 12 nodes / 4 text nodes / 4,101 B, never truncated): 20/20 ok. The legacy comparable row is the **shipped** one-shot `ui --text` tree (538 ms p50, warm); the 4.1 ms persistent-observe number is research, not a shipped route, so it is not the bar. p50 251.93 <= 538 x 0.912 = 490.57 (2.14x faster). |
 
 **Verdict counts (warm set): 2 PASS (M1, M7), 2 FAIL (M2, M5), 1 TIE (M6), 0 NOISY,
 0 NOT_COMPARABLE, 0 NOT_MEASURED, 0 false passes.** Both memory rows also carry a
@@ -2124,10 +2124,10 @@ A TIE, NOT_COMPARABLE or NOT_MEASURED row is not a win.
 * M2 is a real **regression**, not a state artefact: both the incremental
   (107.50 MiB/session) and the marginal (107.67) are ~1.37x the legacy 78.7 MiB, whose
   workset type is also the core cgroup's anon+shmem. The legacy per-session number is a
-  whole Android container session; ACOS's is one `acos-art` + `dalvikvm64` guest tree
+  whole Android container session; Raydo's is one `raydo-art` + `dalvikvm64` guest tree
   (~88 MiB of it is the guest processes), so the gap is real and named.
 * M1's scope caveat is recorded in the row: legacy's 206.0 MiB core has no app session,
-  ACOS's 117.5 MiB includes one. The derived legacy core+one-session figure (206.0 +
+  Raydo's 117.5 MiB includes one. The derived legacy core+one-session figure (206.0 +
   130.3 = 336.3 MiB, never a published row) is information only and is **not** a
   verdict input.
 * **Two N=5 reps died on `GUEST_EXITED`** during launch (rep1: 2/5 sessions, rep6: 4/5;
@@ -2140,7 +2140,7 @@ A TIE, NOT_COMPARABLE or NOT_MEASURED row is not a win.
 **Reproduce**
 
 ```sh
-CARGO_TARGET_DIR=.cache/w57-target cargo build --release -p acos-cli -p acos-art   # clean worktree of the commit above
+CARGO_TARGET_DIR=.cache/w57-target cargo build --release -p raydo-cli -p raydo-art   # clean worktree of the commit above
 tools/art-runtime/bench-d2.sh --mode warm --target-dir .cache/w57-target --no-build \
     --warm-reps 5 --warm-settle 60 --warm-samples 20 --warm-resets 10 --out .cache/bench-d2-warm/run1
 tools/art-runtime/bench-d2.sh --mode warm --analyze-warm .cache/bench-d2-warm/run1/warm \
@@ -2153,8 +2153,8 @@ held serve session returns a bound live frame (0.2 ms) instead of creating a wor
 the row stays NOT_MEASURED — a warm pool is a capability, not a measurement gap.
 (2) The `GUEST_EXITED` launch death above is undiagnosed; smallest next action is to
 capture the launcher's exit path/session-exit record when it recurs (an engine-owner
-change, `acos-art`/`serve.rs` are not W57's to edit). (3) M2's bare baseline is the
-daemon (1.36 MiB), not a booted framework, because ACOS has no session-less booted
+change, `raydo-art`/`serve.rs` are not W57's to edit). (3) M2's bare baseline is the
+daemon (1.36 MiB), not a booted framework, because Raydo has no session-less booted
 framework; the marginal column exists so the reader can see the row without that
 baseline. (4) M6's spread (14.1%) is close to the 15% gate under a shared host; a
 quieter window would tighten the CI but cannot turn a TIE into a PASS.
@@ -2163,16 +2163,16 @@ quieter window would tighten the CI but cannot turn a TIE into a PASS.
 
 ## 13. Stock emulator baseline (EMUBENCH, 2026-11-18)
 
-**Status: the stock Android emulator is a tracked ACOS baseline. ACOS is better
+**Status: the stock Android emulator is a tracked Raydo baseline. Raydo is better
 on **12 of 12** comparable metrics** — MERGE040D (2026-11-18) closed the two rows
 that could not be paired: warm launch now compares at one observation boundary
-(a readable settled UI tree on both sides, §13.3) and install has an ACOS
+(a readable settled UI tree on both sides, §13.3) and install has an Raydo
 counterpart ("APK ready", §13.3 + §13.4). Owner direction 2026-11-18 §2: *"the
 stock emulator is a tracked baseline (boot, launch, tap-to-result latency,
 UI-tree read, screenshot, install, memory per instance, CPU, and verified tasks
 per GiB-minute at N concurrent instances). Every release gate compares against it
-and flags any metric where ACOS is worse."* This section is that comparison: the
-measured emulator column, the ACOS column from the last release gate, the
+and flags any metric where Raydo is worse."* This section is that comparison: the
+measured emulator column, the Raydo column from the last release gate, the
 better/worse verdict per metric, and the gate rule a release must satisfy.
 
 Raw record: `results/bench/emubench-2026-11-18.json` (every sample, every
@@ -2200,17 +2200,17 @@ limit is enforced in code, not by convention:
 |---|---|
 | AVD | `emb-1…4` under `$WT/.cache/avd` (`ANDROID_AVD_HOME`), Pixel 6 profile |
 | Emulator | `/home/user/Android/Sdk/emulator/emulator` 35.6.11.0 (build 13610412), KVM |
-| System image | `system-images;android-34;google_apis;x86_64` (API 34, x86_64) — the same API level as ACOS's image |
+| System image | `system-images;android-34;google_apis;x86_64` (API 34, x86_64) — the same API level as Raydo's image |
 | Guest RAM / vCPU | 2048 MiB / 4 |
 | GPU | `swiftshader_indirect` (software; no GPU passthrough, as the brief allows) |
 | Flags | `-no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -memory 2048 -cores 4 -no-metrics`; **cold rows add `-no-snapshot`**, warm-boot rows load the quickboot snapshot |
-| Display | 1080×2400 @ 420 dpi — the same screen and density as the ACOS reference frames |
-| Apps | `fixtures/build/apps/counter.apk` (`dev.acos.fixtures.counter`), `form-validation.apk` (`dev.acos.fixtures.formvalidation`) — byte-identical APKs to the ACOS rows |
+| Display | 1080×2400 @ 420 dpi — the same screen and density as the Raydo reference frames |
+| Apps | `fixtures/build/apps/counter.apk` (`dev.acos.fixtures.counter`), `form-validation.apk` (`dev.acos.fixtures.formvalidation`) — byte-identical APKs to the Raydo rows |
 | Device route | `adb` 1.0.41, always `-s emulator-55xx` (the owner's phone was never addressed) |
 
 ### 13.3 Method — the same definitions as §1
 
-The emulator exposes no ACOS API, so each metric is measured with the fastest
+The emulator exposes no Raydo API, so each metric is measured with the fastest
 *standard* Android route, which is the route an agent using the emulator would
 pay. Nothing is estimated; every row is a wall-clock sample.
 
@@ -2222,7 +2222,7 @@ pay. Nothing is estimated; every row is a wall-clock sample.
 | UI tree read | `adb exec-out uiautomator dump /dev/tty` (one fresh `app_process` per call) | non-empty tree with text | — |
 | screenshot | `adb exec-out screencap -p` (PNG validated) | valid 1080×2400 PNG, not black | — |
 | install | `adb install -r -t <apk>` | `Success` | — |
-| install → APK ready (ACOS) | the launcher's own stage ladder (`ACOS_ART_STAGE_TIMING=1`): `launch-entry` → `guest-exec`, i.e. the APK path → the moment the guest can start it (ingest of the package facts/manifest/dex list, staging into `<data>/app`, native-lib extraction, DEX/classpath preparation) | the launch that follows is a real `acos_launch` pass (`count == 0`) | 16 stage markers (10 ms granularity) |
+| install → APK ready (Raydo) | the launcher's own stage ladder (`RAYDO_ART_STAGE_TIMING=1`): `launch-entry` → `guest-exec`, i.e. the APK path → the moment the guest can start it (ingest of the package facts/manifest/dex list, staging into `<data>/app`, native-lib extraction, DEX/classpath preparation) | the launch that follows is a real `raydo_launch` pass (`count == 0`) | 16 stage markers (10 ms granularity) |
 | reset | tap to a non-zero count, `am force-stop` + `pm clear` + launch → launcher-frame change | tree reads `count == 0` | one screencap |
 | memory per instance | `/proc/<qemu>/smaps_rollup` Pss / Rss, `/proc/<qemu>/status` RssAnon+RssShmem, guest `dumpsys meminfo` | — | 2 s sampling |
 | CPU | `/proc/<qemu>/stat` utime+stime delta over a 10 s idle window | — | — |
@@ -2230,7 +2230,7 @@ pay. Nothing is estimated; every row is a wall-clock sample.
 
 **The observation boundary is one rule for both sides (MERGE040D(b)).** A launch
 is finished when the UI **tree** can be read and has stopped changing — not when
-the pixels first moved. ACOS's publishable warm-launch number *is* that boundary
+the pixels first moved. Raydo's publishable warm-launch number *is* that boundary
 (`m4_launch_strict_ms`: its strict settle, which pays a tree read). The emulator
 row used to stop at the launcher-frame change and paid no tree read, so the two
 numbers answered different questions and the row was a "tie" that was really an
@@ -2255,28 +2255,28 @@ Two deliberate differences from the P6 emulator run (`results/art-runtime/P6.md`
 
 ### 13.4 Side-by-side
 
-ACOS column: the last release gate (`results/release/v0.3.0-gate/timing/02-ab/`,
+Raydo column: the last release gate (`results/release/v0.3.0-gate/timing/02-ab/`,
 RELGATE2, v0.3.0 RC `ea1bf366`, 2026-11-16, n=60 strict samples per latency row;
 M11 from §12 W52 at N=10). Emulator column: this run, median of ≥5 reps (n as
 stated). "Better" names the side that wins the metric.
 
-| Metric | ACOS | Emulator | Unit | Better | Delta | Verdict |
+| Metric | Raydo | Emulator | Unit | Better | Delta | Verdict |
 |---|---:|---:|---|---|---:|---|
-| Cold boot -> first app frame | 4200 | 13632 | ms | ACOS | -69.2 % | better |
-| Warm launch -> readable settled UI tree | 288.4 | 5004.9 | ms | ACOS | -94.2 % | better |
-| Install -> APK ready to launch | 10.0 | 1358.8 | ms | ACOS | -99.3 % | better |
-| Tap -> settled UI result (counter) | 949.2 | 1931 | ms | ACOS | -50.8 % | better |
-| Tap -> settled UI result (form) | 920.0 | 1946 | ms | ACOS | -52.7 % | better |
-| UI tree read with text | 41.4 | 1928 | ms | ACOS | -97.9 % | better |
-| Fresh PNG screenshot | 11.7 | 527.1 | ms | ACOS | -97.8 % | better |
-| Reset -> first correct screen | 308.8 | 530.8 | ms | ACOS | -41.8 % | better |
-| Instance memory, PSS | 234.9 | 3578.0 | MiB | ACOS | -93.4 % | better |
-| Instance memory, anon+shmem | 57.1 | 3531.6 | MiB | ACOS | -98.4 % | better |
-| Idle CPU | 0.4 | 13.1 | % of one core | ACOS | -96.7 % | better |
-| Verified tasks / GiB-minute | 62.84 | 2.54 | tasks/GiB-min | ACOS | -96.0 % | better |
+| Cold boot -> first app frame | 4200 | 13632 | ms | Raydo | -69.2 % | better |
+| Warm launch -> readable settled UI tree | 288.4 | 5004.9 | ms | Raydo | -94.2 % | better |
+| Install -> APK ready to launch | 10.0 | 1358.8 | ms | Raydo | -99.3 % | better |
+| Tap -> settled UI result (counter) | 949.2 | 1931 | ms | Raydo | -50.8 % | better |
+| Tap -> settled UI result (form) | 920.0 | 1946 | ms | Raydo | -52.7 % | better |
+| UI tree read with text | 41.4 | 1928 | ms | Raydo | -97.9 % | better |
+| Fresh PNG screenshot | 11.7 | 527.1 | ms | Raydo | -97.8 % | better |
+| Reset -> first correct screen | 308.8 | 530.8 | ms | Raydo | -41.8 % | better |
+| Instance memory, PSS | 234.9 | 3578.0 | MiB | Raydo | -93.4 % | better |
+| Instance memory, anon+shmem | 57.1 | 3531.6 | MiB | Raydo | -98.4 % | better |
+| Idle CPU | 0.4 | 13.1 | % of one core | Raydo | -96.7 % | better |
+| Verified tasks / GiB-minute | 62.84 | 2.54 | tasks/GiB-min | Raydo | -96.0 % | better |
 
-Delta is `(ACOS − emulator) / emulator` for the latency and memory rows and
-`(emulator − ACOS) / ACOS` for throughput; **negative always means ACOS is
+Delta is `(Raydo − emulator) / emulator` for the latency and memory rows and
+`(emulator − Raydo) / Raydo` for throughput; **negative always means Raydo is
 better**. The verdict column is the gate's: `better`, `worse` (worse but inside
 the 5 % noise floor) and `WORSE` (worse beyond it). Generated by
 `tools/art-runtime/emubench/emu_gate.py`; the raw gate output is
@@ -2284,7 +2284,7 @@ the 5 % noise floor) and `WORSE` (worse beyond it). Generated by
 
 **The two rows MERGE040D fixed, and what each side really measures.**
 
-* **Install — ACOS counterpart added (MERGE040D(c)).** ACOS does not "install"
+* **Install — Raydo counterpart added (MERGE040D(c)).** Raydo does not "install"
   into a system image; it makes an APK launchable. That cost is now measured, not
   asserted: `m9_apk_ready_ms` = `launch-entry` → `guest-exec` from the launcher's
   own stage ladder, **10.0 ms** p50 (n=5, samples 50/10/10/10/0, 10 ms
@@ -2293,25 +2293,25 @@ the 5 % noise floor) and `WORSE` (worse beyond it). Generated by
   Emulator: **1358.8 ms** p50 first install (n=5, `adb install -r -t
   counter.apk`), 276 ms reinstall (n=20, app present). The pairing uses the
   emulator's *first* install (its more expensive number), so it is conservative
-  for ACOS. Two honest caveats: ACOS runs no dexopt at all (ART verifies/JITs in
+  for Raydo. Two honest caveats: Raydo runs no dexopt at all (ART verifies/JITs in
   the guest, lazily — that is the architectural difference the row captures), and
   the **first** launch in an empty scratch pays the launcher's one-time shared
   cache build — `m9_apk_ready_cold_ms` = **20730 ms** p50 (n=1) for the
   `derive_classpath`/linkerconfig/guest-DEX/shim build — which every later session
   and every other APK reuses, and which the emulator's own boot pays in its
   13.6 s cold boot. The 20730 ms is recorded, never mixed into the 10 ms.
-* **Warm boot from a snapshot — 1071 ms** p50, p90 1194 ms (n=5). ACOS has no
-  snapshot concept; for scale, ACOS's *cold* core→first-frame is 4200 ms (3.9×
+* **Warm boot from a snapshot — 1071 ms** p50, p90 1194 ms (n=5). Raydo has no
+  snapshot concept; for scale, Raydo's *cold* core→first-frame is 4200 ms (3.9×
   the emulator's snapshot boot) and the emulator's own cold boot is 12.7 s
-  (3.0× ACOS).
+  (3.0× Raydo).
 * **Warm launch — the tie was a definition artefact (MERGE040D(b)).** The old
-  row compared ACOS's strict settle (288.4 ms, which pays a tree read) with the
+  row compared Raydo's strict settle (288.4 ms, which pays a tree read) with the
   emulator's frame-change-only number (286.1 ms, which pays none): two different
   questions, and the "+0.8 %, inside noise" verdict was the definitions talking.
   At the shared boundary the emulator needs **5004.9 ms** p50 (n=5, p90 5788 ms,
   spread 19.5 %): ~0.3–0.6 s to the frame change plus two ~1.9 s `uiautomator`
-  dumps that must agree. ACOS is 94.2 % faster. The frame-only row is kept as a
-  `REFERENCE` line in `emu_gate.py` (never scored); ACOS's fast-settle row for the
+  dumps that must agree. Raydo is 94.2 % faster. The frame-only row is kept as a
+  `REFERENCE` line in `emu_gate.py` (never scored); Raydo's fast-settle row for the
   same launch is **143.4 ms** for the record.
 * **Throughput, all N.** The emulator is one instance per session, so the
   per-GiB rate is flat in N and N=4 is its most favourable point:
@@ -2321,23 +2321,23 @@ the 5 % noise floor) and `WORSE` (worse beyond it). Generated by
 | 2 | 6/6 per rep (30/30) | 20.9 s | 6.78 | **2.53** | 2.59 | 158 % | 3479 |
 | 4 | 12/12 per rep (60/60) | 21.0 s | 13.45 | **2.54** | 2.57 | 116 % | 3454 |
 
-  ACOS's 62.84 is at **N=10** (BENCHMARKS.md §12, W52) with a whole-job
-  anon+shmem integral, so the comparison is ACOS's hardest point against the
+  Raydo's 62.84 is at **N=10** (BENCHMARKS.md §12, W52) with a whole-job
+  anon+shmem integral, so the comparison is Raydo's hardest point against the
   emulator's easiest one; 0 false passes on both sides.
 
 ### 13.5 Release-gate rule
 
 The emulator rows are part of the release gate, not a report:
 
-1. A candidate release must run `tools/art-runtime/emubench/emu_gate.py --acos
+1. A candidate release must run `tools/art-runtime/emubench/emu_gate.py --raydo
    <gate timing JSON> --suite <eligible N=10 suite JSON for the same commit>
    --emu <emulator baseline JSON>` (or a
    re-measured baseline when the host changed) and show **0 metrics worse for
-   ACOS**. The ACOS document must also carry `m9_apk_ready_ms` (the release
+   Raydo**. The Raydo document must also carry `m9_apk_ready_ms` (the release
    gate's own `v0.3.0.json` predates it): the gate takes it from the file the
    bench wrote, with the provenance recorded next to it
-   (`results/bench/merge040d/acos-gate-doc.json` is that merge for v0.3.0).
-2. Any metric where ACOS is worse than the emulator **blocks promotion** or needs
+   (`results/bench/merge040d/raydo-gate-doc.json` is that merge for v0.3.0).
+2. Any metric where Raydo is worse than the emulator **blocks promotion** or needs
    an explicit owner decision recorded in `DECISIONS.md`. A metric only one side
    measured is `NOT_MEASURED`, never a pass.
 3. Re-measure the baseline when the host, kernel, emulator binary or system image
@@ -2346,26 +2346,26 @@ The emulator rows are part of the release gate, not a report:
 4. The gate is a *correctness-and-latency* gate: `false_pass == 0` from the
    scenario matrix still outranks it (§2 rule 7).
 5. The gate may run without the ART lock only for the emulator side (it is not an
-   ACOS ART run); the ACOS side must come from an exclusive, guarded bench run.
+   Raydo ART run); the Raydo side must come from an exclusive, guarded bench run.
 
 ### 13.6 Findings and caveats
 
 1. **The emulator's cost is structural, not a tuning artefact.** One session
    costs a whole instance: **3.45–3.58 GiB** of host PSS, **13 %** of a core
-   idle, **1.9 s** for one UI-tree read and **0.5 s** for one screenshot. ACOS's
+   idle, **1.9 s** for one UI-tree read and **0.5 s** for one screenshot. Raydo's
    core is 57 MiB anon+shmem / 235 MiB PSS with 0.4 % idle CPU and 41 ms strict
    tree reads. Nothing in the emulator's numbers is a bug; the architecture is
    the number.
 2. **Warm launch was measuring two different things — fixed (MERGE040D(b)).**
-   The +0.8 % "tie" compared ACOS's strict settle (which pays a tree read) with
+   The +0.8 % "tie" compared Raydo's strict settle (which pays a tree read) with
    the emulator's frame change (which pays none). At the shared boundary the
-   emulator row is **5004.9 ms** and ACOS is 94.2 % faster. Two consequences are
+   emulator row is **5004.9 ms** and Raydo is 94.2 % faster. Two consequences are
    recorded rather than smoothed over: (a) the emulator's settled-tree number is
    dominated by `uiautomator dump` (~1.9 s per read, and the boundary needs two),
    which is the *standard* Android route an agent pays — it is not an artefact of
    the harness; (b) the frame-change-only row stays in the baseline as
    `REFERENCE` so the old number can still be cited, but it is never scored.
-3. **Install now pairs instead of `NOT_MEASURED` (MERGE040D(c))**: ACOS 10.0 ms
+3. **Install now pairs instead of `NOT_MEASURED` (MERGE040D(c))**: Raydo 10.0 ms
    per APK against the emulator's 1358.8 ms first install, with the 20730 ms
    one-time cache build recorded separately (§13.4). The gate scores the per-APK
    number; a release that regresses the *cold* build is caught by §3/§4, not here.
@@ -2374,7 +2374,7 @@ The emulator rows are part of the release gate, not a report:
    (`#191c1e` → `#1a1b21`, `#f0f0f3` → `#f1f0f7`; 98 % of pixels "differ",
    0.0 % by more than 8). This is why the first-frame criterion here is the
    launcher→app change plus a tree read, and why P6's pixel-identity criterion
-   is only valid *within* one emulator session. Any future ACOS-vs-emulator
+   is only valid *within* one emulator session. Any future Raydo-vs-emulator
    pixel-parity work must capture both sides in the same session or use a
    per-channel tolerance.
 5. **Noisy rows are labelled, not hidden** (BENCHMARKS.md §2 rule: spread
@@ -2409,15 +2409,15 @@ tools/art-runtime/emubench/run-emubench.sh --smoke                  # wiring onl
 # one row only: the warm launch at the settled-tree boundary (MERGE040D(b))
 tools/art-runtime/emubench/run-emubench.sh n1-warm-tree
 
-# the ACOS install row (MERGE040D(c)): exclusive, guarded, ~1 min
+# the Raydo install row (MERGE040D(c)): exclusive, guarded, ~1 min
 tools/art-runtime/run-exclusive.sh --task EMUBENCH --exclusive -- \
   tools/guard/guarded.sh --mem 12G --time 600 -- \
-  python3 -I tools/bench/acos_bench.py --phase install \
-    --acos target/release/acos --scratch .cache/bench-install-scratch \
-    --out results/bench/merge040d/acos-apk-ready.json --reps 5
+  python3 -I tools/bench/raydo_bench.py --phase install \
+    --raydo target/release/raydo --scratch .cache/bench-install-scratch \
+    --out results/bench/merge040d/raydo-apk-ready.json --reps 5
 
 # Compare fresh timing and task results from the same revision.
 tools/art-runtime/emubench/emu_gate.py \
-    --acos .cache/hill/timing.json --suite .cache/hill/candidate.json \
+    --raydo .cache/hill/timing.json --suite .cache/hill/candidate.json \
     --emu .cache/hill/emulator.json --noise 5
 ```

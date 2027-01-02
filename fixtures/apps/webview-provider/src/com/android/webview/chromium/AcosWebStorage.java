@@ -10,7 +10,7 @@ final class AcosWebStorage extends WebStorage {
     @Override
     public void getOrigins(ValueCallback<Map> callback) {
         throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebStorage.getOrigins: the engine does not list the origins that store data");
+                "Raydo WebView provider: unsupported method WebStorage.getOrigins: the engine does not list the origins that store data");
     }
 
     @Override

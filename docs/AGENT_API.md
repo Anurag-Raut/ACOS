@@ -1,7 +1,7 @@
-# ACOS agent API — V1 contract
+# Raydo agent API — V1 contract
 
-**Status:** contract v1, defined in `crates/acos-protocol` (typed Rust + JSON
-Schema in `crates/acos-protocol/schema/`). Runtime crates implement this
+**Status:** contract v1, defined in `crates/raydo-protocol` (typed Rust + JSON
+Schema in `crates/raydo-protocol/schema/`). Runtime crates implement this
 contract; the CLI/MCP server adapts it. There is exactly one consumer: an AI
 coding agent (`SPEC.md`, owner directive D1). No human-facing UX is implied.
 
@@ -9,8 +9,8 @@ The contract is normative in these places:
 
 | artifact | purpose |
 |---|---|
-| `crates/acos-protocol/src/*.rs` | typed requests/responses, errors, scenario, verdict |
-| `crates/acos-protocol/schema/*.json` | checked-in JSON Schema (`UPDATE_SCHEMA=1` refreshes) |
+| `crates/raydo-protocol/src/*.rs` | typed requests/responses, errors, scenario, verdict |
+| `crates/raydo-protocol/schema/*.json` | checked-in JSON Schema (`UPDATE_SCHEMA=1` refreshes) |
 | `scenarios/*.yaml` | executable examples with ART-reference values |
 | this document | workflow + interpretation rules |
 
@@ -18,7 +18,7 @@ Every command writes exactly **one JSON object** to stdout and the same object i
 returned as MCP tool content. With `--json`, **stdout is only that JSON
 document** — no summary, no progress lines. Human diagnostics (and, on a
 non-pass run, the one-line `verify: CODE (class): message` trailer) go to
-**stderr**, so `acos verify … --json > out.json 2>&1` produces invalid JSON.
+**stderr**, so `raydo verify … --json > out.json 2>&1` produces invalid JSON.
 Redirect stderr separately (`2>err.txt`) when you capture the envelope.
 
 ---
@@ -31,14 +31,14 @@ inspect  ->  (capability-report)  ->  verify  ->  read verdict.json  ->  fix  ->
 
 ```bash
 # 1. What is this APK? (static only; does not execute)
-acos inspect --apk fixtures/build/apps/hello-views.apk --json > out/requirements.json
+raydo inspect --apk fixtures/build/apps/hello-views.apk --json > out/requirements.json
 
 # 2. Optional: can this engine do what the scenario needs?
-acos capability-report --apk fixtures/build/apps/hello-views.apk \
+raydo capability-report --apk fixtures/build/apps/hello-views.apk \
   --scenario scenarios/hello-views.yaml --json
 
 # 3. Run the scenario and write evidence
-acos verify --apk fixtures/build/apps/hello-views.apk \
+raydo verify --apk fixtures/build/apps/hello-views.apk \
   --scenario scenarios/hello-views.yaml --json --artifacts out/hello-views
 
 # 4. If it is not a pass, read the structured failure (never guess)
@@ -61,7 +61,7 @@ Rules for the loop:
   diagnosis. Reuse the same scenario so the comparison is meaningful. A passing
   run is pruned to the evidence it declares (§10.2); use
   `--keep-artifacts all` to reproduce a bug against the raw captures, and
-  `acos artifacts gc` to bound the collection of old runs.
+  `raydo artifacts gc` to bound the collection of old runs.
 * A pass is valid only when its evidence exists (see §10).
 
 ---
@@ -75,7 +75,7 @@ Every response is this object (the existing `inspect` fields are a subset):
   "request_id": "req_19",
   "ok": true,
   "status": "pass",
-  "backend": "acos-native",
+  "backend": "raydo-native",
   "fidelity": "native-runtime",
   "validated_against": "art-reference",
   "session_id": "s_login",
@@ -166,7 +166,7 @@ means the failure is benign. The full table is in §12.
 |---|---|---|
 | `static-analysis` | host APK/DEX/manifest parsing | only that parsing/analysis succeeded — **no runtime behaviour** |
 | `jvm-reference` | host OpenJDK | pure-Java semantics only; **never** Android/ART/framework/JNI/rendering |
-| `native-runtime` | ACOS's own Rust VM/loader/renderer | real execution by ACOS, but **not validated against ART** unless `validated_against` says so |
+| `native-runtime` | Raydo's own Rust VM/loader/renderer | real execution by Raydo, but **not validated against ART** unless `validated_against` says so |
 | `art-reference` | real ART on a reference Android image | authoritative Android framework behaviour at the stated API/ABI |
 | `physical-device` | a real device/OEM target | device behaviour, including OEM/hardware paths |
 | `simulated` | mocks/stubs | the mock path only; **not** an Android success |
@@ -252,7 +252,7 @@ it.
 | `data` | clear app data/caches | `data_cleared:true`; runtime permissions reset, app-ops stay |
 | `all` | everything the session owns | destroy/recreate semantics |
 
-The CLI `acos session reset` defaults to `task`; the raw daemon `acos_reset`
+The CLI `raydo session reset` defaults to `task`; the raw daemon `raydo_reset`
 keeps the 0.7 compatibility default `all` only when `scope` is omitted. An
 explicit `scope: null` or any non-enum value is `INVALID_ARGUMENT` before token
 rotation or teardown. v0.8.0 migration: clean-state automation must pass
@@ -343,7 +343,7 @@ Common errors: `APK_NOT_ZIP`, `APK_NO_MANIFEST`, `APK_IO`, `AXML_MALFORMED`,
 
 ### 8.2 `run-dex`
 
-Execute a DEX `main` on the ACOS VM (console tier, not an Android app).
+Execute a DEX `main` on the Raydo VM (console tier, not an Android app).
 
 ```json
 {"base": {"request_id": "req_2", "budget": {"wall_ms": 10000}}, "path": "fixtures/build/dexprogs/01_hello/classes.dex", "main": "Main", "args": [], "heap_max_bytes": 268435456, "gc_stress": false}
@@ -472,7 +472,7 @@ Common errors: `ELEMENT_NOT_FOUND`, `SESSION_NOT_FOUND`, `TIMEOUT`,
 
 ### 8.6.1 Settle modes: `fast` navigation vs `strict` verification (P1)
 
-`acos_tap`, `acos_text`, `acos_key` and an input `acos_action` accept an
+`raydo_tap`, `raydo_text`, `raydo_key` and an input `raydo_action` accept an
 optional `settle` argument (`strict` default, `fast` navigation,
 `content` content-stable — see §8.6.4a):
 
@@ -483,27 +483,27 @@ optional `settle` argument (`strict` default, `fast` navigation,
 
 * **`strict` (default, event-only)** — the P11 event rule is now the only
   strict rule (P12, owner decision 2026-11-12; the old 150 ms quiet window is
-  deleted, and `ACOS_STRICT_SETTLE` is ignored with a one-line warning). The
+  deleted, and `RAYDO_STRICT_SETTLE` is ignored with a one-line warning). The
   guest reports on the UI thread that there is no pending
   traversal/layout/dirty draw on any attached `ViewRootImpl`, no pending
   Choreographer `INPUT`/`ANIMATION`/`TRAVERSAL`/insets callback, no running
   per-view `Animation`/`LayoutTransition`/`ViewPropertyAnimator`, no
-  main-Looper message due inside `ACOS_STRICT_SETTLE_HORIZON_MS` (default
+  main-Looper message due inside `RAYDO_STRICT_SETTLE_HORIZON_MS` (default
   **256 ms**, so the 40 ms and 200 ms `postDelayed` family is covered), and
   stable window/focus/IME state. The sample must have been drawn at/after the
   gesture publish and must stay on the same draw for
-  `ACOS_STRICT_SETTLE_CONFIRM_MS` (default **24 ms**) so C1 commits that draw
+  `RAYDO_STRICT_SETTLE_CONFIRM_MS` (default **24 ms**) so C1 commits that draw
   before the reply. Replies label `settle.bound:"strict-event"` and add
   `strict_rule:"event"`. Every strict input reply also states
   `settle.pixels_changed:true|false` against the pre-action capture (a
-  no-visual-change tap is reported, not failed; `acos verify` records it in the
+  no-visual-change tap is reported, not failed; `raydo verify` records it in the
   step's `settle` evidence). A strict timeout without a pre-action capture
   reports `settle.pixels_changed: null`, never `true`; so does a step that leaves
   no window to compare (`bound:"window-gone"`). The clock of the opt-in status
   bar strip is in the picture but never counts as a change. Since the owner decision of 2026-11-12 the
   pixel-unchanged guard is **off by default**: the four conditions above already
   prove the draw is after the action, and requiring different pixels only
-  produced false timeouts. `ACOS_STRICT_SETTLE_PIXEL_GUARD=on` restores the P11
+  produced false timeouts. `RAYDO_STRICT_SETTLE_PIXEL_GUARD=on` restores the P11
   experiment. A tap with **no draw after the action** still times out
   (`reason:"no-draw-after-action"`) **unless every one of its events was
   acknowledged `finishInputEvent(handled) = false`**: nothing consumed the input,
@@ -518,9 +518,9 @@ optional `settle` argument (`strict` default, `fast` navigation,
   §8.6.4). The timeout's error `details` also name what kept the screen
   changing: `infinite_animators`, `active_view_animations` and
   `changing_regions` (from the guest's own settle diagnostics), and the hint
-  suggests `settle: content` or `animations: off`. `acos_assert`, `acos verify`
+  suggests `settle: content` or `animations: off`. `raydo_assert`, `raydo verify`
   assertions and the fast-rule rejection are unchanged: a timeout is never a
-  pass. `acos wait`/`wait_for` remain the
+  pass. `raydo wait`/`wait_for` remain the
   contract for updates scheduled beyond the horizon (for example a 1000 ms
   `postDelayed`): a settle reply is only the state rendered at that moment,
   never a promise about a later message.
@@ -530,7 +530,7 @@ optional `settle` argument (`strict` default, `fast` navigation,
   A framework animation (for example a Button
   ripple) that keeps storing frames no longer gates the reply, so the returned
   frame **may be mid-animation**. If no tree change is observed within the
-  bounded window (`ACOSLAUNCH_FAST_WINDOW_MS`, default 100 ms = two 50 ms
+  bounded window (`RAYDOLAUNCH_FAST_WINDOW_MS`, default 100 ms = two 50 ms
   probe periods), the fast rule's own `quiet-fallback` runs and the reply
   reports `state_changed: false`; fast never claims a change it did not
   observe in the tree. `fast` is immediate and is never assertion evidence.
@@ -570,7 +570,7 @@ Every input reply carries a `settle` object (also copied into
 | field | meaning |
 |---|---|
 | `mode` | `fast`, `strict` or `content`; the mode this observation was taken with |
-| `settled` | `true` only when a settled observation was returned; `false` on a settle timeout (the tree/frame are still present for inspection; `acos verify` fails the step as `TIMEOUT`; see §8.6.4) or the documented no-fresh-frame failure |
+| `settled` | `true` only when a settled observation was returned; `false` on a settle timeout (the tree/frame are still present for inspection; `raydo verify` fails the step as `TIMEOUT`; see §8.6.4) or the documented no-fresh-frame failure |
 | `ack_ms` | publish → this gesture's own `FINISHED` acknowledgment. Focus/touch-mode acks queued at window attach are drained and discarded, never counted |
 | `first_change_ms` | publish → the first tree-probe sample that differs from the pre-action baseline (`null` when no change was seen / no baseline) |
 | `frame_ms` | publish → the C1 store the reply's frame is bound to (`null` when none) |
@@ -586,7 +586,7 @@ The reply's `timing.input` records the pre-action target resolution:
 
 | field | meaning |
 |---|---|
-| `resolve_kind` | how the target selector was resolved: `fresh-fast` (one fresh fast traversal for selector taps/long-press in `acos verify` and scenario steps) or `bound-cache` (the bound-tree fallback on `NO_FRESH_TREE` under `settle: strict` or `fast`, and the MCP session selector path resolving against the bound tree) |
+| `resolve_kind` | how the target selector was resolved: `fresh-fast` (one fresh fast traversal for selector taps/long-press in `raydo verify` and scenario steps) or `bound-cache` (the bound-tree fallback on `NO_FRESH_TREE` under `settle: strict` or `fast`, and the MCP session selector path resolving against the bound tree) |
 | `resolve_ms` | host time spent resolving the selector to its target point |
 | `resolve_age_ms` | age of the resolution tree sample when the input command began (`null` when unknown) |
 
@@ -608,12 +608,12 @@ An input verb can also return the tree in the same round trip:
 ```
 
 The reply then carries `tree` (plus `tree_max_nodes`, `tree_node_count`,
-`tree_truncated`) from the same settled acos-art reply that produced the ack,
+`tree_truncated`) from the same settled raydo-art reply that produced the ack,
 and the usual `frame` reference (`frame_seq`, `md5`, `captured_at`). No extra
 traversal is issued. `observe.png:true` is rejected on an input verb: use
-`acos_observe` for the PNG.
+`raydo_observe` for the PNG.
 
-**Assertions are never fast.** `acos_assert` rejects `settle:"fast"` with
+**Assertions are never fast.** `raydo_assert` rejects `settle:"fast"` with
 `INVALID_ARGUMENT`; a scenario's `wait_for` and `assert_*` steps reject it with
 `INVALID_SCENARIO`. REL3A gives them the same two evidence rules an action has:
 
@@ -641,13 +641,13 @@ measured. A settle that timed out is never a pass: the scenario step is
 
 ### 8.6.2 Tree-only observations and `settle` on the tree verb (P3b)
 
-`acos_observe_tree` and `acos_observe` with `tree:true` or `text:true` are
+`raydo_observe_tree` and `raydo_observe` with `tree:true` or `text:true` are
 **tree-only**: they do not clone the C1 buffer, encode a PNG, write a PNG, or
 compute an md5, and the reply carries no `png`/`md5`. The tree stays bound to a
 frame identity through cheap C1 metadata (`buffer_generation`, `frame_number`,
 `buffer_id`, `layer_id`, `width`, `height`) plus the usual `frame` reference;
 a later screenshot can therefore be checked against the frame the tree was
-observed at. `acos_observe {png:true}` is still a real capture and is unchanged.
+observed at. `raydo_observe {png:true}` is still a real capture and is unchanged.
 
 Both tree verbs accept P1's `settle` argument:
 
@@ -677,7 +677,7 @@ A strict tree request uses the event rule from §8.6.1: it waits for a fresh
 settled sample after request entry (`bound:"strict-event"`,
 `strict_rule:"event"`). With an explicit `settle_timeout_ms` (§8.6.4) the reply
 may instead be `settled:false`, `bound:"timeout"` and still carry the latest
-tree and frame identity; `acos_assert` refuses such a tree.
+tree and frame identity; `raydo_assert` refuses such a tree.
 
 Both modes add a `settle` block to the result:
 
@@ -694,14 +694,14 @@ Both modes add a `settle` block to the result:
 | `tree_age_ms` | host receipt of the probe → reply |
 | `bound` | `probe-fresh` (fast), `strict-event` (strict), or `timeout` (no settled sample; the tree is the latest observed state) |
 
-`acos_assert` still rejects `settle:"fast"` with `INVALID_ARGUMENT`;
-`acos verify` assertions remain strict by construction. A fast tree can also be
-requested as `acos_observe`'s `settle`; the same labelling applies. The default
+`raydo_assert` still rejects `settle:"fast"` with `INVALID_ARGUMENT`;
+`raydo verify` assertions remain strict by construction. A fast tree can also be
+requested as `raydo_observe`'s `settle`; the same labelling applies. The default
 for every tree verb remains `strict`, so existing callers see no change.
 
 ### 8.6.3 `settle` on `launch` and `reset` (P9)
 
-`acos_launch` and `acos_reset` accept the same `settle` vocabulary, plus a
+`raydo_launch` and `raydo_reset` accept the same `settle` vocabulary, plus a
 `pixels` switch:
 
 ```json
@@ -723,7 +723,7 @@ for every tree verb remains `strict`, so existing callers see no change.
   whose C1 generation is at least the generation current when the request began
   (P3b's freshness rule). No quiet window, no second probe period. A fast launch
   reply may therefore be mid-animation and is **never** assertion evidence: use
-  `acos_observe_tree`/`acos_assert` (strict by default) before concluding anything
+  `raydo_observe_tree`/`raydo_assert` (strict by default) before concluding anything
   from it.
 
 Fast readiness is: the Activity is resumed, the first traversal was drawn, C1
@@ -743,7 +743,7 @@ in that time, `settle` and `first_frame` report `settled: false` and
 
 `settle:"fast"` together with `pixels:true` is refused with `INVALID_ARGUMENT`:
 a mid-animation frame can never back a pixel claim. A later
-`acos_observe {png:true}` is still a real capture and can be checked against the
+`raydo_observe {png:true}` is still a real capture and can be checked against the
 `buffer_generation`/`frame_number` the launch reply named.
 
 Both verbs return the same `settle` object the tree verbs return, at the top
@@ -769,7 +769,7 @@ identity instead of a PNG in exactly the same way.
 
 The default for both verbs is `strict` **and** `pixels:false`, so a launch reply
 no longer copies a PNG nobody asked for; pass `pixels:true` to get P7's
-pixel-identical launch reply back. Assertions, `acos verify`, scenario
+pixel-identical launch reply back. Assertions, `raydo verify`, scenario
 assertions and `assert_screenshot` never pass a settle option: no check is
 weakened by any of this.
 
@@ -778,7 +778,7 @@ weakened by any of this.
 An agent must never be trapped by a screen that animates forever. Three
 independent ways out, cheapest first:
 
-1. **Frame-only `acos_observe` / `acos observe --screenshot` is an immediate
+1. **Frame-only `raydo_observe` / `raydo observe --screenshot` is an immediate
    capture.** It issues one `screenshot` command on the held guest and returns
    the newest completed C1 buffer (with `frame_seq`, `md5`,
    `buffer_generation`); it does **not** run a settle rule and does not wait for
@@ -788,9 +788,9 @@ independent ways out, cheapest first:
    its first traversal (§8.6.3). The frame may be mid-animation, so it is for inspection and
    navigation, never for assertions.
 3. **`strict` + `settle_timeout_ms`** when you want the strongest observation
-   but a bounded wait. `settle_timeout_ms` is accepted by `acos_launch`,
-   `acos_reset`, `acos_observe_tree`, `acos_observe`, `acos_tap`, `acos_text`,
-   `acos_key`, `acos_swipe` and `acos_action` (and `split` equivalents), by
+   but a bounded wait. `settle_timeout_ms` is accepted by `raydo_launch`,
+   `raydo_reset`, `raydo_observe_tree`, `raydo_observe`, `raydo_tap`, `raydo_text`,
+   `raydo_key`, `raydo_swipe` and `raydo_action` (and `split` equivalents), by
    scenario steps (`tap`/`long_press`/`swipe`/`type`/`key`/`capture`/`launch`/`reset`),
    and by the CLI as
    `--settle-timeout-ms`. Default: the engine's long-standing deadline, so
@@ -804,8 +804,8 @@ independent ways out, cheapest first:
    out fails as `TIMEOUT` (the latest tree/frame and `settle.reason` stay in
    the step evidence), and `verify` assertions never run on an unsettled tree.
    `settle_timeout_ms` moves the deadline; it never converts a transient,
-   still-changing screen into a pass. `acos_assert` also refuses unsettled
-   trees, while `acos_observe`/`acos_observe_tree` and the frame-only observe
+   still-changing screen into a pass. `raydo_assert` also refuses unsettled
+   trees, while `raydo_observe`/`raydo_observe_tree` and the frame-only observe
    still return the latest tree/frame for inspection.
 
 ```json
@@ -814,7 +814,7 @@ independent ways out, cheapest first:
 ```
 
 On an indeterminate `ProgressBar` (or any forever-animating screen) use
-`settle:"fast"` or a frame-only `acos_observe` to see it, and
+`settle:"fast"` or a frame-only `raydo_observe` to see it, and
 `settle_timeout_ms` when you need the tree that is on screen without paying the
 full default deadline. If the screen is animating for real, `animations:"off"`
 (see §8.6.5) is the functional-check answer; do not turn it on for
@@ -853,7 +853,7 @@ strict event rule never reaches a verdict — it is an honest `TIMEOUT` — and
   (which is compared exactly), for `assert_text`, `assert_visible`,
   `assert_not_visible` and `assert_state`. Assert without a rectangle, or settle
   strictly;
-* the window is configurable upward with `ACOS_CONTENT_SETTLE_WINDOW_MS`
+* the window is configurable upward with `RAYDO_CONTENT_SETTLE_WINDOW_MS`
   (never below 300 ms); the step's `settle_timeout_ms` (default 10 s) bounds
   the wait;
 * pixels are **never** consulted. Content stability says nothing about the
@@ -865,9 +865,9 @@ Where it is accepted:
 |---|---|
 | scenario `tap` / `type` / `key` | yes — the action is delivered, then its tree content is proven stable |
 | scenario `launch` | yes — the first tree is bound by the content rule, and its frame is **not** pixel evidence |
-| serve/MCP `acos_observe`, `acos_observe_tree`, `acos_launch` | yes (tree-only; `pixels:true` with `content` is refused like `fast`); `acos_reset` takes only `strict` or `fast` |
-| serve/MCP `acos_tap`, `acos_text`, `acos_key`, `acos_action` | yes |
-| `acos_assert` | no argument needed: an assertion after a content step evaluates the **content-settled bound tree** (no strict re-traversal, which would only time out) |
+| serve/MCP `raydo_observe`, `raydo_observe_tree`, `raydo_launch` | yes (tree-only; `pixels:true` with `content` is refused like `fast`); `raydo_reset` takes only `strict` or `fast` |
+| serve/MCP `raydo_tap`, `raydo_text`, `raydo_key`, `raydo_action` | yes |
+| `raydo_assert` | no argument needed: an assertion after a content step evaluates the **content-settled bound tree** (no strict re-traversal, which would only time out) |
 | scenario `assert_screenshot` / `assert_region` (pixel/frame claims) | **never** — a pixel assertion bound only by content settle fails closed, see below |
 | any assertion naming `bounds` (the assertion's or the selector's) | **never** — geometry is not hashed, so a rectangle claim on a content-settled frame is `ASSERTION_FAILED` / `content_settle_geometry`; assert without a rectangle or settle strictly |
 | `wait_for` / `tap` / `type` with `selector.bounds` | allowed: these resolve their selector on a fresh fast traversal they take themselves for every settle mode, not on the bound frame |
@@ -891,7 +891,7 @@ stable, but the display holds no frame of one of its windows.
 
 **Pixel assertions stay honest.** A screenshot comparison, a region pixel check
 or any other frame/pixel claim cannot be justified by content stability. In
-`acos verify`, `assert_screenshot`/`assert_region` bound to a content-settled
+`raydo verify`, `assert_screenshot`/`assert_region` bound to a content-settled
 frame fail closed with `ASSERTION_FAILED`, `details.reason:
 "content_settle_pixel"`, `details.pixel_evidence: false` and the content
 `settle` record; in serve, `pixels:true` together with `settle:"content"` is
@@ -923,8 +923,8 @@ behaviour). `off` sets Android's three animation scales
 `window_animation_scale`) to `0` — the standard CI setting — before the app's
 first traversal:
 
-* Surfaces: `acos launch --animations off|on` (ART session, `--keep`), `acos
-  verify --animations off|on` (ART engine), the MCP/serve `acos_launch` field
+* Surfaces: `raydo launch --animations off|on` (ART session, `--keep`), `raydo
+  verify --animations off|on` (ART engine), the MCP/serve `raydo_launch` field
   `animations:"off"|"on"`, and a scenario's top-level `animations: off`.
 * It is **launch-time only** (changing it mid-session would be a different
   device state; destroy and relaunch the session instead).
@@ -937,7 +937,7 @@ first traversal:
   a device's `Settings.Global` observer updates. That covers
   `ValueAnimator`/`ObjectAnimator`/`StateListAnimator` (including the
   framework's ~0.9 s Button press/elevation animator) and the native
-  `RenderNodeAnimator` (ripple). ACOS's WMS runs no transition animations of its
+  `RenderNodeAnimator` (ripple). Raydo's WMS runs no transition animations of its
   own, so there is no server-side window/Activity transition duration to scale;
   app-side transition animators use the same `ValueAnimator` scale.
 * When to use: functional checks (tap → state, forms, assertions) where the
@@ -949,9 +949,9 @@ first traversal:
 
 The app-window inset model is a launch-time choice, default **`report`**
 (AOSP's phone-like edge-to-edge model; ADR-0026 decision 6). It is selected by
-`ACOS_WM_INSETS=carve|report`, by `acos launch --insets carve|report`, by
-`acos verify --insets carve|report`, by a scenario's top-level
-`insets: carve|report`, or by `acos-art launch --insets carve|report` for
+`RAYDO_WM_INSETS=carve|report`, by `raydo launch --insets carve|report`, by
+`raydo verify --insets carve|report`, by a scenario's top-level
+`insets: carve|report`, or by `raydo-art launch --insets carve|report` for
 direct runs. A scenario's value is part of its evidence: the verdict states
 `insets` so a pass cannot be attributed to the wrong model.
 
@@ -969,15 +969,15 @@ direct runs. A scenario's value is part of its evidence: the verdict states
   (false)`) applies them itself. Floating dialogs keep the default
   `systemBars()` fit and stay inside the application area.
 * Geometry comes from the same one source as the rest of the launch:
-  `ACOS_ART_*` / `acos-art launch --width/--panel-height/--density/
-  --status-inset/--nav-inset`, or `ACOS_DISPLAY_OVERRIDE`. The defaults are the
+  `RAYDO_ART_*` / `raydo-art launch --width/--panel-height/--density/
+  --status-inset/--nav-inset`, or `RAYDO_DISPLAY_OVERRIDE`. The defaults are the
   API-34 profile (1080x2400@420, status 128, navigation 63).
 * Frames under `report` are display-sized: `display_origin` is `[0,0]` (or
   absent, meaning identity) and tree bounds, PNG pixels and tap coordinates all
   share the display space with no status-bar offset.
 * Every ART reply states the model the guest was launched with, and a `reset`
-  relaunch reuses it. `verify`/`serve` read `ACOS_WM_INSETS`; the MCP
-  `acos_launch` field is `"insets": "carve"|"report"`.
+  relaunch reuses it. `verify`/`serve` read `RAYDO_WM_INSETS`; the MCP
+  `raydo_launch` field is `"insets": "carve"|"report"`.
 * The W7 regressions pin their model: `scenarios/w7-insets-report.yaml`
   (`insets: report`, must pass) and `scenarios/w7-insets-carve-negative.yaml`
   (`insets: carve`, must fail at `status=128` after proving the carved frame).
@@ -1034,7 +1034,7 @@ Read the append-only event stream.
 {
   "session_id": "s_views",
   "events": [
-    {"seq": 4, "timestamp_ms": 1700000000004, "session_id": "s_views", "kind": "log", "tag": "AcosFixture", "level": "info", "message": "onResume"},
+    {"seq": 4, "timestamp_ms": 1700000000004, "session_id": "s_views", "kind": "log", "tag": "RaydoFixture", "level": "info", "message": "onResume"},
     {"seq": 5, "timestamp_ms": 1700000000005, "session_id": "s_views", "kind": "frame", "frame_seq": 4, "cause_id": "req_8", "meaningful": true, "content_hash": "…"}
   ],
   "next_seq": 5,
@@ -1056,7 +1056,7 @@ Pass `next_seq` as `since_seq` on the next call. Common errors:
 ```
 
 `settle` (`strict` default / `fast`) and `pixels` (default `false`) work as on
-`acos_launch` — see §8.6.3. The reply also carries the relaunched app's `tree`
+`raydo_launch` — see §8.6.3. The reply also carries the relaunched app's `tree`
 and the `settle` object.
 
 Common errors: `SESSION_NOT_FOUND`, `INVALID_ARGUMENT` (unknown/unsupported or
@@ -1108,7 +1108,7 @@ validation:
 
 ```json
 {
-  "verdict": {"schema_version": 1, "verdict": "pass", "fidelity": "native-runtime", "backend": "acos-native", "isolation": "process", "request_id": "req_12", "started_at": "2026-11-10T13:00:00Z", "finished_at": "2026-11-10T13:00:01Z", "app": {"path": "fixtures/build/apps/hello-views.apk", "package": "dev.acos.fixtures.helloviews", "sha256": "05896b5c…"}, "scenario": {"path": "scenarios/hello-views.yaml", "name": "hello-views", "sha256": "…"}, "steps": [], "resources": {"wall_ms": 1000, "frames_captured": 4, "events": 44, "sessions": 1, "steps": 0}, "reproducer": {"acos_version": "0.1.0", "apk_path": "fixtures/build/apps/hello-views.apk", "apk_sha256": "05896b5c…", "scenario_path": "scenarios/hello-views.yaml", "scenario_sha256": "…", "flags": ["--isolation", "process"], "isolation": "process", "display": {"mode": "offscreen", "width": 1080, "height": 2400, "density_dpi": 420}, "fidelity": "native-runtime", "backend": "acos-native"}, "notes": []},
+  "verdict": {"schema_version": 1, "verdict": "pass", "fidelity": "native-runtime", "backend": "raydo-native", "isolation": "process", "request_id": "req_12", "started_at": "2026-11-10T13:00:00Z", "finished_at": "2026-11-10T13:00:01Z", "app": {"path": "fixtures/build/apps/hello-views.apk", "package": "dev.acos.fixtures.helloviews", "sha256": "05896b5c…"}, "scenario": {"path": "scenarios/hello-views.yaml", "name": "hello-views", "sha256": "…"}, "steps": [], "resources": {"wall_ms": 1000, "frames_captured": 4, "events": 44, "sessions": 1, "steps": 0}, "reproducer": {"raydo_version": "0.1.0", "apk_path": "fixtures/build/apps/hello-views.apk", "apk_sha256": "05896b5c…", "scenario_path": "scenarios/hello-views.yaml", "scenario_sha256": "…", "flags": ["--isolation", "process"], "isolation": "process", "display": {"mode": "offscreen", "width": 1080, "height": 2400, "density_dpi": 420}, "fidelity": "native-runtime", "backend": "raydo-native"}, "notes": []},
   "verdict_path": "out/hello-views/verdict.json",
   "artifacts_dir": "out/hello-views",
   "artifact_validation": {"ok": true, "issues": []}
@@ -1253,7 +1253,7 @@ invalidate the scenario.
 
 ### 9.3 Coordinate systems (W58)
 
-ACOS has **two** pixel spaces and every coordinate in the product belongs to
+Raydo has **two** pixel spaces and every coordinate in the product belongs to
 exactly one of them. Both are absolute; there is no window-local space in the
 agent API.
 
@@ -1296,7 +1296,7 @@ Rules the runner enforces:
 * A passing `verify` run repeats this mapping in `verdict.notes`, naming the
   concrete `display_origin` for the run.
 
-`acos serve` replies carry the same fields on the `frame` object of
+`raydo serve` replies carry the same fields on the `frame` object of
 `launch`/`observe`/`observe_tree`/`capture` (the patch is recorded in
 `results/art-runtime/W58.md` §7; the daemon is W55's file).
 
@@ -1357,7 +1357,7 @@ no draw followed, the strict settle ends as a settled `unhandled_input` record
 (`pixels_changed:false`), and `expect_change: true` then fails with
 `ASSERTION_FAILED` / `details.reason: "expect_change"` instead of a timeout.
 The same flag is available per action on the serve/MCP input tools
-(`acos_tap`, `acos_key`, `acos_text`) as `expect_change: true`.
+(`raydo_tap`, `raydo_key`, `raydo_text`) as `expect_change: true`.
 
 ---
 
@@ -1400,7 +1400,7 @@ directory (`request_id`). See §10.4 for the ownership rule.
   "status": "pass",
   "fidelity": "native-runtime",
   "required_fidelity": "native-runtime",
-  "backend": "acos-native",
+  "backend": "raydo-native",
   "isolation": "process",
   "request_id": "req_verify",
   "session_id": "s_views",
@@ -1468,7 +1468,7 @@ directory (`request_id`). See §10.4 for the ownership rule.
   "failure": null,
   "resources": {"wall_ms": 1250, "cpu_ms": 980, "peak_rss_bytes": 75497472, "memory_mib": 72, "frames_captured": 4, "events": 44, "sessions": 1, "steps": 24},
   "reproducer": {
-    "acos_version": "0.1.0",
+    "raydo_version": "0.1.0",
     "apk_path": "fixtures/build/apps/hello-views.apk",
     "apk_sha256": "05896b5cd534b0857c13ca5baec8b131c905b3a908bbbaad4ee05db9f21b007d",
     "scenario_path": "scenarios/hello-views.yaml",
@@ -1477,7 +1477,7 @@ directory (`request_id`). See §10.4 for the ownership rule.
     "isolation": "process",
     "display": {"mode": "offscreen", "width": 1080, "height": 2400, "density_dpi": 420},
     "fidelity": "native-runtime",
-    "backend": "acos-native"
+    "backend": "raydo-native"
   },
   "notes": []
 }
@@ -1485,7 +1485,7 @@ directory (`request_id`). See §10.4 for the ownership rule.
 
 `status` and `verdict` carry the same answer in the envelope's vocabulary
 (`pass`, `fail`, `unsupported`, `blocked`, `error`, `timeout`, `crash`).
-`verdict` is the historical field; `status` is the one every other ACOS reply
+`verdict` is the historical field; `status` is the one every other Raydo reply
 uses, so a `jq .status` check works on `verdict.json` too. They are validated to
 agree (a mismatch is `ARTIFACTS_INVALID`).
 
@@ -1558,7 +1558,7 @@ A non-pass verdict has `failure` populated:
 
 ### 10.1 Validity rule
 
-`validate_artifacts_dir(path)` (in `acos-protocol`) enforces:
+`validate_artifacts_dir(path)` (in `raydo-protocol`) enforces:
 
 * `verdict.json` exists, parses, and has `schema_version: 1`; `status` and
   `verdict` agree.
@@ -1582,10 +1582,10 @@ Non-pass verdicts may omit heavy evidence, but any declared path must still be
 safe and existing.
 
 `repro.json` + `repro.sh` are the deterministic reproduction block: APK SHA-256,
-scenario SHA-256, ACOS version, flags, isolation, display, fidelity and backend.
+scenario SHA-256, Raydo version, flags, isolation, display, fidelity and backend.
 Regenerate rather than hand-edit.
 
-### 10.2 Retention: bounded artifacts (`--keep-artifacts`, `ACOS_KEEP_ARTIFACTS`)
+### 10.2 Retention: bounded artifacts (`--keep-artifacts`, `RAYDO_KEEP_ARTIFACTS`)
 
 A real ART run captures ~10 MiB per frame, so a fifteen-step scenario used to
 write 0.5–2 GB: the mirrored raw captures under `art-frames/live-frames/` plus
@@ -1625,16 +1625,16 @@ Measured on this host (API 34, 1080×2400): `v2-art-counter` 109.0 → 0.3 MiB
 131.8 → 131.8 MiB (unchanged, by design). `tools/verify/check-artifact-references.py`
 proves no report dangles after retention.
 
-### 10.3 Pruning the collection: `acos artifacts gc`
+### 10.3 Pruning the collection: `raydo artifacts gc`
 
 Retention bounds one run; `gc` bounds the collection of runs under an artifacts
 root:
 
 ```bash
-acos artifacts gc [--dir <out>] [--older-than <dur>] [--keep-last <n>] [--dry-run] [--json]
+raydo artifacts gc [--dir <out>] [--older-than <dur>] [--keep-last <n>] [--dry-run] [--json]
 ```
 
-* `--dir` defaults to `$ACOS_ARTIFACTS_DIR`, else `out`.
+* `--dir` defaults to `$RAYDO_ARTIFACTS_DIR`, else `out`.
 * A run directory is any directory containing `verdict.json` (nested scenario
   paths such as `out/suite/T03-render-good/` included).
 * `--keep-last` (default 1) never prunes the newest N run directories **per
@@ -1647,7 +1647,7 @@ acos artifacts gc [--dir <out>] [--older-than <dur>] [--keep-last <n>] [--dry-ru
 
 ### 10.4 One run owns its artifacts directory (`--overwrite`)
 
-Before this rule, a second `acos verify --artifacts <same dir>` appended to the
+Before this rule, a second `raydo verify --artifacts <same dir>` appended to the
 first run's `steps/` and `frames/`; a frame number from the first run could be
 mistaken for the second run's evidence. That is the stale-evidence failure mode
 an agent must never ship, so:
@@ -1658,7 +1658,7 @@ an agent must never ship, so:
   **`INVALID_ARGUMENT`**. The message and `details` name the previous run id
   (`details.previous_run_id`, `details.artifacts`, `details.run_id`), and the
   `hint` says to use a fresh directory or `--overwrite`.
-* `--overwrite` (MCP `acos_verify {"overwrite": true}`) is the explicit consent:
+* `--overwrite` (MCP `raydo_verify {"overwrite": true}`) is the explicit consent:
   the existing contents are removed first, then the new run writes its own. The
   new `run.json` records `overwrote_run_id`, and the verdict carries
   `artifacts_overwrote_run` plus a note.
@@ -1674,40 +1674,40 @@ an agent must never ship, so:
   directory it came from.
 
 The check is in the CLI entry point, so every front door shares it: the CLI,
-`acos serve`'s delegated `verify`, and MCP `acos_verify` (which runs
-`acos verify`). A refused run writes nothing and leaves the previous evidence
+`raydo serve`'s delegated `verify`, and MCP `raydo_verify` (which runs
+`raydo verify`). A refused run writes nothing and leaves the previous evidence
 byte-identical.
 
 ---
 
 ## 11. MCP tools
 
-`acos_protocol::mcp_tools()` returns the MCP `tools/list` payload as data; the
+`raydo_protocol::mcp_tools()` returns the MCP `tools/list` payload as data; the
 server is not in the protocol crate. One tool per command:
 
 | tool | command |
 |---|---|
-| `acos_inspect` | `inspect` |
-| `acos_run_dex` | `run-dex` |
-| `acos_run` | `run` |
-| `acos_observe` | `observe` |
-| `acos_capture` | `capture` |
-| `acos_action` | `action` |
-| `acos_assert` | `assert` |
-| `acos_events` | `events` |
-| `acos_reset` | `reset` |
-| `acos_profile` | `profile` |
-| `acos_destroy` | `destroy` |
-| `acos_verify` | `verify` |
-| `acos_capability_report` | `capability-report` |
+| `raydo_inspect` | `inspect` |
+| `raydo_run_dex` | `run-dex` |
+| `raydo_run` | `run` |
+| `raydo_observe` | `observe` |
+| `raydo_capture` | `capture` |
+| `raydo_action` | `action` |
+| `raydo_assert` | `assert` |
+| `raydo_events` | `events` |
+| `raydo_reset` | `reset` |
+| `raydo_profile` | `profile` |
+| `raydo_destroy` | `destroy` |
+| `raydo_verify` | `verify` |
+| `raydo_capability_report` | `capability-report` |
 
 Each descriptor has `name`, an agent-facing `description` (when to use, what it
 returns, common errors) and `inputSchema` generated from the request type.
 
-The default `acos-mcp` server adds six server-local session tools
-(`acos_launch`, `acos_tap`, `acos_key`, `acos_swipe`, `acos_logs`, `acos_status`)
-served in-process by `SessionBackend`, plus the `acos_capabilities` and
-`acos_help` meta tools. See §18.6 for their contract.
+The default `raydo-mcp` server adds six server-local session tools
+(`raydo_launch`, `raydo_tap`, `raydo_key`, `raydo_swipe`, `raydo_logs`, `raydo_status`)
+served in-process by `SessionBackend`, plus the `raydo_capabilities` and
+`raydo_help` meta tools. See §18.6 for their contract.
 
 ---
 
@@ -1767,7 +1767,7 @@ succeed. It never means the result is a pass.
 | `NATIVE_IO_ERROR` | `yes` | Check file permissions and paths for the native library. |
 | `NATIVE_SYMBOL_NOT_FOUND` | `no` | Check the symbol name/version; rebuild the library or fix the JNI declaration. |
 | `NATIVE_INVALID_ARGUMENT` | `no` | Fix the native-loader request arguments. |
-| `VM_INTERNAL` | `no` | This is an ACOS bug, not an app bug. Capture the request, scenario, events and stack; do not retry blindly; report it. |
+| `VM_INTERNAL` | `no` | This is an Raydo bug, not an app bug. Capture the request, scenario, events and stack; do not retry blindly; report it. |
 | `JAVA_EXCEPTION` | `no` | An exception escaped. Inspect exception/stack, fix the app (or the missing platform behaviour), and rerun. |
 | `APP_CRASHED` | `no` | Read crash.exception/stack and the last events. Fix the app or report the unsupported platform call; a crash is never a pass. |
 | `APP_NOT_RESPONDING` | `yes` | The main thread is blocked. Inspect the ANR stack and recent events; fix the deadlock/long task, then rerun. |
@@ -1793,7 +1793,7 @@ succeed. It never means the result is a pass.
 | `RENDER_DECODE` | `no` | The image/font decode failed; replace the asset or use a supported format. |
 | `RENDER_IO` | `yes` | Check the render output path and permissions. |
 | `RENDER_STRICT` | `no` | Strict rendering rejected a fidelity loss. Fix the unsupported draw operation or relax strict mode explicitly. |
-| `INTERNAL` | `no` | ACOS harness failure, not app behaviour. Capture request/scenario/artifacts and report it; do not count it as a pass. |
+| `INTERNAL` | `no` | Raydo harness failure, not app behaviour. Capture request/scenario/artifacts and report it; do not count it as a pass. |
 
 ---
 
@@ -1849,7 +1849,7 @@ named request argument; choose an isolation level the app/engine supports or
 report the missing guarantee.
 
 **Harness failure** — `VM_INTERNAL`, `INTERNAL`, `RENDER_*`, `RENDER_STRICT`.
-This is an ACOS bug or a strict-rendering rejection, not an app verdict. Capture
+This is an Raydo bug or a strict-rendering rejection, not an app verdict. Capture
 the request, scenario, events and stack; do not retry blindly or claim pass.
 
 ---
@@ -1859,14 +1859,14 @@ the request, scenario, events and stack; do not retry blindly or claim pass.
 1. **Envelope construction.** Use `Envelope::pass`/`Envelope::failure` or the
    validating `Deserialize`. Never emit `ok:true` with a non-pass status, and
    never map an `UNSUPPORTED_*` code to `error` or `fail`.
-2. **One error taxonomy.** Use `ErrorCode`; every code emitted by `acos-apk`,
-   `acos-dex`, `acos-vm`, `acos-native-loader` and `acos-render` is already in
+2. **One error taxonomy.** Use `ErrorCode`; every code emitted by `raydo-apk`,
+   `raydo-dex`, `raydo-vm`, `raydo-native-loader` and `raydo-render` is already in
    the enum (see `EXISTING_CRATE_CODES`). Do not invent a second string set.
    Add `details` for the exact API/symbol/opcode/path.
 3. **Statuses are exhaustive.** `pass | fail | error | unsupported | crash |
    timeout | blocked`. `blocked` is for preconditions (busy session, resource
    guard, unavailable isolation); `unsupported` is for "the engine cannot do it".
-4. **Fidelity is honest.** `native-runtime` means ACOS executed it and it is not
+4. **Fidelity is honest.** `native-runtime` means Raydo executed it and it is not
    ART-validated. Use `validated_against` when an oracle checked it. A JVM pass
    never satisfies an ART requirement.
 5. **Frame fields.** `frame_seq`, `produced_at`, `cause_id`, `width`, `height`,
@@ -1885,8 +1885,8 @@ the request, scenario, events and stack; do not retry blindly or claim pass.
    `repro.json`. Paths in the verdict are relative and safe. A pass without
    evidence is invalid (`validate_artifacts_dir`).
 10. **Reproducer determinism.** `flags` sorted and de-duplicated; APK/scenario
-    SHA-256 and ACOS version present; no absolute temp paths.
-11. **MCP names.** `acos_<command>` with inputSchema from the request type.
+    SHA-256 and Raydo version present; no absolute temp paths.
+11. **MCP names.** `raydo_<command>` with inputSchema from the request type.
 12. **Paths.** Request paths may be workspace-relative or absolute; artifact
     paths in verdicts/evidence are always relative. Reject `..` escapes.
 13. **Additive evolution.** Existing field names/meanings never change. New
@@ -1894,12 +1894,12 @@ the request, scenario, events and stack; do not retry blindly or claim pass.
 
 ---
 
-## 15. Recommended changes to the existing `acos inspect` envelope
+## 15. Recommended changes to the existing `raydo inspect` envelope
 
-The existing `acos-cli` `inspect` emits:
+The existing `raydo-cli` `inspect` emits:
 
 ```json
-{"request_id":"req_…","ok":true,"status":"pass","backend":"acos-native","fidelity":"static-analysis","capabilities_used":["apk.inspect"],"error":null,"result":{…},"metrics":{"wall_ms":3}}
+{"request_id":"req_…","ok":true,"status":"pass","backend":"raydo-native","fidelity":"static-analysis","capabilities_used":["apk.inspect"],"error":null,"result":{…},"metrics":{"wall_ms":3}}
 ```
 
 It is already compatible (subset). Recommended improvements, in priority order:
@@ -1934,18 +1934,18 @@ It is already compatible (subset). Recommended improvements, in priority order:
 
 ---
 
-## 16. Host resource ceilings (`run-dex` / `acos-vm`)
+## 16. Host resource ceilings (`run-dex` / `raydo-vm`)
 
-`acos-vm` enforces two hard ceilings on the **host process**, independent of the
-guest heap (`ACOS_HEAP_MAX`, which only bounds managed bytes and produces a Java
+`raydo-vm` enforces two hard ceilings on the **host process**, independent of the
+guest heap (`RAYDO_HEAP_MAX`, which only bounds managed bytes and produces a Java
 `OutOfMemoryError`). They exist because a VM bug or an unpruned host-side table
 can otherwise drive the host to tens of gigabytes (host-safety incident
 2026-11-10). See ADR-0018 and `docs/FINDINGS.md`.
 
 | Env | Default | Effect on breach |
 |---|---|---|
-| `ACOS_HOST_RSS_MAX` | `2G` (2 GiB) | Aborts with structured code `HOST_MEMORY_LIMIT`. Accepts `K`/`M`/`G` suffixes; `0` disables. |
-| `ACOS_WALL_MAX_SECS` | `600` (10 min) | Aborts with structured code `TIMEOUT`. `0` disables. |
+| `RAYDO_HOST_RSS_MAX` | `2G` (2 GiB) | Aborts with structured code `HOST_MEMORY_LIMIT`. Accepts `K`/`M`/`G` suffixes; `0` disables. |
+| `RAYDO_WALL_MAX_SECS` | `600` (10 min) | Aborts with structured code `TIMEOUT`. `0` disables. |
 
 * The RSS ceiling is sampled from `/proc/self/status:VmRSS` at most every
   100 ms, on every allocation/GC threshold and once per scheduler turn, so the
@@ -1954,37 +1954,37 @@ can otherwise drive the host to tens of gigabytes (host-safety incident
   `Looper` pump, so a permanently parked thread cannot hang a run past the
   deadline.
 * On breach, `Vm::run` returns a `RunOutcome` with `exit_code: 70`, a
-  `stderr` line `acos-vm error: HOST_MEMORY_LIMIT: ...` (or `TIMEOUT`) and the
+  `stderr` line `raydo-vm error: HOST_MEMORY_LIMIT: ...` (or `TIMEOUT`) and the
   typed `vm_error`. In the `--json` envelope the same code/message is reported
   in `error`.
 * Every wrapped run (`tools/guard/guarded.sh`) exports both variables so the wrapper's
   bound and the VM's bound agree. `tools/guard/ramguard.sh` is the out-of-process
-  backstop: it kills `target/*/acos*` processes when `MemAvailable < 9 GiB`
+  backstop: it kills `target/*/raydo*` processes when `MemAvailable < 9 GiB`
   (≈85% used on the 62 GiB host) or a single process exceeds 8 GiB RSS.
 
 ---
 
-## 16.1 Boot-image source: `ACOS_ART_BOOT_IMAGE` (H13 / H13b)
+## 16.1 Boot-image source: `RAYDO_ART_BOOT_IMAGE` (H13 / H13b)
 
-`acos-art`, and therefore every ART session started by `acos serve` or
-`acos verify --engine art`, reads the boot image from one of three sources. The
-knob is an **environment seam**, not a CLI flag: `acos serve` inherits it and
+`raydo-art`, and therefore every ART session started by `raydo serve` or
+`raydo verify --engine art`, reads the boot image from one of three sources. The
+knob is an **environment seam**, not a CLI flag: `raydo serve` inherits it and
 every launch child sees it. **Unset means `shared-fixed`** (ADR-0026 §4).
 
 | Value | Image | Address policy | Cache |
 |---|---|---|---|
-| unset, `shared-fixed` (**default**) | uncompressed image at the recorded base `0x70000000` (B2/B3; `ACOS_SHARED_BOOT_IMAGE` still names an explicit directory) | `-Xnorelocate`: **no image ASLR** (owner accepted) | content-addressed on disk, built once per machine and reused by every serve and session |
+| unset, `shared-fixed` (**default**) | uncompressed image at the recorded base `0x70000000` (B2/B3; `RAYDO_SHARED_BOOT_IMAGE` still names an explicit directory) | `-Xnorelocate`: **no image ASLR** (owner accepted) | content-addressed on disk, built once per machine and reused by every serve and session |
 | `lz4` | the sysroot's stock LZ4 boot image | ART relocates per process (stock image ASLR) | none; each session decompresses ~26.3 MiB privately |
-| `shared-aslr` | uncompressed image relocated to a random page-aligned base once per **serve cohort** | `-Xnorelocate`: fixed for the cohort, a new base per serve | per-cohort directory under `<ACOS_ART_DATA>/boot-image/` |
+| `shared-aslr` | uncompressed image relocated to a random page-aligned base once per **serve cohort** | `-Xnorelocate`: fixed for the cohort, a new base per serve | per-cohort directory under `<RAYDO_ART_DATA>/boot-image/` |
 
 Rules and behaviour:
 
 * A set-but-unknown value fails the launch (`Error::Layout`) before any guest
-  starts. `shared-aslr` refuses a simultaneous `ACOS_SHARED_BOOT_IMAGE`.
+  starts. `shared-aslr` refuses a simultaneous `RAYDO_SHARED_BOOT_IMAGE`.
 * **The `shared-fixed` cache (H13b).** The entry directory is
-  `fixed-<input-hash>/` under `ACOS_BOOT_IMAGE_CACHE`, else `ACOS_CACHE_DIR`,
-  else `$XDG_CACHE_HOME/acos`, else `~/.cache/acos`, then `art/boot-images`
-  (private `0700`, files `0444`, never `/tmp`). The hash covers the ACOS
+  `fixed-<input-hash>/` under `RAYDO_BOOT_IMAGE_CACHE`, else `RAYDO_CACHE_DIR`,
+  else `$XDG_CACHE_HOME/raydo`, else `~/.cache/raydo`, then `art/boot-images`
+  (private `0700`, files `0444`, never `/tmp`). The hash covers the Raydo
   image-format version, the `dex2oat64` flags (`--image-format=uncompressed`,
   `--base`, `--instruction-set`), the boot-classpath environ text and the
   identity (path, size, mtime) of every sysroot boot jar
@@ -2001,17 +2001,17 @@ Rules and behaviour:
   and last 4 KiB). A truncated or partially written entry fails validation and
   is rebuilt; a cache miss, an input change and damage are all the same
   rebuild path.
-* **Failure policy.** An explicit `ACOS_ART_BOOT_IMAGE=shared-fixed` fails the
+* **Failure policy.** An explicit `RAYDO_ART_BOOT_IMAGE=shared-fixed` fails the
   launch closed. The *default* (knob unset) falls back to the sysroot LZ4 image
   and reports it: the default must not make a machine that cannot build the
   image unable to run any app.
-* **Reply field.** Every launch reply, `acos verify` verdict
-  (`engine.timing.boot_image` in the artifact `engine.json`) and `acos serve`
+* **Reply field.** Every launch reply, `raydo verify` verdict
+  (`engine.timing.boot_image` in the artifact `engine.json`) and `raydo serve`
   session list/launch reply carries
   `boot_image: {mode, cache, reason?, dir?, input_hash?, base?, prep_ms?}` with
   `cache` ∈ `hit` (validated existing entry), `built` (this launch built it,
   `prep_ms` is the cost), `fallback` (the default build failed; `reason` says
-  why, the LZ4 image is in use), `external` (`ACOS_SHARED_BOOT_IMAGE`) or
+  why, the LZ4 image is in use), `external` (`RAYDO_SHARED_BOOT_IMAGE`) or
   `none` (LZ4).
 * **Measured (H13b, `results/bench/H13b.md`).** Cold cache: first launch of the
   machine builds in **3.58 s** (`session_start_ms` 3.82 s). Warm cache: every
@@ -2024,11 +2024,11 @@ Rules and behaviour:
 
 ## 17. The `verify` runner and the `Backend` seam
 
-The scenario runner lives in `crates/acos-verify` and is exposed as
-`acos verify`. It is the entry point an agent calls in the verification loop:
+The scenario runner lives in `crates/raydo-verify` and is exposed as
+`raydo verify`. It is the entry point an agent calls in the verification loop:
 
 ```bash
-acos verify <scenario.yaml> [--apk <apk>] [--artifacts <dir>] [--overwrite] \
+raydo verify <scenario.yaml> [--apk <apk>] [--artifacts <dir>] [--overwrite] \
   [--keep-artifacts all|referenced|none-on-pass] \
   [--reference <art-ref-dir>] [--required-fidelity <f>] [--flag <f>] [--json]
 ```
@@ -2042,14 +2042,14 @@ acos verify <scenario.yaml> [--apk <apk>] [--artifacts <dir>] [--overwrite] \
 * `--reference` selects the **reference-replay** backend (below). Without it the
   *native* backend runs.
 * `--keep-artifacts` selects artifact retention (§10.2). Default `referenced`
-  (`ACOS_KEEP_ARTIFACTS` is the environment equivalent). A non-pass run always
+  (`RAYDO_KEEP_ARTIFACTS` is the environment equivalent). A non-pass run always
   keeps every artifact.
 * `--required-fidelity` makes a pass that does not reach that fidelity an
   `unsupported` (`UNSUPPORTED_BACKEND` with
   `required_fidelity`/`achieved_fidelity` in `details`), never an optimistic
   pass.
 * Exactly one JSON envelope is written to stdout and the same object is returned
-  by MCP `acos_verify`. A non-pass verdict exits non-zero.
+  by MCP `raydo_verify`. A non-pass verdict exits non-zero.
 * With `--json`, **stdout is only the envelope**. Progress, warnings and the
   on-failure summary line go to stderr; `2>&1` therefore corrupts the JSON —
   capture stderr in its own file (`2>err.txt`). In text mode the summary is on
@@ -2058,7 +2058,7 @@ acos verify <scenario.yaml> [--apk <apk>] [--artifacts <dir>] [--overwrite] \
 ### 17.1 The `Backend` trait
 
 The runner never talks to the VM, loader, renderer or input path directly. It
-asks a `Backend` (`crates/acos-verify/src/backend.rs`) for one operation at a
+asks a `Backend` (`crates/raydo-verify/src/backend.rs`) for one operation at a
 time and checks that the matching **capability** is switched on first:
 
 | capability | step(s) it enables | backend method |
@@ -2073,7 +2073,7 @@ time and checks that the matching **capability** is switched on first:
 | `reset` | `reset` | `reset` |
 | `environment` | `set_network`, `set_permission`, `set_locale`, `set_density`, `set_theme`, `set_time` | `configure` |
 
-On the ART backend `environment` is enabled for `set_theme` (`light`/`dark`), `set_locale`, `set_density`, and `set_time`; `set_network` and `set_permission` still return `UNSUPPORTED_BACKEND`. Live configuration changes use the same `ActivityThread` path and update every non-finishing activity in the process: activities declaring the matching `android:configChanges` bits receive `onConfigurationChanged`; others are relaunched with state restored. `set_locale` updates `LocaleList` and `userSetLocale`, resolves locale-qualified resources, sets RTL layout direction, and broadcasts `ACTION_LOCALE_CHANGED`; `set_density` updates `densityDpi`, `DisplayMetrics`, dp resources and display size/layout fields. Both succeed only when the guest acknowledges that same command; a guest failure returns `GUEST_CONFIG_FAILED` (`INVALID_ARGUMENT`) with the host state rolled back. Live locale, density, and theme are refused (`UNSUPPORTED_ANDROID_API`) while a secondary process is in the foreground. `UiModeManager.setNightMode()` through Binder updates manager and WMS state but does not push a configuration change to already-running activities; drive live delivery through `service_ctl: {module: ui, op: set_theme}` / `acos_service_ctl` or `set_theme`. `acos_service_ctl {module: ui}` exposes `set_theme`, `rotate`, `set_locale` (`args: {"locale": "fr-FR"}`), `set_density` (`args: {"density_dpi": 320}`), and `set_ime_mode` (`args: {"mode": "full"|"toolbar"}`; the toolbar is the old 48 dp hardware-keyboard state). When `webview` is attached and dark is requested, the verdict carries `webview_css_color_scheme: "unchanged"` and a `fidelity_note` because Chromium `prefers-color-scheme` is not changed. `set_time` uses the optional `system.time` module (`real`, hot attach, off by default, zero cost when unused): it attaches the module live when detached, applies optional `set_timezone {tz}` then `set_time {timestamp_ms}`, and fails with `GUEST_TIME_FAILED` (`INVALID_ARGUMENT`) if the guest refuses or times out. The control updates `persist.sys.timezone`, `auto_time_zone=0`/`auto_time=0`, `TimeZone.getDefault()`, broadcasts `ACTION_TIMEZONE_CHANGED` then `ACTION_TIME_CHANGED`, and shifts only the per-session `CLOCK_REALTIME` (Java and native libc realtime calls; monotonic clocks unchanged). Direct syscalls and vDSO reads are not interposed and keep the host clock. RTC alarms and new `location` fix times follow the shift. Only the primary Guest App Process is shifted; secondary processes keep the host clock and zone.
+On the ART backend `environment` is enabled for `set_theme` (`light`/`dark`), `set_locale`, `set_density`, and `set_time`; `set_network` and `set_permission` still return `UNSUPPORTED_BACKEND`. Live configuration changes use the same `ActivityThread` path and update every non-finishing activity in the process: activities declaring the matching `android:configChanges` bits receive `onConfigurationChanged`; others are relaunched with state restored. `set_locale` updates `LocaleList` and `userSetLocale`, resolves locale-qualified resources, sets RTL layout direction, and broadcasts `ACTION_LOCALE_CHANGED`; `set_density` updates `densityDpi`, `DisplayMetrics`, dp resources and display size/layout fields. Both succeed only when the guest acknowledges that same command; a guest failure returns `GUEST_CONFIG_FAILED` (`INVALID_ARGUMENT`) with the host state rolled back. Live locale, density, and theme are refused (`UNSUPPORTED_ANDROID_API`) while a secondary process is in the foreground. `UiModeManager.setNightMode()` through Binder updates manager and WMS state but does not push a configuration change to already-running activities; drive live delivery through `service_ctl: {module: ui, op: set_theme}` / `raydo_service_ctl` or `set_theme`. `raydo_service_ctl {module: ui}` exposes `set_theme`, `rotate`, `set_locale` (`args: {"locale": "fr-FR"}`), `set_density` (`args: {"density_dpi": 320}`), and `set_ime_mode` (`args: {"mode": "full"|"toolbar"}`; the toolbar is the old 48 dp hardware-keyboard state). When `webview` is attached and dark is requested, the verdict carries `webview_css_color_scheme: "unchanged"` and a `fidelity_note` because Chromium `prefers-color-scheme` is not changed. `set_time` uses the optional `system.time` module (`real`, hot attach, off by default, zero cost when unused): it attaches the module live when detached, applies optional `set_timezone {tz}` then `set_time {timestamp_ms}`, and fails with `GUEST_TIME_FAILED` (`INVALID_ARGUMENT`) if the guest refuses or times out. The control updates `persist.sys.timezone`, `auto_time_zone=0`/`auto_time=0`, `TimeZone.getDefault()`, broadcasts `ACTION_TIMEZONE_CHANGED` then `ACTION_TIME_CHANGED`, and shifts only the per-session `CLOCK_REALTIME` (Java and native libc realtime calls; monotonic clocks unchanged). Direct syscalls and vDSO reads are not interposed and keep the host clock. RTC alarms and new `location` fix times follow the shift. Only the primary Guest App Process is shifted; secondary processes keep the host clock and zone.
 
 A method that is not implemented returns `BackendError::Unsupported`; the
 executor turns that into `status: unsupported`, code `UNSUPPORTED_BACKEND`, with
@@ -2089,7 +2089,7 @@ executed and passed at that fidelity.
 
 | backend | fidelity | supports now | how selected |
 |---|---|---|---|
-| `NativeBackend` (`acos-native`) | `native-runtime` | static manifest (`acos-apk`) and `launch` to the M2 `attachApplication` point (`acos-runtime`) | default |
+| `NativeBackend` (`raydo-native`) | `native-runtime` | static manifest (`raydo-apk`) and `launch` to the M2 `attachApplication` point (`raydo-runtime`) | default |
 | `ReferenceBackend` (`acvm-reference`) | `art-reference` | static manifest, UI tree and log stream replayed from the checked-in `fixtures/reference/<app>/art-api34-x86_64/` capture | `--reference` |
 
 The native backend deliberately does **not** fake a UI tree, screenshot, log
@@ -2164,7 +2164,7 @@ enforces it so a backend cannot pass by showing the change in only one channel:
   The step records a `state_change` assertion result; when a channel is missing
   the result says which one, and never claims the other.
 * **Screenshot comparison.** `assert_screenshot` compares the captured frame to
-  the baseline with `crates/acos-verify/src/screenshot.rs`, honouring
+  the baseline with `crates/raydo-verify/src/screenshot.rs`, honouring
   `tolerance` and `region_masks`. A frame whose size differs from the baseline
   is an error, never an optimistic pass.
 
@@ -2179,15 +2179,15 @@ fills in. Nothing here fabricates a frame, a tree or a pass: a stage that did
 not complete is reported as `blocked`/`not_reached` with the structured
 blocker, and `ok:true` only appears when every rung ran.
 
-The commands are implemented in `acos-cli/src/launch.rs` and
-`acos-cli/src/session.rs`; the in-process session type is
-`acos_runtime::session::AgentSession` (a worker thread owns the `Vm` behind a
+The commands are implemented in `raydo-cli/src/launch.rs` and
+`raydo-cli/src/session.rs`; the in-process session type is
+`raydo_runtime::session::AgentSession` (a worker thread owns the `Vm` behind a
 channel command loop, the same pattern as `SessionPool`). There is **no
-`acos serve` daemon yet**: a CLI invocation owns its session for the duration
-of one command. The MCP server (`acos-mcp`, default `SessionBackend`) holds the
+`raydo serve` daemon yet**: a CLI invocation owns its session for the duration
+of one command. The MCP server (`raydo-mcp`, default `SessionBackend`) holds the
 same `AgentSession` across tool calls inside the server process.
 
-### 18.1 `acos launch <apk> [--timeout SECS] [--json]`
+### 18.1 `raydo launch <apk> [--timeout SECS] [--json]`
 
 Boots the APK on the real framework bytecode and prints the stage ladder:
 
@@ -2212,7 +2212,7 @@ stack tail):
   "request_id": "req_f4b9f_18e6be0e8b2f25d5",
   "ok": false,
   "status": "error",
-  "backend": "acos-native",
+  "backend": "raydo-native",
   "fidelity": "native-runtime",
   "session_id": "s_default",
   "capabilities_used": ["apk.inspect", "lifecycle"],
@@ -2261,7 +2261,7 @@ If the boot classpath is absent on the host, `launch` returns
 `BOOT_CLASSPATH_MISSING` (or a `VM_INTERNAL` naming the missing path) with no
 ladder; the CLI integration test skips loudly in that case rather than pretend.
 
-### 18.2 `acos observe [--screenshot out.png] [--tree] [--text] [--apk APK] [--session ID]`
+### 18.2 `raydo observe [--screenshot out.png] [--tree] [--text] [--apk APK] [--session ID]`
 
 Binds to `frame_handoff::FrameStore::latest()`. A completed frame is the only
 thing that makes `observe` a pass:
@@ -2314,15 +2314,15 @@ thing that makes `observe` a pass:
   Before the app adds a root window this is `status: unsupported`,
   `error.code: UNSUPPORTED_BACKEND`, `error.details.reason: "not_ready"`
   (`no_view_hierarchy_api` when the boot classpath lacks the root list), so an
-  empty tree is never a pass. MCP: `acos_observe_tree { session_id, max_nodes }`.
+  empty tree is never a pass. MCP: `raydo_observe_tree { session_id, max_nodes }`.
 
 `--apk APK` seeds the session with a real `launch` first (the same ladder as
 18.1) so `observe` describes the state the launch reached; without `--apk` the
 session is a fresh un-launched VM.
 
-### 18.3 `acos tap X Y` / `acos tap --text LABEL` / `acos key CODE` / `acos swipe X1 Y1 X2 Y2`
+### 18.3 `raydo tap X Y` / `raydo tap --text LABEL` / `raydo key CODE` / `raydo swipe X1 Y1 X2 Y2`
 
-Input goes through `acos_services::input`'s dispatcher via
+Input goes through `raydo_services::input`'s dispatcher via
 `input_java::inject_tap`/`inject_swipe`/`inject_key` and the `wms_java` window
 registry. The envelope is a `pass` when the event was accepted and delivered to
 a window; the structured errors are the dispatcher's own:
@@ -2341,18 +2341,18 @@ envelope includes `accepted`, `state_changed: false` and the last
 `input_ack_seq`; it does **not** claim the screen changed — only a subsequent
 `observe` frame can prove that.
 
-### 18.4 `acos logs [--apk APK] [--session ID] [--json]`
+### 18.4 `raydo logs [--apk APK] [--session ID] [--json]`
 
 Reads the guest log buffer from the `log` native (drained by
-`boot_and_run_lifecycle` and appended as `I AcosFixture: …` records so the
+`boot_and_run_lifecycle` and appended as `I RaydoFixture: …` records so the
 lifecycle order is visible). An empty buffer is a valid `pass` with
 `result.count: 0`; the command never fabricates lifecycle lines.
 
-### 18.5 `acos session status|reset|close [--json]`
+### 18.5 `raydo session status|reset|close [--json]`
 
 * `status` → `pass`, `result.{launched,package,apk,stage_reached,published_frames,live}`.
 * `reset` → `pass`, recreates the task state (`state_reset: true`).
-  `acos session reset` defaults to `--scope task` (app data, runtime
+  `raydo session reset` defaults to `--scope task` (app data, runtime
   permissions and app-ops preserved, `data_cleared:false`); pass
   `--scope app|data|all` for clean state (v0.8.0 migration: existing clean-state
   automation must use `--scope all`). Clearing scopes reset runtime permissions
@@ -2363,11 +2363,11 @@ lifecycle order is visible). An empty buffer is a valid `pass` with
 * `close` → `pass`, idempotent (`destroyed: true`, `already_absent: false`).
   The CLI's session is process-local; closing it ends the command.
 
-### 18.5b `acos session record start|stop|status` and MCP `acos_record`
+### 18.5b `raydo session record start|stop|status` and MCP `raydo_record`
 
-`acos session record start [--max-fps N] [--scale F] [--format frames|apng|mp4]
+`raydo session record start [--max-fps N] [--scale F] [--format frames|apng|mp4]
 [--max-duration-ms N] [--max-frames N] [--max-bytes N]`, `stop` and `status`
-drive a live session's recorder through the daemon; the MCP tool `acos_record`
+drive a live session's recorder through the daemon; the MCP tool `raydo_record`
 takes the same `action` and optional fields. One recording per session; output
 is timestamped PNG frames plus `manifest.json` under the session artifacts,
 with optional pure-Rust APNG and ffmpeg-backed variable-frame-rate MP4 (absent
@@ -2386,64 +2386,64 @@ PNG frames and manifest are kept.
 
 ### 18.6 MCP tools (in-process sessions)
 
-The default `acos-mcp` binary installs `SessionBackend`, which wraps
+The default `raydo-mcp` binary installs `SessionBackend`, which wraps
 `CliBackend` and owns a `Mutex<HashMap<session_id, AgentSession>>`. The session
 tools hold their state across `tools/call` requests:
 
 | tool | wire command | behaviour |
 |---|---|---|
-| `acos_run` / `acos_launch` | `run` | launch the APK, return the ladder |
-| `acos_observe` | `observe` | latest frame or structured `not_ready` |
-| `acos_observe_tree` | `observe --tree` | live `View` hierarchy or `not_ready` |
-| `acos_action` | `action` | `{kind: tap|swipe|key|back}` |
-| `acos_tap` | — | `{x,y}` or `{text}` |
-| `acos_key` | — | `{code}` |
-| `acos_swipe` | — | `{from,to,duration_ms}` |
-| `acos_logs` | — | guest log buffer |
-| `acos_files` | — | `push`/`pull`/`ls`/`rm`/`read` inside the app's private data directory; `shared_put`/`shared_ls`/`shared_read`/`shared_rm` on the shared volume |
-| `acos_status` | — | launched/stage/frames |
-| `acos_reset` | `reset` | recreate task state |
-| `acos_destroy` | `destroy` | drop the session |
-| `acos_record` | — | screen recording start/stop/status (off the live-view stream) |
+| `raydo_run` / `raydo_launch` | `run` | launch the APK, return the ladder |
+| `raydo_observe` | `observe` | latest frame or structured `not_ready` |
+| `raydo_observe_tree` | `observe --tree` | live `View` hierarchy or `not_ready` |
+| `raydo_action` | `action` | `{kind: tap|swipe|key|back}` |
+| `raydo_tap` | — | `{x,y}` or `{text}` |
+| `raydo_key` | — | `{code}` |
+| `raydo_swipe` | — | `{from,to,duration_ms}` |
+| `raydo_logs` | — | guest log buffer |
+| `raydo_files` | — | `push`/`pull`/`ls`/`rm`/`read` inside the app's private data directory; `shared_put`/`shared_ls`/`shared_read`/`shared_rm` on the shared volume |
+| `raydo_status` | — | launched/stage/frames |
+| `raydo_reset` | `reset` | recreate task state |
+| `raydo_destroy` | `destroy` | drop the session |
+| `raydo_record` | — | screen recording start/stop/status (off the live-view stream) |
 
 Sessions are created lazily: an `observe`/`status`/`logs`/`action` on an unknown
 `base.session_id` creates a fresh un-launched session (so `observe` returns
 `not_ready` rather than `SESSION_NOT_FOUND`), and `destroy` removes it. A
 server wired to the bare `CliBackend` answers these six server-local tools with
-`UNSUPPORTED_BACKEND` rather than a false pass. `acos_capabilities` and
-`acos_help` remain server tools; `tools/list` now returns 22 descriptors
+`UNSUPPORTED_BACKEND` rather than a false pass. `raydo_capabilities` and
+`raydo_help` remain server tools; `tools/list` now returns 22 descriptors
 (13 protocol commands + 2 meta + 7 session tools).
 
 ---
 
-## 19. `acos parity` — device/ACOS UI-tree parity
+## 19. `raydo parity` — device/Raydo UI-tree parity
 
-`acos parity` compares a normalized UI tree with ACOS's tree. There is no
+`raydo parity` compares a normalized UI tree with Raydo's tree. There is no
 silent fallback and no empty pass: a missing device or an unavailable view
 hierarchy is a structured non-pass.
 
-### 19.1 Live: `acos parity --device <adb serial> <apk> [--output DIR] [--keep]`
+### 19.1 Live: `raydo parity --device <adb serial> <apk> [--output DIR] [--keep]`
 
 1. Refuses any APK whose package does not start with `dev.acos.fixtures.`
    before installing it. Only `adb install`, `am start`, `uiautomator dump`,
    `screencap` and `adb uninstall` of that package are issued; no device
    setting is read or written.
 2. Captures the reference as `uiautomator dump` XML plus a screenshot.
-3. Boots ACOS in-process, launches the APK, walks the live `View` hierarchy and
-   captures the ACOS tree.
+3. Boots Raydo in-process, launches the APK, walks the live `View` hierarchy and
+   captures the Raydo tree.
 4. Emits one JSON object: `{ok, mode: "physical-device", fidelity:
-   "physical-device", matches, differences[], device_nodes, acos_nodes,
+   "physical-device", matches, differences[], device_nodes, raydo_nodes,
    identical, options, device, package, output}`.
 
 If the phone is missing the result is `ok: false`, `code: NEEDS_REAL_DEVICE`,
-exit 1. If ACOS cannot reach a root view the result is `ok: false` with the
+exit 1. If Raydo cannot reach a root view the result is `ok: false` with the
 launch booleans and `reason: "not_ready"` — a blocker on the engine.
 
-### 19.2 Recorded: `acos parity --recorded <app> [--bounds-scale R] [--bounds-tolerance PX] [--acos-tree FILE]`
+### 19.2 Recorded: `raydo parity --recorded <app> [--bounds-scale R] [--bounds-tolerance PX] [--raydo-tree FILE]`
 
 Runs the same comparator with no phone: the device side is
-`fixtures/reference-device/<app>/snapshot-*.json`, the ACOS side is either a
-stored `observe --tree` JSON (`--acos-tree`) or the checked-in API-34 ART
+`fixtures/reference-device/<app>/snapshot-*.json`, the Raydo side is either a
+stored `observe --tree` JSON (`--raydo-tree`) or the checked-in API-34 ART
 reference `ui_initial.xml`. `tools/parity/recorded.sh` runs every fixture app.
 
 ### 19.3 Comparator
@@ -2452,7 +2452,7 @@ Nodes match by `resource_id`, else `text|class`, else `class`. Matched nodes
 compare `text` (trimmed), `class`, and `bounds` after `--bounds-scale` with a
 per-edge `--bounds-tolerance`; `--strict-state` adds
 `enabled`/`focused`/`clickable`, `--ignore-bounds` disables bounds. Difference
-kinds are `missing_in_acos`, `extra_in_acos`, `text_differs`, `class_differs`,
+kinds are `missing_in_raydo`, `extra_in_raydo`, `text_differs`, `class_differs`,
 `bounds_differ` (labelled `bounds_differ_density` when scaling was applied) and
 `state_differs`.
 

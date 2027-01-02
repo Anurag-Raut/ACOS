@@ -61,7 +61,7 @@ printf 'untracked\n' >"$R/tools/new-untracked.sh"
 # ---------------------------------------------------------------- 1. positive
 out="$SCRATCH/1.out"
 err="$SCRATCH/1.err"
-( cd "$R" && ACOS_REPO_ROOT="$R" "$TOOL" --task t-ok -- true ) >"$out" 2>"$err"
+( cd "$R" && RAYDO_REPO_ROOT="$R" "$TOOL" --task t-ok -- true ) >"$out" 2>"$err"
 rc=$?
 B="$(bundle_for "$R" t-ok)"
 TXT="$B/bundle.txt"
@@ -87,7 +87,7 @@ check "positive: run.log path recorded"       has_line "$TXT" "run_log: results/
 # ------------------------------------------- 2. negative: source changed in run
 out="$SCRATCH/2.out"
 err="$SCRATCH/2.err"
-( cd "$R" && ACOS_REPO_ROOT="$R" "$TOOL" --task t-change -- \
+( cd "$R" && RAYDO_REPO_ROOT="$R" "$TOOL" --task t-change -- \
     bash -c 'printf "mutated\n" >> crates/a/file.txt; echo changed' ) >"$out" 2>"$err"
 rc=$?
 B="$(bundle_for "$R" t-change)"
@@ -101,7 +101,7 @@ check "negative/change: warning on stderr"    has "$err" "SOURCE_CHANGED_DURING_
 # --------------------------- 2b. negative: untracked source changed in run
 out="$SCRATCH/2b.out"
 err="$SCRATCH/2b.err"
-( cd "$R" && ACOS_REPO_ROOT="$R" "$TOOL" --task t-untr -- \
+( cd "$R" && RAYDO_REPO_ROOT="$R" "$TOOL" --task t-untr -- \
     bash -c 'printf "untracked-mutated\n" >> tools/new-untracked.sh' ) >"$out" 2>"$err"
 rc=$?
 B="$(bundle_for "$R" t-untr)"
@@ -112,7 +112,7 @@ check "negative/untracked: marker present"    has_line "$TXT" "source_status: SO
 # ------------- 2c. control: results/ and ignored files must not dirty sources
 out="$SCRATCH/2c.out"
 err="$SCRATCH/2c.err"
-( cd "$R" && ACOS_REPO_ROOT="$R" "$TOOL" --task t-noise -- \
+( cd "$R" && RAYDO_REPO_ROOT="$R" "$TOOL" --task t-noise -- \
     bash -c 'mkdir -p results; printf "noise\n" > results/noise.txt; \
              printf "noise\n" > crates/a/notes.tmp' ) >"$out" 2>"$err"
 rc=$?
@@ -124,7 +124,7 @@ check "control: results/ + ignored writes stay OK" has_line "$TXT" "source_statu
 # ------------------------------------- 3. negative: nonzero command exit code
 out="$SCRATCH/3.out"
 err="$SCRATCH/3.err"
-( cd "$R" && ACOS_REPO_ROOT="$R" "$TOOL" --task t-fail -- \
+( cd "$R" && RAYDO_REPO_ROOT="$R" "$TOOL" --task t-fail -- \
     bash -c 'echo to-stdout; echo to-stderr >&2; exit 7' ) >"$out" 2>"$err"
 rc=$?
 B="$(bundle_for "$R" t-fail)"
@@ -142,7 +142,7 @@ printf 'android_api=34\nabi=x86_64\nsource_image=fake\n' >"$R/.cache/art/sysroot
 printf './README\t3\tabcdef0123456789\n./system/lib64/libx.so\t42\t0123456789abcdef\n' \
     >"$R/.cache/art/sysroot/MANIFEST.txt"
 printf 'libx\n' >"$R/.cache/art/sysroot/system/lib64/libx.so"
-( cd "$R" && ACOS_REPO_ROOT="$R" "$TOOL" --task t-img -- true ) >"$SCRATCH/4.out" 2>"$SCRATCH/4.err"
+( cd "$R" && RAYDO_REPO_ROOT="$R" "$TOOL" --task t-img -- true ) >"$SCRATCH/4.out" 2>"$SCRATCH/4.err"
 rc=$?
 B="$(bundle_for "$R" t-img)"
 TXT="$B/bundle.txt"
@@ -153,18 +153,18 @@ check "image: digest matches documented recipe" has_line "$TXT" "image_manifest_
 check "image: manifest source recorded"       has_line "$TXT" "image_manifest_source: MANIFEST.txt"
 check "image: manifest file count recorded"   has_line "$TXT" "image_manifest_files: 2"
 check "image: READY identity recorded"        has "$TXT" '^image_ready: android_api=34 abi=x86_64 source_image=fake$'
-( cd "$R" && ACOS_REPO_ROOT="$R" "$TOOL" --task t-img2 -- true ) >/dev/null 2>&1
+( cd "$R" && RAYDO_REPO_ROOT="$R" "$TOOL" --task t-img2 -- true ) >/dev/null 2>&1
 B2="$(bundle_for "$R" t-img2)"
 check "image: digest deterministic across runs" \
     bash -c 'test "$(sed -n "s/^image_manifest_digest: //p" "$1")" = "$(sed -n "s/^image_manifest_digest: //p" "$2")"' \
     _ "$TXT" "$B2/bundle.txt"
 
 # -------------------------------------------------------------- 5. usage errors
-( cd "$R" && ACOS_REPO_ROOT="$R" "$TOOL" -- true ) >/dev/null 2>&1
+( cd "$R" && RAYDO_REPO_ROOT="$R" "$TOOL" -- true ) >/dev/null 2>&1
 check "usage: missing --task exits 2"         test $? -eq 2
-( cd "$R" && ACOS_REPO_ROOT="$R" "$TOOL" --task bad/name -- true ) >/dev/null 2>&1
+( cd "$R" && RAYDO_REPO_ROOT="$R" "$TOOL" --task bad/name -- true ) >/dev/null 2>&1
 check "usage: bad task name exits 2"          test $? -eq 2
-( cd "$R" && ACOS_REPO_ROOT="$R" "$TOOL" --task t-nocmd -- ) >/dev/null 2>&1
+( cd "$R" && RAYDO_REPO_ROOT="$R" "$TOOL" --task t-nocmd -- ) >/dev/null 2>&1
 check "usage: missing command exits 2"        test $? -eq 2
 
 printf '\n%s passed, %s failed\n' "$passes" "$failures"

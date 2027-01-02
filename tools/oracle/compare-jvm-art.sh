@@ -35,7 +35,7 @@ differ=0
     echo
     echo "A JVM match is never Android-verified; every \`differs\` line below is a"
     echo "place where the JVM oracle is **wrong** for Android and the ART output is"
-    echo "the one ACOS must match."
+    echo "the one Raydo must match."
     echo
     echo "## Verdict table"
     echo

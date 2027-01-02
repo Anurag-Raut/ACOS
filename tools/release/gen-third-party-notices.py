@@ -38,7 +38,7 @@ NO_LICENCE_FILE = {"difflib"}
 
 
 def select(expression):
-    """Return the licence ACOS uses from a crate's SPDX expression."""
+    """Return the licence Raydo uses from a crate's SPDX expression."""
     if expression == "(MIT OR Apache-2.0) AND Unicode-3.0":
         return "Apache-2.0 AND Unicode-3.0"
     options = re.split(r" OR |\s*/\s*", expression)
@@ -84,7 +84,7 @@ def render():
         "",
         f"`Cargo.lock` resolves **{len(crates)} third-party crates**, all from crates.io. The list covers",
         "every target and dependency kind, so it includes build, test and non-Linux crates that are",
-        "not in the Linux binaries. *Used under* is the licence that ACOS selects when a crate offers",
+        "not in the Linux binaries. *Used under* is the licence that Raydo selects when a crate offers",
         "a choice.",
         "",
         "| Crate | Version | Declared licence | Used under | Repository |",

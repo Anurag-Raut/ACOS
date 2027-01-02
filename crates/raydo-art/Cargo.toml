@@ -1,0 +1,49 @@
+[package]
+name = "raydo-art"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Reproducible launcher for real Google ART (dalvikvm64 from the API-34 ART APEX) inside an unprivileged bwrap mini-Android root: sysroot layout, /apex mounts, linkerconfig, apex-info-list, properties, logd sink, structured run results (ADR: docs/DECISION_ART_RUNTIME.md)."
+
+[lib]
+name = "raydo_art"
+path = "src/lib.rs"
+
+[[bin]]
+name = "raydo-art"
+path = "src/main.rs"
+
+[dependencies]
+raydo-sandbox = { path = "../raydo-sandbox" }
+# GLSHIP/GPUSPIKE: the guest GL provider contract (selection rule, manifest,
+# verify cache), shared with `raydo doctor` and `raydo_capabilities`.
+raydo-gles-provider = { path = "../raydo-gles-provider" }
+raydo-binder-peer = { path = "../raydo-binder-peer" }
+raydo-render = { path = "../raydo-render" }
+raydo-services = { path = "../raydo-services" }
+raydo-apk = { path = "../raydo-apk" }
+raydo-dex = { path = "../raydo-dex" }
+# LAUNCHEXTRAS: the typed launch `Intent` (action/data/extras) the host encodes.
+raydo-protocol = { path = "../raydo-protocol" }
+# WV5b: the lazy WebView gate + the shared broker endpoint contract.
+raydo-webview = { path = "../raydo-webview" }
+raydo-wm = { path = "../raydo-wm" }
+# REL3I3: `BinderId` names the input channel an action was delivered to (the
+# settle's window-removal witness is keyed by it).
+raydo-parcel = { path = "../raydo-parcel" }
+# NET2: the relay client (`spike_net` under RAYDO_NET_ARM=relay).
+raydo-netd = { path = "../raydo-netd" }
+# VIEW1a: the live-view frame encoder (jpeg/png only, no default formats).
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+libc = "0.2"
+fdeflate = "0.3"
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+# Shared test-only helpers (the SUN_LEN scratch-root rule).
+raydo-test-support = { path = "../raydo-test-support" }
+# SHOTZ: the round-trip tests decode the PNG the capture path wrote.
+png = "0.17"

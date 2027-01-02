@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Run the K1 real-world corpus through ACOS's real-ART engine.
+# Run the K1 real-world corpus through Raydo's real-ART engine.
 #
 # Every guest run happens inside `tools/art-runtime/run-exclusive.sh` (the
 # host-wide ART lock) and `tools/guard/guarded.sh` (hard memory + wall bounds). Each
-# app gets its own `acos serve --engine art` daemon, its own session, and its
+# app gets its own `raydo serve --engine art` daemon, its own session, and its
 # own evidence directory; the guest is destroyed after every app.
 #
 # The host lock is released after every *batch* (`--batch`, default 4). A batch
@@ -18,20 +18,20 @@
 #   tools/compat/run-k1.sh --limit 5 --batch 1   # smoke
 #
 # Env:
-#   ACOS_K1_CORPUS  corpus dir (default <main checkout>/.cache/corpus/k1)
-#   ACOS_K1_RUN     run dir    (default <main checkout>/.cache/k1/runs)
-#   ACOS_BIN        acos binary  (default <main checkout>/.cache/k1/bin/acos)
-#   ACOS_ART_BIN    acos-art    (default <main checkout>/.cache/k1/bin/acos-art)
+#   RAYDO_K1_CORPUS  corpus dir (default <main checkout>/.cache/corpus/k1)
+#   RAYDO_K1_RUN     run dir    (default <main checkout>/.cache/k1/runs)
+#   RAYDO_BIN        raydo binary  (default <main checkout>/.cache/k1/bin/raydo)
+#   RAYDO_ART_BIN    raydo-art    (default <main checkout>/.cache/k1/bin/raydo-art)
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 MAIN_ROOT="$(bash "$ROOT/tools/dev/main-root.sh")"
-CORPUS="${ACOS_K1_CORPUS:-$MAIN_ROOT/.cache/corpus/k1}"
-RUN="${ACOS_K1_RUN:-$MAIN_ROOT/.cache/k1/runs}"
-export ACOS_BIN="${ACOS_BIN:-$MAIN_ROOT/.cache/k1/bin/acos}"
-export ACOS_ART_BIN="${ACOS_ART_BIN:-$MAIN_ROOT/.cache/k1/bin/acos-art}"
-export ACOS_FONT_DIR="${ACOS_FONT_DIR:-$MAIN_ROOT/.cache/boot/android-34/fonts}"
-unset ACOS_BOOT_DIR
+CORPUS="${RAYDO_K1_CORPUS:-$MAIN_ROOT/.cache/corpus/k1}"
+RUN="${RAYDO_K1_RUN:-$MAIN_ROOT/.cache/k1/runs}"
+export RAYDO_BIN="${RAYDO_BIN:-$MAIN_ROOT/.cache/k1/bin/raydo}"
+export RAYDO_ART_BIN="${RAYDO_ART_BIN:-$MAIN_ROOT/.cache/k1/bin/raydo-art}"
+export RAYDO_FONT_DIR="${RAYDO_FONT_DIR:-$MAIN_ROOT/.cache/boot/android-34/fonts}"
+unset RAYDO_BOOT_DIR
 
 FIRST_FRAME_TIMEOUT=20
 STEP_TIMEOUT=15
@@ -75,8 +75,8 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-[ -x "$ACOS_BIN" ] || { echo "missing $ACOS_BIN (build: cargo build --release -p acos-cli -p acos-art)" >&2; exit 2; }
-[ -x "$ACOS_ART_BIN" ] || { echo "missing $ACOS_ART_BIN" >&2; exit 2; }
+[ -x "$RAYDO_BIN" ] || { echo "missing $RAYDO_BIN (build: cargo build --release -p raydo-cli -p raydo-art)" >&2; exit 2; }
+[ -x "$RAYDO_ART_BIN" ] || { echo "missing $RAYDO_ART_BIN" >&2; exit 2; }
 [ -f "$CORPUS/manifest.json" ] || { echo "missing $CORPUS/manifest.json (run tools/compat/fetch-corpus.py)" >&2; exit 2; }
 [ "$BATCH" -ge 1 ] || BATCH=1
 # One app's worst case is APP_TIMEOUT; leave room for daemon start/teardown.

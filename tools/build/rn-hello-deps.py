@@ -11,7 +11,7 @@ It prints one absolute path per line (AAR or JAR) on stdout and a short summary
 on stderr.
 
 Roots outside the Gradle cache (the react-android / hermes-android AARs fetched
-by `tools/build/build-rn-hello.sh fetch`) are supplied via ACOS_RN_AAR_DIR.
+by `tools/build/build-rn-hello.sh fetch`) are supplied via RAYDO_RN_AAR_DIR.
 """
 from __future__ import annotations
 
@@ -22,10 +22,10 @@ import sys
 from typing import Dict, List, Optional, Tuple
 
 GCC = os.environ.get(
-    "ACOS_GRADLE_CACHE",
+    "RAYDO_GRADLE_CACHE",
     os.path.expanduser("~/.gradle/caches/modules-2/files-2.1"),
 )
-EXTRA_DIRS = [d for d in [os.environ.get("ACOS_RN_AAR_DIR", "")] if d]
+EXTRA_DIRS = [d for d in [os.environ.get("RAYDO_RN_AAR_DIR", "")] if d]
 
 # (group, artifact, version) starting points. Versions are pinned to the RN
 # 0.81.4 dependency set so we never drift onto a cached 0.85/0.86 AAR.

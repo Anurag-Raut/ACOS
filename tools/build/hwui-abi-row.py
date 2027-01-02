@@ -14,7 +14,7 @@ import struct
 import sys
 from pathlib import Path
 
-SOURCE = Path(__file__).resolve().parents[2] / "crates/acos-art/shim/window_replay.c"
+SOURCE = Path(__file__).resolve().parents[2] / "crates/raydo-art/shim/window_replay.c"
 NAMES = re.compile(r'X\((\w+), "(_Z\w+)"\)')
 
 

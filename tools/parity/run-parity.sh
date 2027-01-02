@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# run-parity.sh -- run ONE ACOS scenario on ACOS ART and on the phone, then diff
+# run-parity.sh -- run ONE Raydo scenario on Raydo ART and on the phone, then diff
 # the two UI trees after every step.
 #
 #   tools/parity/run-parity.sh scenarios/counter.yaml
@@ -8,7 +8,7 @@
 #
 # What it does, in three separate phases so no lock is held longer than its job:
 #
-#   1. ACOS ART   `acos verify <scenario> --engine art` under the shared ART
+#   1. Raydo ART   `raydo verify <scenario> --engine art` under the shared ART
 #                 lock (`tools/art-runtime/run-exclusive.sh` + `tools/guard/guarded.sh`),
 #                 writing the usual artifacts (`verdict.json`, `tree/<seq>.json`).
 #   2. phone      the same scenario replayed on the device through
@@ -29,14 +29,14 @@
 # compare on one side (skipped, never a pass).
 #
 # Phone safety: only the scenario's own package (and for `com.refapp` the arm64
-# build that matches the x86_64 APK ACOS runs) is installed; the package is
+# build that matches the x86_64 APK Raydo runs) is installed; the package is
 # restored to what was on the device before the run when it was already there;
 # no device setting, account or security state is changed.
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SCENARIO=""
-SERIAL="${ACOS_DEVICE:-}"
+SERIAL="${RAYDO_DEVICE:-}"
 OUT=""
 ARTIFACTS=""
 PHONE_SOURCE="auto"
@@ -44,23 +44,23 @@ PHONE_DIR=""
 PHONE_APK=""
 ALLOWLIST="$ROOT/tools/parity/allowlist.yaml"
 TOLERANCE_DP="1.5"
-REUSE_ACOS=0
+REUSE_RAYDO=0
 KEEP_APPS=0
 INSTALL=1
-BIN="${ACOS_BIN:-$ROOT/.cache/parity1-target/release/acos}"
-ART_BIN="${ACOS_ART_BIN:-$ROOT/.cache/parity1-target/release/acos-art}"
-MEM="${ACOS_PARITY_MEM:-12G}"
-TIME="${ACOS_PARITY_TIME:-900}"
+BIN="${RAYDO_BIN:-$ROOT/.cache/parity1-target/release/raydo}"
+ART_BIN="${RAYDO_ART_BIN:-$ROOT/.cache/parity1-target/release/raydo-art}"
+MEM="${RAYDO_PARITY_MEM:-12G}"
+TIME="${RAYDO_PARITY_TIME:-900}"
 
 usage() {
     sed -n '2,40p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
     cat <<EOF
 
 Options:
-  --serial SERIAL          device serial (default \$ACOS_DEVICE)
+  --serial SERIAL          device serial (default \$RAYDO_DEVICE)
   --out DIR                report directory (default results/parity/<scenario>)
-  --acos-artifacts DIR     reuse/write ACOS artifacts (default .cache/parity/runs/<scenario>)
-  --reuse-acos             do not run ACOS; diff the existing artifacts
+  --raydo-artifacts DIR     reuse/write Raydo artifacts (default .cache/parity/runs/<scenario>)
+  --reuse-raydo             do not run Raydo; diff the existing artifacts
   --phone-source SRC       auto | live | recorded-snapshot | recorded-observations
   --phone-dir DIR          recorded phone capture directory (with --phone-source)
   --phone-apk PATH         APK to install on the phone (default: scenario app,
@@ -79,8 +79,8 @@ while [ $# -gt 0 ]; do
         -h|--help) usage; exit 0 ;;
         --serial) SERIAL="$2"; shift 2 ;;
         --out) OUT="$2"; shift 2 ;;
-        --acos-artifacts) ARTIFACTS="$2"; shift 2 ;;
-        --reuse-acos) REUSE_ACOS=1; shift ;;
+        --raydo-artifacts) ARTIFACTS="$2"; shift 2 ;;
+        --reuse-raydo) REUSE_RAYDO=1; shift ;;
         --phone-source) PHONE_SOURCE="$2"; shift 2 ;;
         --phone-dir) PHONE_DIR="$2"; shift 2 ;;
         --phone-apk) PHONE_APK="$2"; shift 2 ;;
@@ -124,34 +124,34 @@ mkdir -p "$OUT" "$ARTIFACTS"
 
 # Private runtime state: never the owner's ~/.local or the shared session socket.
 MAIN_ROOT="$(bash "$ROOT/tools/dev/main-root.sh")"
-export ACOS_FONT_DIR="${ACOS_FONT_DIR:-$MAIN_ROOT/.cache/boot/android-34/fonts}"
-export ACOS_ART_BIN="$ART_BIN"
-export ACOS_RUNTIME_DIR="${ACOS_RUNTIME_DIR:-$ROOT/.cache/parity/runtime}"
-export ACOS_SESSION_SOCKET="${ACOS_SESSION_SOCKET:-$ACOS_RUNTIME_DIR/session.sock}"
-export ACOS_VIEW_TEST_DIR="${ACOS_VIEW_TEST_DIR:-$ROOT/.cache/parity/lv}"
-mkdir -p "$ACOS_RUNTIME_DIR" "$ACOS_VIEW_TEST_DIR"
+export RAYDO_FONT_DIR="${RAYDO_FONT_DIR:-$MAIN_ROOT/.cache/boot/android-34/fonts}"
+export RAYDO_ART_BIN="$ART_BIN"
+export RAYDO_RUNTIME_DIR="${RAYDO_RUNTIME_DIR:-$ROOT/.cache/parity/runtime}"
+export RAYDO_SESSION_SOCKET="${RAYDO_SESSION_SOCKET:-$RAYDO_RUNTIME_DIR/session.sock}"
+export RAYDO_VIEW_TEST_DIR="${RAYDO_VIEW_TEST_DIR:-$ROOT/.cache/parity/lv}"
+mkdir -p "$RAYDO_RUNTIME_DIR" "$RAYDO_VIEW_TEST_DIR"
 
 log() { echo "run-parity: $*" >&2; }
 
 # ---------------------------------------------------------------------------
-# 1. ACOS ART
+# 1. Raydo ART
 # ---------------------------------------------------------------------------
-if [ "$REUSE_ACOS" = "0" ]; then
-    [ -x "$BIN" ] || { log "no acos binary at $BIN (build: cargo build -p acos-cli --release)"; exit 2; }
-    [ -x "$ART_BIN" ] || { log "no acos-art binary at $ART_BIN (build: cargo build -p acos-art --release)"; exit 2; }
-    log "ACOS ART: verify $SCENARIO"
+if [ "$REUSE_RAYDO" = "0" ]; then
+    [ -x "$BIN" ] || { log "no raydo binary at $BIN (build: cargo build -p raydo-cli --release)"; exit 2; }
+    [ -x "$ART_BIN" ] || { log "no raydo-art binary at $ART_BIN (build: cargo build -p raydo-art --release)"; exit 2; }
+    log "Raydo ART: verify $SCENARIO"
     lock=("$MAIN_ROOT/tools/art-runtime/run-exclusive.sh" --task PARITY1)
     [ "${EXCLUSIVE:-0}" = "1" ] && lock+=(--exclusive)
     if ! "${lock[@]}" -- "$ROOT/tools/guard/guarded.sh" --mem "$MEM" --time "$TIME" -- \
             "$BIN" verify "$SCENARIO" --engine art --artifacts "$ARTIFACTS" --overwrite --json \
             >"$ARTIFACTS/verify.stdout.json" 2>"$ARTIFACTS/verify.stderr.log"; then
-        log "the ACOS ART run did not pass; its artifacts are still diffed (a failing"
+        log "the Raydo ART run did not pass; its artifacts are still diffed (a failing"
         log "side is reported, never hidden): $ARTIFACTS/verify.stderr.log"
     fi
 else
-    log "ACOS ART: reusing $ARTIFACTS"
+    log "Raydo ART: reusing $ARTIFACTS"
 fi
-[ -f "$ARTIFACTS/verdict.json" ] || { log "no verdict.json in $ARTIFACTS: the ACOS side produced nothing to diff"; exit 3; }
+[ -f "$ARTIFACTS/verdict.json" ] || { log "no verdict.json in $ARTIFACTS: the Raydo side produced nothing to diff"; exit 3; }
 
 # ---------------------------------------------------------------------------
 # 2. phone
@@ -172,7 +172,7 @@ if [ "$PHONE_SOURCE" = "auto" ]; then
     elif [ -f "$RECORDED_OBS/observations.json" ]; then
         PHONE_SOURCE="recorded-observations"
     else
-        log "phone ${SERIAL:-(ACOS_DEVICE is not set)} is not attached and no recorded capture exists for $NAME: SKIPPED (not a pass)"
+        log "phone ${SERIAL:-(RAYDO_DEVICE is not set)} is not attached and no recorded capture exists for $NAME: SKIPPED (not a pass)"
         exit 3
     fi
 fi
@@ -186,7 +186,7 @@ PRE_VERSION=""
 
 if [ "$PHONE_SOURCE" = "live" ]; then
     command -v adb >/dev/null 2>&1 || { log "adb is required for a live replay"; exit 2; }
-    device_attached || { log "device ${SERIAL:-(ACOS_DEVICE is not set)} is not attached: SKIPPED (not a pass)"; exit 3; }
+    device_attached || { log "device ${SERIAL:-(RAYDO_DEVICE is not set)} is not attached: SKIPPED (not a pass)"; exit 3; }
 
     # Swap an x86_64 netive build for the arm64 build of the same app when the
     # scenario names one (RefApp ships per-ABI APKs).
@@ -269,7 +269,7 @@ fi
 # ---------------------------------------------------------------------------
 # 3. diff
 # ---------------------------------------------------------------------------
-DIFF_ARGS=(--scenario "$SCENARIO" --acos-artifacts "$ARTIFACTS"
+DIFF_ARGS=(--scenario "$SCENARIO" --raydo-artifacts "$ARTIFACTS"
            --phone-source "$PHONE_SOURCE" --phone-dir "$PHONE_OUT"
            --out "$OUT" --allowlist "$ALLOWLIST" --tolerance-dp "$TOLERANCE_DP")
 if [ "$PHONE_SOURCE" = "live" ]; then

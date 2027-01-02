@@ -21,7 +21,7 @@ mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 
 sys.path.insert(0, str(SCRIPT.parent))
-import acos_bench  # noqa: E402
+import raydo_bench  # noqa: E402
 
 PAD_SCRIPT = SCRIPT.parents[1] / "build/make-large-apk.py"
 pad_spec = importlib.util.spec_from_file_location("make_large_apk", PAD_SCRIPT)
@@ -38,8 +38,8 @@ def write_fixture_manifest(root):
     (root / "bins/reference").mkdir(parents=True)
     (root / "bins/candidate").mkdir(parents=True)
     (root / "workloads").mkdir(parents=True)
-    (root / "bins/reference/acos").write_text("reference-binary")
-    (root / "bins/candidate/acos").write_text("candidate-binary")
+    (root / "bins/reference/raydo").write_text("reference-binary")
+    (root / "bins/candidate/raydo").write_text("candidate-binary")
     (root / "workloads/matrix.json").write_text("fixture-workload")
     workload_sha = hex_sha("fixture-workload")
     manifest = {
@@ -50,12 +50,12 @@ def write_fixture_manifest(root):
             "sha256": workload_sha,
         },
         "inputs": {
-            "reference-acos": {
-                "path": "bins/reference/acos",
+            "reference-raydo": {
+                "path": "bins/reference/raydo",
                 "sha256": hex_sha("reference-binary"),
             },
-            "candidate-acos": {
-                "path": "bins/candidate/acos",
+            "candidate-raydo": {
+                "path": "bins/candidate/raydo",
                 "sha256": hex_sha("candidate-binary"),
             },
         },
@@ -68,12 +68,12 @@ def write_fixture_manifest(root):
     manifest_path = root / "manifest.json"
     manifest_path.write_text(json.dumps(manifest))
     inputs = {
-        "reference-acos": {
-            "path": str(root / "bins/reference/acos"),
+        "reference-raydo": {
+            "path": str(root / "bins/reference/raydo"),
             "sha256": hex_sha("reference-binary"),
         },
-        "candidate-acos": {
-            "path": str(root / "bins/candidate/acos"),
+        "candidate-raydo": {
+            "path": str(root / "bins/candidate/raydo"),
             "sha256": hex_sha("candidate-binary"),
         },
         "workload": {
@@ -90,8 +90,8 @@ def fixture_identity(workload_sha):
         "runner_sha256": "b" * 64,
         "manifest_sha256": "c" * 64,
         "workload_sha256": workload_sha,
-        "binary_sha256s": {"reference-acos": "d" * 64},
-        "image": "acos-iso-base",
+        "binary_sha256s": {"reference-raydo": "d" * 64},
+        "image": "raydo-iso-base",
     }
 
 
@@ -106,10 +106,10 @@ def container_gate(ok=True, mode="container"):
 def module_args(arm="matrix", batch="1", concurrency=1, reps=1):
     return SimpleNamespace(
         arm=arm, batch=batch, concurrency=concurrency, reps=reps,
-        compare=None, baseline_acos=None, phases=None,
+        compare=None, baseline_raydo=None, phases=None,
         accept_baseline=None, emit_release=None, json=False,
         wait_host=0,
-        artifacts="/tmp/acos-mi-fixture-artifacts")
+        artifacts="/tmp/raydo-mi-fixture-artifacts")
 
 
 def make_sample(arm, workload_sha, concurrency=1, rep=1, mode=None):
@@ -375,8 +375,8 @@ class ModuleTierParserTest(unittest.TestCase):
         args.compare = "baseline.json"
         self.assertIn("--compare", " ".join(mod.validate_module_args(args)))
         args = module_args()
-        args.baseline_acos = "/tmp/acos"
-        self.assertIn("--baseline-acos", " ".join(mod.validate_module_args(args)))
+        args.baseline_raydo = "/tmp/raydo"
+        self.assertIn("--baseline-raydo", " ".join(mod.validate_module_args(args)))
         args = module_args()
         args.phases = "cold"
         self.assertIn("--phases", " ".join(mod.validate_module_args(args)))
@@ -430,7 +430,7 @@ class ModuleTierParserTest(unittest.TestCase):
 
     def test_main_rejects_modules_in_host_mode(self):
         with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.dict(os.environ, {"ACOS_METRICS_ISOLATION": ""}):
+            with mock.patch.dict(os.environ, {"RAYDO_METRICS_ISOLATION": ""}):
                 stderr = io.StringIO()
                 with contextlib.redirect_stderr(stderr):
                     rc = mod.main([
@@ -455,14 +455,14 @@ class ModuleManifestTest(unittest.TestCase):
         errors, inputs = mod.validate_module_manifest(
             self.manifest, root=self.root, arm="matrix", require_files=True)
         self.assertEqual(errors, [])
-        self.assertEqual(inputs["reference-acos"]["sha256"],
+        self.assertEqual(inputs["reference-raydo"]["sha256"],
                          hex_sha("reference-binary"))
-        self.assertTrue(Path(inputs["reference-acos"]["path"]).is_file())
+        self.assertTrue(Path(inputs["reference-raydo"]["path"]).is_file())
 
     def test_rejects_absolute_and_traversal_paths(self):
         for bad in ("/etc/passwd", "../outside", "a/../../outside"):
             manifest = copy.deepcopy(self.manifest)
-            manifest["inputs"]["reference-acos"]["path"] = bad
+            manifest["inputs"]["reference-raydo"]["path"] = bad
             errors, _ = mod.validate_module_manifest(manifest, root=self.root)
             self.assertTrue(errors, bad)
             self.assertTrue(any("relative" in e or ".." in e for e in errors), errors)
@@ -476,7 +476,7 @@ class ModuleManifestTest(unittest.TestCase):
                 link.unlink()
             link.symlink_to(outside)
             manifest = copy.deepcopy(self.manifest)
-            manifest["inputs"]["reference-acos"]["path"] = "escape"
+            manifest["inputs"]["reference-raydo"]["path"] = "escape"
             errors, _ = mod.validate_module_manifest(manifest, root=self.root)
             self.assertTrue(any("escapes" in e for e in errors), errors)
         finally:
@@ -490,17 +490,17 @@ class ModuleManifestTest(unittest.TestCase):
         self.assertTrue(any("workload_sha256" in e for e in errors), errors)
 
         manifest = copy.deepcopy(self.manifest)
-        manifest["inputs"]["reference-acos"]["sha256"] = "0" * 64
+        manifest["inputs"]["reference-raydo"]["sha256"] = "0" * 64
         errors, _ = mod.validate_module_manifest(manifest, root=self.root)
         self.assertTrue(any("sha256 mismatch" in e for e in errors), errors)
 
         manifest = copy.deepcopy(self.manifest)
-        manifest["inputs"]["reference-acos"]["sha256"] = "not-hex"
+        manifest["inputs"]["reference-raydo"]["sha256"] = "not-hex"
         errors, _ = mod.validate_module_manifest(manifest, root=self.root)
         self.assertTrue(any("64 lowercase hex" in e for e in errors), errors)
 
         manifest = copy.deepcopy(self.manifest)
-        manifest["inputs"]["reference-acos"]["path"] = "bins/missing"
+        manifest["inputs"]["reference-raydo"]["path"] = "bins/missing"
         errors, _ = mod.validate_module_manifest(
             manifest, root=self.root, require_files=True)
         self.assertTrue(any("missing file" in e for e in errors), errors)
@@ -540,14 +540,14 @@ class ModuleManifestTest(unittest.TestCase):
         errors, _ = mod.validate_module_manifest(manifest, root=self.root)
         self.assertTrue(any("command hook" in e for e in errors), errors)
         manifest = copy.deepcopy(self.manifest)
-        manifest["inputs"]["reference-acos"]["command"] = "sh -c true"
+        manifest["inputs"]["reference-raydo"]["command"] = "sh -c true"
         errors, _ = mod.validate_module_manifest(manifest, root=self.root)
         self.assertTrue(any("command hook" in e for e in errors), errors)
 
     def test_modules_run_rejects_missing_manifest(self):
         with tempfile.TemporaryDirectory() as empty:
             with mock.patch.object(mod, "MODULE_INPUTS_ROOT", Path(empty)), \
-                    mock.patch.dict(os.environ, {"ACOS_METRICS_ISOLATION": "container"}):
+                    mock.patch.dict(os.environ, {"RAYDO_METRICS_ISOLATION": "container"}):
                 stderr = io.StringIO()
                 with contextlib.redirect_stderr(stderr):
                     rc = mod.main([
@@ -588,7 +588,7 @@ class ModuleManifestTest(unittest.TestCase):
         self.assertTrue(report["complete"], report["errors"])
         self.assertEqual(report["identity"]["workload_sha256"], self.workload_sha)
         self.assertEqual(
-            report["identity"]["binary_sha256s"]["reference-acos"],
+            report["identity"]["binary_sha256s"]["reference-raydo"],
             hex_sha("reference-binary"))
 
     def test_real_loader_failed_gate_stops_before_collection(self):
@@ -1870,7 +1870,7 @@ class LargeApkTest(unittest.TestCase):
             archive.writestr("META-INF/CERT.SF", b"old")
         self.large = self.apps / "counter-large.apk"
         self.bins = {}
-        for name in ("acos", "acos-art"):
+        for name in ("raydo", "raydo-art"):
             self.bins[name] = self.root / name
             self.bins[name].write_text(name)
 
@@ -1943,7 +1943,7 @@ class LargeApkTest(unittest.TestCase):
         out.unlink(missing_ok=True)
         calls = []
 
-        def phase(name, acos, artifacts, run_dir, rep, reps, *_args, **kwargs):
+        def phase(name, raydo, artifacts, run_dir, rep, reps, *_args, **kwargs):
             calls.append((name, rep, kwargs))
             rows = [{"arm": role, "rep": i,
                      "launch_strict_ms": (large_ms if role == "large" else 200.0) + i,
@@ -1953,7 +1953,7 @@ class LargeApkTest(unittest.TestCase):
             return 0, {"ok": True, "rows": rows[1:] if drop_row else rows}
 
         argv = ["--arm", "large-apk", "--large-apk", str(self.large),
-                "--acos", str(self.bins["acos"]), "--acos-art", str(self.bins["acos-art"]),
+                "--raydo", str(self.bins["raydo"]), "--raydo-art", str(self.bins["raydo-art"]),
                 "--reps", "2", "--latency-reps", "4", "--artifacts", str(self.root / "art"),
                 "--out", str(out), *extra]
         with mock.patch.object(mod, "APPS", self.apps), \
@@ -2035,7 +2035,7 @@ class LargeApkTest(unittest.TestCase):
     def test_standard_metric_set_is_not_polluted(self):
         release = json.loads((SCRIPT.parent / "baselines/v0.9.1.json").read_text())
         self.assertEqual(len(release["metrics"]), 74)
-        for names in (release["metrics"], acos_bench.METRICS):
+        for names in (release["metrics"], raydo_bench.METRICS):
             self.assertFalse([k for k in names if "large_apk" in k])
         for tier in ("pr", "release"):
             args = mod.build_parser().parse_args(["--tier", tier])
@@ -2055,14 +2055,14 @@ class LargeApkTest(unittest.TestCase):
             (entry / "status").write_text("Name:\tx\nVmHWM:\t  %d kB\n" % hwm_kib)
             (entry / "exe").symlink_to("/opt/%s" % exe)
 
-        process(10, 1, "acos", 9999)
+        process(10, 1, "raydo", 9999)
         process(11, 10, "java", 4096)
-        self.assertIsNone(acos_bench.controller_peak_rss_mib(10, proc))
-        process(12, 10, "acos-art", 2048)
-        process(13, 12, "acos-art", 8192)
-        self.assertEqual(acos_bench.controller_peak_rss_mib(10, proc), 2.0)
-        process(14, 10, "acos-art", 1024)
-        self.assertIsNone(acos_bench.controller_peak_rss_mib(10, proc))
+        self.assertIsNone(raydo_bench.controller_peak_rss_mib(10, proc))
+        process(12, 10, "raydo-art", 2048)
+        process(13, 12, "raydo-art", 8192)
+        self.assertEqual(raydo_bench.controller_peak_rss_mib(10, proc), 2.0)
+        process(14, 10, "raydo-art", 1024)
+        self.assertIsNone(raydo_bench.controller_peak_rss_mib(10, proc))
 
     def test_phase_alternates_order_and_drops_failed_launches(self):
         launched = []
@@ -2075,18 +2075,18 @@ class LargeApkTest(unittest.TestCase):
             return reply["envelope"]["ok"], {"settle": {"settled": True}}
 
         log = self.root / "launcher.stderr.log"
-        log.write_text("acos-art: stage launch-entry exec=10ms\n"
-                       "acos-art: stage guest-exec exec=50ms\n")
+        log.write_text("raydo-art: stage launch-entry exec=10ms\n"
+                       "raydo-art: stage guest-exec exec=50ms\n")
         args = SimpleNamespace(animations="on", scratch=str(self.root / "scratch"), reps=2,
-                               acos=str(self.bins["acos"]), large_apk=str(self.large))
-        with mock.patch.object(acos_bench.d2_warm, "Serve") as serve, \
-                mock.patch.object(acos_bench, "launch", side_effect=fake_launch), \
-                mock.patch.object(acos_bench, "launch_ok", side_effect=fake_launch_ok), \
-                mock.patch.object(acos_bench, "destroy", return_value={"ok": True}), \
-                mock.patch.object(acos_bench, "newest_launcher_log", return_value=log), \
-                mock.patch.object(acos_bench, "controller_peak_rss_mib", return_value=42.0), \
+                               raydo=str(self.bins["raydo"]), large_apk=str(self.large))
+        with mock.patch.object(raydo_bench.d2_warm, "Serve") as serve, \
+                mock.patch.object(raydo_bench, "launch", side_effect=fake_launch), \
+                mock.patch.object(raydo_bench, "launch_ok", side_effect=fake_launch_ok), \
+                mock.patch.object(raydo_bench, "destroy", return_value={"ok": True}), \
+                mock.patch.object(raydo_bench, "newest_launcher_log", return_value=log), \
+                mock.patch.object(raydo_bench, "controller_peak_rss_mib", return_value=42.0), \
                 mock.patch.dict(os.environ):
-            doc = acos_bench.phase_large_apk(args)
+            doc = raydo_bench.phase_large_apk(args)
         small, large = "counter.apk", "counter-large.apk"
         self.assertEqual(launched, [small, large, small, large, large, small])
         self.assertEqual([(r["arm"], r["rep"]) for r in doc["rows"]],
@@ -2117,7 +2117,7 @@ class FirstLaunchTest(unittest.TestCase):
         out.unlink(missing_ok=True)
         calls = []
 
-        def phase(name, _acos, _artifacts, _run_dir, rep, *_args, **_kwargs):
+        def phase(name, _raydo, _artifacts, _run_dir, rep, *_args, **_kwargs):
             calls.append((name, rep))
             rows = [{"m3_first_launch_after_install_ms": first_ms + rep,
                      "install_boot_image_ms": 4000 + rep}]
@@ -2132,7 +2132,7 @@ class FirstLaunchTest(unittest.TestCase):
                 mock.patch.dict(os.environ), \
                 contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(io.StringIO()) as err:
-            rc = mod.main(["--arm", "first-launch", "--acos", str(self.release / "acos"),
+            rc = mod.main(["--arm", "first-launch", "--raydo", str(self.release / "raydo"),
                            "--reps", "4", "--artifacts", str(self.root / "art"),
                            "--out", str(out), *extra])
         self.stderr = err.getvalue()
@@ -2163,7 +2163,7 @@ class FirstLaunchTest(unittest.TestCase):
                 (("--compare", str(release)), "--compare needs"),
                 (("--accept-baseline", "b.json"), "--accept-baseline"),
                 (("--tier", "release"), "runs alone"),
-                (("--acos-art", "x"), "siblings of --acos")):
+                (("--raydo-art", "x"), "siblings of --raydo")):
             with self.subTest(extra=extra):
                 rc, report, calls = self.run_arm(*extra)
                 self.assertEqual((rc, report, calls), (2, None, []))
@@ -2176,17 +2176,17 @@ class FirstLaunchTest(unittest.TestCase):
         self.assertEqual(len(release), 74)
         for key in mod.FIRST_LAUNCH_METRICS:
             self.assertNotIn(key, release)
-            self.assertNotIn(key, acos_bench.METRICS)
+            self.assertNotIn(key, raydo_bench.METRICS)
 
     def run_phase(self, cache="hit", boot_line="boot image: built in 4012 ms", after=0):
         """Run the real phase over fakes; returns (doc, Serve kwargs, install kwargs)."""
         scratch = self.root / "scratch"
-        home = scratch / "p/share/acos/9.9.9"
+        home = scratch / "p/share/raydo/9.9.9"
 
         def install(_argv, **_kwargs):
             (home / "bin").mkdir(parents=True)
-            (home / "bin/acos").write_text("acos")
-            (scratch / "p/share/acos/current").symlink_to("9.9.9")
+            (home / "bin/raydo").write_text("raydo")
+            (scratch / "p/share/raydo/current").symlink_to("9.9.9")
             return SimpleNamespace(returncode=0, stdout=boot_line + "\n", stderr="")
 
         p7 = SimpleNamespace(
@@ -2195,8 +2195,8 @@ class FirstLaunchTest(unittest.TestCase):
         reply = {"wall_ms": 1.0, "envelope": {"ok": True}}
         value = {"settle": {"settled": True}, "boot_image": {"cache": cache}}
         args = SimpleNamespace(animations="on", scratch=str(scratch),
-                               acos=str(self.release / "acos"))
-        B = acos_bench
+                               raydo=str(self.release / "raydo"))
+        B = raydo_bench
         with mock.patch.object(B.subprocess, "run", side_effect=install) as run, \
                 mock.patch.object(B, "load_module", return_value=p7), \
                 mock.patch.object(B, "wait_host_load", return_value={"ok": True}), \
@@ -2207,8 +2207,8 @@ class FirstLaunchTest(unittest.TestCase):
                 mock.patch.object(B.bench_reply, "require_tree_read", return_value=({}, {})), \
                 mock.patch.object(B, "count_text", return_value="0"), \
                 mock.patch.object(B, "destroy", return_value={"ok": True}), \
-                mock.patch.dict(os.environ, {"ACOS_HOME": "/x", "ACOS_BOOT_IMAGE_CACHE": "/y",
-                                             "ACOS_RUNTIME_DIR": "/z"}):
+                mock.patch.dict(os.environ, {"RAYDO_HOME": "/x", "RAYDO_BOOT_IMAGE_CACHE": "/y",
+                                             "RAYDO_RUNTIME_DIR": "/z"}):
             serve.return_value.client.return_value.call.return_value = {"envelope": {"ok": True}}
             doc = B.phase_first_launch(args)
         self.assertFalse((scratch / "p").exists())
@@ -2219,11 +2219,11 @@ class FirstLaunchTest(unittest.TestCase):
         self.assertEqual((doc["ok"], doc["errors"]), (True, []))
         self.assertEqual(doc["rows"][0]["install_boot_image_ms"], 4012)
         self.assertGreater(doc["rows"][0]["m3_first_launch_after_install_ms"], 0)
-        self.assertTrue(serve.args[0].endswith("/p/bin/acos"))
+        self.assertTrue(serve.args[0].endswith("/p/bin/raydo"))
         dropped = serve.kwargs["drop_env"]
-        self.assertLessEqual({"ACOS_HOME", "ACOS_BOOT_IMAGE_CACHE", "ACOS_CACHE_DIR"}, dropped)
-        self.assertNotIn("ACOS_RUNTIME_DIR", dropped)
-        self.assertFalse([k for k in run.kwargs["env"] if k.startswith("ACOS_")])
+        self.assertLessEqual({"RAYDO_HOME", "RAYDO_BOOT_IMAGE_CACHE", "RAYDO_CACHE_DIR"}, dropped)
+        self.assertNotIn("RAYDO_RUNTIME_DIR", dropped)
+        self.assertFalse([k for k in run.kwargs["env"] if k.startswith("RAYDO_")])
         self.assertIn(str(self.release.parent), run.args[0])
 
     def test_phase_gives_no_row_without_a_hit_a_build_or_an_eviction(self):

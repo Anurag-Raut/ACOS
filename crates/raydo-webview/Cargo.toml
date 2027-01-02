@@ -1,0 +1,28 @@
+[package]
+name = "raydo-webview"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Host side of the Raydo WebView engine (ADR-0031): the pinned chrome-headless-shell installer, its bwrap sandbox, one shared engine per host, one browser context per session and one target per View, and the framed guest wire protocol the provider speaks. No guest code lives here."
+
+[lib]
+name = "raydo_webview"
+path = "src/lib.rs"
+
+[[bin]]
+name = "raydo-webview"
+path = "src/main.rs"
+
+[dependencies]
+raydo-sandbox = { path = "../raydo-sandbox" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+sha2 = "0.10"
+hex = "0.4"
+libc = "0.2"
+
+[dev-dependencies]
+raydo-test-support = { path = "../raydo-test-support" }
+serde_json = { workspace = true }

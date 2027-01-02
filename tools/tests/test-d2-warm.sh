@@ -14,7 +14,7 @@
 #      is NOT_MEASURED -- neither can pass;
 #   D. `bench-d2.sh --mode warm --analyze-warm DIR` re-derives the table with no
 #      release binary, no build and no host gate (the re-derive path is not a run);
-#   E. the harness refuses a non-release binary path and a missing --acos.
+#   E. the harness refuses a non-release binary path and a missing --raydo.
 #
 # Usage: tools/tests/test-d2-warm.sh
 # Scratch: .cache/tests/d2-warm-<pid>/ (removed on success, kept on failure).
@@ -55,7 +55,7 @@ import json, sys
 out, n, total, inc, alt = sys.argv[1], int(sys.argv[2]), float(sys.argv[3]), float(sys.argv[4]), sys.argv[5] == "1"
 for rep in range(1, 6):
     t = total if not alt else (100.0 if rep % 2 else 400.0)
-    doc = {"schema": "acos-bench-d2-warm-rep/1", "phase": "mem", "ok": True,
+    doc = {"schema": "raydo-bench-d2-warm-rep/1", "phase": "mem", "ok": True,
            "n": n, "rep": rep, "settle_s": 60, "contaminated": False,
            "bare": {"settle_s": 10.0, "net_anon_shmem_mib": 10.0},
            "total_anon_shmem_mib": t,
@@ -106,7 +106,7 @@ out = {
     "n1": len([r for r in d["reps"] if r.get("n") == 1]) == 5,
     "n5": len([r for r in d["reps"] if r.get("n") == 5]) == 5,
     "marginal": (rows["M2"].get("marginal") or {}).get("marginal_mib_per_session") == 65.0,
-    "warm": all(r["acos"]["state"] == "warm" for r in d["rows"]),
+    "warm": all(r["raydo"]["state"] == "warm" for r in d["rows"]),
 }
 bad = [k for k, v in out.items() if not v]
 print(" ".join(bad))
@@ -182,11 +182,11 @@ check "bench-d2.sh --analyze-warm wrote the requested result JSON" \
     "$([ -s "$J2" ] && echo 1 || echo 0)" "$J2"
 
 # ---- E. refusals -----------------------------------------------------------
-OUT="$(python3 -I "$DRIVER" --acos /usr/bin/true --phase mem --outdir "$TMP/bad" 2>&1)"; RC=$?
+OUT="$(python3 -I "$DRIVER" --raydo /usr/bin/true --phase mem --outdir "$TMP/bad" 2>&1)"; RC=$?
 check "non-release binary path is refused (exit 2)" "$([ "$RC" = 2 ] && echo 1 || echo 0)" \
     "rc=$RC $OUT"
 OUT="$(python3 -I "$DRIVER" --phase mem --outdir "$TMP/bad" 2>&1)"; RC=$?
-check "missing --acos is a usage error (exit 2)" "$([ "$RC" = 2 ] && echo 1 || echo 0)" "rc=$RC"
+check "missing --raydo is a usage error (exit 2)" "$([ "$RC" = 2 ] && echo 1 || echo 0)" "rc=$RC"
 OUT="$("$ROOT/tools/art-runtime/bench-d2.sh" --mode sideways 2>&1)"; RC=$?
 check "bench-d2.sh refuses an unknown --mode (exit 2)" "$([ "$RC" = 2 ] && echo 1 || echo 0)" \
     "rc=$RC $OUT"

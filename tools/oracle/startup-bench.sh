@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 #
-# startup-bench.sh — ACOS startup latency / memory for 01_hello.
+# startup-bench.sh — Raydo startup latency / memory for 01_hello.
 #
-# Runs `acos run-dex` N times per corelib mode and reports p50/p95 for
+# Runs `raydo run-dex` N times per corelib mode and reports p50/p95 for
 #   wall_ms     total process work measured by the CLI
 #   vm_new_ms   boot-classpath open + VM bring-up (Vm::new)
 #   run_ms      first user bytecode through exit
@@ -15,12 +15,12 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 N="${1:-20}"
 OUT="$ROOT/results/m1"
-BIN="$ROOT/target/release/acos"
+BIN="$ROOT/target/release/raydo"
 PROG="$ROOT/fixtures/build/dexprogs/01_hello/classes.dex"
 mkdir -p "$OUT"
 
 if [ ! -x "$BIN" ]; then
-    (cd "$ROOT" && cargo build --release -p acos-cli) || exit 2
+    (cd "$ROOT" && cargo build --release -p raydo-cli) || exit 2
 fi
 
 TMP="$(mktemp -d)"
@@ -74,7 +74,7 @@ ART_WALL_P50 = 71
 
 lines = []
 lines.append("# M1 startup: 01_hello on the real core library\n")
-lines.append(f"N = {n} runs per mode, release build (`target/release/acos`), "
+lines.append(f"N = {n} runs per mode, release build (`target/release/raydo`), "
              "same host, no emulator.\n")
 lines.append("| stage | real p50 | real p95 | bootstrap p50 | bootstrap p95 |")
 lines.append("|---|---:|---:|---:|---:|")
@@ -92,13 +92,13 @@ lines.append("")
 lines.append("| comparison | wall p50 (ms) | ratio vs ART |")
 lines.append("|---|---:|---:|")
 lines.append(f"| real Android 14 ART (`dalvikvm64` hello, reference emulator) | {ART_WALL_P50} | 1.00x |")
-lines.append(f"| ACOS `--corelib=real` (this host) | {report['real']['wall_ms']['p50']} | "
+lines.append(f"| Raydo `--corelib=real` (this host) | {report['real']['wall_ms']['p50']} | "
              f"{report['real']['wall_ms']['p50'] / ART_WALL_P50:.2f}x |")
-lines.append(f"| ACOS `--corelib=bootstrap` (this host) | {report['bootstrap']['wall_ms']['p50']} | "
+lines.append(f"| Raydo `--corelib=bootstrap` (this host) | {report['bootstrap']['wall_ms']['p50']} | "
              f"{report['bootstrap']['wall_ms']['p50'] / ART_WALL_P50:.2f}x |")
 lines.append("")
 lines.append("Notes: the ART number is a cold `dalvikvm64` hello on an x86_64 "
-             "KVM emulator with a pre-initialised boot image. ACOS has no boot "
+             "KVM emulator with a pre-initialised boot image. Raydo has no boot "
              "image and runs `<clinit>` from scratch, so the real-corelib "
              "number includes class loading and static initialisation that ART "
              "amortises into the image.")

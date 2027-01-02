@@ -3,7 +3,7 @@
 # run-emubench.sh -- drive the EMUBENCH stock-emulator baseline (N=1/2/4).
 #
 # Owner direction 2026-11-18: the stock Android emulator is a tracked baseline
-# for every ACOS release gate.  ADR-0015 is relaxed for this benchmark only:
+# for every Raydo release gate.  ADR-0015 is relaxed for this benchmark only:
 # N=1, 2 and 4 concurrent instances, <= 2048 MiB guest RAM each, only while host
 # usage stays under the 90 % ceiling (the harness checks MemAvailable before
 # every start and aborts the N if that start would cross 85 %), always shut down
@@ -47,7 +47,7 @@ init_run_id() {
         u="$(tr -dc 'a-f0-9' < /proc/sys/kernel/random/uuid 2>/dev/null | head -c 12 || true)"
     fi
     RUN_ID="emubench-${STAMP}-$$-${u:-${RANDOM:-0}}"
-    export ACOS_EMUBENCH_RUN_ID="$RUN_ID"
+    export RAYDO_EMUBENCH_RUN_ID="$RUN_ID"
 }
 
 scan_qemu_procs() {
@@ -121,7 +121,7 @@ for entry in sorted(proc_dir.iterdir(), key=lambda p: int(p.name) if p.name.isdi
                 env_map[k.decode("utf-8", "replace")] = v.decode("utf-8", "replace")
     except OSError:
         pass
-    proc_run_id = env_map.get("ACOS_EMUBENCH_RUN_ID") if env_readable else None
+    proc_run_id = env_map.get("RAYDO_EMUBENCH_RUN_ID") if env_readable else None
     has_our_run_id = bool(run_id and env_readable and proc_run_id == run_id)
     has_qemu_arg = any("qemu-system-x86_64" in a for a in args)
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """ARTGC: prove no artifact report dangles after retention.
 
-Every `acos verify` run directory under the given roots is opened and every
+Every `raydo verify` run directory under the given roots is opened and every
 JSON/JSONL document in it is scanned for artifact paths (`frames/<n>.png`,
 `tree/<n>.json`, `steps/NN-*.json`, `logs/logcat.txt`, `art-frames/...`). Each
 one must resolve inside the run directory, or the run is reported. It also

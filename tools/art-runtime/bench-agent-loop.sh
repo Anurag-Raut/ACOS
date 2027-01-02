@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# bench-agent-loop.sh -- W49: what an agent pays per decision through `acos serve`.
+# bench-agent-loop.sh -- W49: what an agent pays per decision through `raydo serve`.
 #
 # The daemon/MCP path an agent actually uses is driven over its real transport
 # (newline JSON on a Unix socket) with the fixed script from ADVISOR item 9:
@@ -19,9 +19,9 @@
 #     anything is not a fast loop).
 #
 # Release only. The binary is read from
-#   ${CARGO_TARGET_DIR:-.cache/w49-target}/release/acos
+#   ${CARGO_TARGET_DIR:-.cache/w49-target}/release/raydo
 # and the harness refuses a debug path. A missing binary is built with
-# `cargo build --release -p acos-cli` (inside the caller's guard).
+# `cargo build --release -p raydo-cli` (inside the caller's guard).
 #
 # Usage:
 #   tools/art-runtime/run-exclusive.sh --task W49 -- \
@@ -86,7 +86,7 @@ SCRATCH="$ROOT/.cache/bench-agent-loop/$UTC"
 rm -rf "$SCRATCH"; mkdir -p "$SCRATCH/screens" "$SCRATCH/runtime" "$SCRATCH/cache"
 SOCKET="$SCRATCH/serve.sock"
 SERVE_LOG="$SCRATCH/serve.log"
-BINARY="$TARGET_DIR/release/acos"
+BINARY="$TARGET_DIR/release/raydo"
 
 # --- 45-minute stamp (the task's hard output requirement) -------------------
 (
@@ -122,13 +122,13 @@ trap cleanup EXIT INT TERM
 
 # --- release binary ---------------------------------------------------------
 case "$BINARY" in
-    */release/acos) ;;
+    */release/raydo) ;;
     *) echo "bench-agent-loop: refusing non-release binary path $BINARY" >&2; exit 2 ;;
 esac
 if [ "$BUILD" -eq 1 ] || [ ! -x "$BINARY" ]; then
-    echo "bench-agent-loop: cargo build --release -p acos-cli (CARGO_TARGET_DIR=$TARGET_DIR)"
+    echo "bench-agent-loop: cargo build --release -p raydo-cli (CARGO_TARGET_DIR=$TARGET_DIR)"
     CARGO_TARGET_DIR="$TARGET_DIR" CARGO_PROFILE_DEV_DEBUG=0 \
-        cargo build --release -p acos-cli || exit 2
+        cargo build --release -p raydo-cli || exit 2
 fi
 [ -x "$BINARY" ] || { echo "bench-agent-loop: missing $BINARY" >&2; exit 2; }
 echo "bench-agent-loop: binary $BINARY sha256 $(sha256sum "$BINARY" | cut -d' ' -f1)"
@@ -159,8 +159,8 @@ PY
 done
 
 # --- daemon -----------------------------------------------------------------
-echo "bench-agent-loop: starting acos serve on $SOCKET"
-ACOS_RUNTIME_DIR="$SCRATCH/runtime" ACOS_CACHE_DIR="$SCRATCH/cache" \
+echo "bench-agent-loop: starting raydo serve on $SOCKET"
+RAYDO_RUNTIME_DIR="$SCRATCH/runtime" RAYDO_CACHE_DIR="$SCRATCH/cache" \
     "$BINARY" serve --socket "$SOCKET" --idle-timeout 600 --max-sessions 8 \
     >"$SCRATCH/serve.stdout" 2>"$SERVE_LOG" &
 SERVE_PID=$!
@@ -180,7 +180,7 @@ PY
 
 # --- drive the loop ---------------------------------------------------------
 echo "bench-agent-loop: loops=$LOOPS runs=$RUNS apps=$APPS -> $OUT"
-ACOS_BENCH_BINARY="$BINARY" python3 -I "$ROOT/tools/art-runtime/agent_loop.py" \
+RAYDO_BENCH_BINARY="$BINARY" python3 -I "$ROOT/tools/art-runtime/agent_loop.py" \
     --socket "$SOCKET" --out "$OUT" --markdown "$MARKDOWN" \
     --scratch "$SCRATCH" --apps "$APPS" --loops "$LOOPS" --runs "$RUNS" --settle "$SETTLE" \
     $([ "$STRICT" -eq 1 ] && echo --strict) \

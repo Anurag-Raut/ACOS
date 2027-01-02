@@ -8,7 +8,7 @@
 #   * am_start_*.txt        cold-start timings (ThisTime/TotalTime/WaitTime)
 #   * screenshot_*.png      screencap PNGs
 #   * ui_*.xml              uiautomator hierarchy dumps (texts/ids/bounds/classes)
-#   * logcat_*.txt          lifecycle/native log lines (AcosFixture/AcosJniFixture)
+#   * logcat_*.txt          lifecycle/native log lines (RaydoFixture/RaydoJniFixture)
 #   * meminfo_*.txt         dumpsys meminfo PSS breakdown
 #   * display.txt           dumpsys window display size/density
 #   * observed-texts.txt    key node texts extracted from the UI dumps
@@ -24,7 +24,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
 ADB="$SDK/platform-tools/adb"
-SERIAL="${ACOS_ORACLE_SERIAL:-emulator-5554}"
+SERIAL="${RAYDO_ORACLE_SERIAL:-emulator-5554}"
 REF_ROOT="$ROOT/fixtures/reference"
 APPS_DIR="$ROOT/fixtures/build/apps"
 FIDELITY="art-reference"
@@ -345,7 +345,7 @@ ref_hello_views() {
     "$ADB" -s "$SERIAL" install -r -g "$APPS_DIR/hello-views.apk" >"$out/install.txt" 2>&1
     grep -q Success "$out/install.txt" || die "hello-views install failed"
 
-    capture_common "$pkg" AcosFixture "$out"
+    capture_common "$pkg" RaydoFixture "$out"
 
     # --- interaction: type World + tap Greet ---
     tap_id "$out/ui_initial.xml" ":id/input"
@@ -369,7 +369,7 @@ ref_hello_views() {
     ui_state_json "$out/ui_after_click2.xml" "$out/ui_after_click2.json"
     assert_node_text "$out/ui_after_click2.xml" ":id/result" "Hello, World! clicks: 2"
     assert_node_text "$out/ui_initial.xml" ":id/result" "clicks: 0"
-    assert_node_text "$out/ui_initial.xml" ":id/title" "Hello ACOS"
+    assert_node_text "$out/ui_initial.xml" ":id/title" "Hello Raydo"
 
     # --- rotate to force recreate (onSaveInstanceState) ---
     CMDLOG+="\$ adb -s $SERIAL shell settings put system accelerometer_rotation 0"$'\n'
@@ -382,8 +382,8 @@ ref_hello_views() {
     ui_texts "$out/ui_after_recreate.xml" >"$out/observed-texts-after-recreate.txt"
     ui_state_json "$out/ui_after_recreate.xml" "$out/ui_after_recreate.json"
     assert_node_text "$out/ui_after_recreate.xml" ":id/result" "clicks: 2"
-    CMDLOG+="\$ adb -s $SERIAL shell logcat -d -v threadtime -s AcosFixture:I > logcat_recreate.txt"$'\n'
-    "$ADB" -s "$SERIAL" shell logcat -d -v threadtime -s AcosFixture:I >"$out/logcat_recreate.txt" 2>&1 || true
+    CMDLOG+="\$ adb -s $SERIAL shell logcat -d -v threadtime -s RaydoFixture:I > logcat_recreate.txt"$'\n'
+    "$ADB" -s "$SERIAL" shell logcat -d -v threadtime -s RaydoFixture:I >"$out/logcat_recreate.txt" 2>&1 || true
     CMDLOG+="\$ adb -s $SERIAL shell settings put system user_rotation 0"$'\n'
     "$ADB" -s "$SERIAL" shell settings put system user_rotation 0 >/dev/null 2>&1 || true
     sleep 2
@@ -394,12 +394,12 @@ ref_hello_views() {
     CMDLOG+="\$ adb -s $SERIAL shell input keyevent KEYCODE_BACK"$'\n'
     "$ADB" -s "$SERIAL" shell input keyevent KEYCODE_BACK >/dev/null 2>&1 || true
     sleep 2
-    CMDLOG+="\$ adb -s $SERIAL shell logcat -d -v threadtime -s AcosFixture:I > logcat_final.txt"$'\n'
-    "$ADB" -s "$SERIAL" shell logcat -d -v threadtime -s AcosFixture:I >"$out/logcat_final.txt" 2>&1 || true
-    grep -o 'AcosFixture.*' "$out/logcat_final.txt" >"$out/lifecycle-summary.txt" || true
+    CMDLOG+="\$ adb -s $SERIAL shell logcat -d -v threadtime -s RaydoFixture:I > logcat_final.txt"$'\n'
+    "$ADB" -s "$SERIAL" shell logcat -d -v threadtime -s RaydoFixture:I >"$out/logcat_final.txt" 2>&1 || true
+    grep -o 'RaydoFixture.*' "$out/logcat_final.txt" >"$out/lifecycle-summary.txt" || true
     "$PY" - "$out/lifecycle-summary.txt" <<'PYEOF' || die "hello-views lifecycle assertion failed"
 import sys
-lines = [l.split('AcosFixture: ')[-1].strip() for l in open(sys.argv[1]) if 'AcosFixture' in l]
+lines = [l.split('RaydoFixture: ')[-1].strip() for l in open(sys.argv[1]) if 'RaydoFixture' in l]
 if lines[:3] != ['onCreate', 'onStart', 'onResume']:
     sys.exit('cold-start order wrong: %r' % lines[:3])
 for ev in ['onPause', 'onStop', 'onSaveInstanceState clicks=2', 'onDestroy']:
@@ -429,8 +429,8 @@ ref_hello_jni() {
     "$ADB" -s "$SERIAL" install -r -g "$APPS_DIR/hello-jni.apk" >"$out/install.txt" 2>&1
     grep -q Success "$out/install.txt" || die "hello-jni install failed"
 
-    capture_common "$pkg" AcosJniFixture "$out"
-    grep -o 'AcosJniFixture.*' "$out/logcat_initial.txt" >"$out/logcat-summary.txt" || true
+    capture_common "$pkg" RaydoJniFixture "$out"
+    grep -o 'RaydoJniFixture.*' "$out/logcat_initial.txt" >"$out/logcat-summary.txt" || true
     for needle in \
         'stringFromJNI=Hello from native C' \
         'add(20,22)=42' \
@@ -457,7 +457,7 @@ ref_hello_jni() {
 # counter — Button + TextView state, rotation-safe via onSaveInstanceState
 # ---------------------------------------------------------------------------
 ref_counter() {
-    local pkg="dev.acos.fixtures.counter" tag="AcosCounter" out="$REF_ROOT/counter/$SUB"
+    local pkg="dev.acos.fixtures.counter" tag="RaydoCounter" out="$REF_ROOT/counter/$SUB"
     rm -rf "$out"; mkdir -p "$out"
     CMDLOG=""
     log "installing counter.apk"
@@ -513,7 +513,7 @@ ref_counter() {
     grep -o "$tag.*" "$out/logcat_final.txt" >"$out/lifecycle-summary.txt" || true
     "$PY" - "$out/lifecycle-summary.txt" <<'PYEOF' || die "counter lifecycle assertion failed"
 import sys
-lines = [l.split('AcosCounter: ')[-1].strip() for l in open(sys.argv[1]) if 'AcosCounter' in l]
+lines = [l.split('RaydoCounter: ')[-1].strip() for l in open(sys.argv[1]) if 'RaydoCounter' in l]
 if lines[:3] != ['onCreate', 'onStart', 'onResume']:
     sys.exit('cold-start order wrong: %r' % lines[:3])
 for ev in ['increment value=1', 'increment value=2', 'onSaveInstanceState count=2', 'restored count=2', 'reset value=0']:
@@ -532,7 +532,7 @@ PYEOF
 # todo-list — EditText + ListView add/remove + SharedPreferences persistence
 # ---------------------------------------------------------------------------
 ref_todo() {
-    local pkg="dev.acos.fixtures.todolist" tag="AcosTodo" out="$REF_ROOT/todo-list/$SUB"
+    local pkg="dev.acos.fixtures.todolist" tag="RaydoTodo" out="$REF_ROOT/todo-list/$SUB"
     rm -rf "$out"; mkdir -p "$out"
     CMDLOG=""
     log "installing todo-list.apk"
@@ -597,7 +597,7 @@ ref_todo() {
     grep -o "$tag.*" "$out/logcat_final.txt" >"$out/lifecycle-summary.txt" || true
     "$PY" - "$out/lifecycle-summary.txt" <<'PYEOF' || die "todo-list lifecycle assertion failed"
 import sys
-lines = [l.split('AcosTodo: ')[-1].strip() for l in open(sys.argv[1]) if 'AcosTodo' in l]
+lines = [l.split('RaydoTodo: ')[-1].strip() for l in open(sys.argv[1]) if 'RaydoTodo' in l]
 if lines[:3] != ['onCreate', 'onStart', 'onResume']:
     sys.exit('cold-start order wrong: %r' % lines[:3])
 for ev in ['add item=milk size=1', 'add item=bread size=2', 'remove item=milk size=1', 'saved count=1', 'loaded count=1']:
@@ -616,7 +616,7 @@ PYEOF
 # multi-activity — Intent extras, back stack, onSaveInstanceState
 # ---------------------------------------------------------------------------
 ref_multi() {
-    local pkg="dev.acos.fixtures.multiactivity" tag="AcosMulti" out="$REF_ROOT/multi-activity/$SUB"
+    local pkg="dev.acos.fixtures.multiactivity" tag="RaydoMulti" out="$REF_ROOT/multi-activity/$SUB"
     rm -rf "$out"; mkdir -p "$out"
     CMDLOG=""
     log "installing multi-activity.apk"
@@ -668,7 +668,7 @@ ref_multi() {
     grep -o "$tag.*" "$out/logcat_final.txt" >"$out/lifecycle-summary.txt" || true
     "$PY" - "$out/lifecycle-summary.txt" <<'PYEOF' || die "multi-activity lifecycle assertion failed"
 import sys
-lines = [l.split('AcosMulti: ')[-1].strip() for l in open(sys.argv[1]) if 'AcosMulti' in l]
+lines = [l.split('RaydoMulti: ')[-1].strip() for l in open(sys.argv[1]) if 'RaydoMulti' in l]
 for ev in ['Main.onCreate', 'Main.onStart', 'Main.onResume', 'Main.send message=Hello',
            'Second.onCreate', 'Second.onResume', 'Second.received=Hello', 'Second.finish',
            'Main.onSaveInstanceState message=Hello', 'Main.restored message=Hello']:
@@ -689,7 +689,7 @@ PYEOF
 # form-validation — EditText validation + Toast + AlertDialog
 # ---------------------------------------------------------------------------
 ref_form() {
-    local pkg="dev.acos.fixtures.formvalidation" tag="AcosForm" out="$REF_ROOT/form-validation/$SUB"
+    local pkg="dev.acos.fixtures.formvalidation" tag="RaydoForm" out="$REF_ROOT/form-validation/$SUB"
     rm -rf "$out"; mkdir -p "$out"
     CMDLOG=""
     log "installing form-validation.apk"
@@ -754,7 +754,7 @@ ref_form() {
     grep -o "$tag.*" "$out/logcat_final.txt" >"$out/lifecycle-summary.txt" || true
     "$PY" - "$out/lifecycle-summary.txt" <<'PYEOF' || die "form-validation lifecycle assertion failed"
 import sys
-lines = [l.split('AcosForm: ')[-1].strip() for l in open(sys.argv[1]) if 'AcosForm' in l]
+lines = [l.split('RaydoForm: ')[-1].strip() for l in open(sys.argv[1]) if 'RaydoForm' in l]
 if lines[:3] != ['onCreate', 'onStart', 'onResume']:
     sys.exit('cold-start order wrong: %r' % lines[:3])
 for ev in ['validation_failed reason=name message=Name is required',

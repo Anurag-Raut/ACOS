@@ -3,7 +3,7 @@
 # METRO1 — the React Native dev loop, end to end, on real ART.
 #
 # What this proves (and nothing more):
-#   1. a **debug** RN 0.81 app in an ACOS session fetches its JS bundle from a
+#   1. a **debug** RN 0.81 app in an Raydo session fetches its JS bundle from a
 #      Metro dev server running on the *host* (port 8081) and renders the text
 #      that bundle holds;
 #   2. a JS source change plus a **reload** (Metro's own `POST /reload`, the same
@@ -11,41 +11,41 @@
 #      websocket) makes the app render the new text — same guest process.
 #
 # The network path is the v0.4.0 `network` module (ADR-0030): the relay opens
-# host loopback port 8081 for this session, and `acos-netd`'s per-session
+# host loopback port 8081 for this session, and `raydo-netd`'s per-session
 # forwarder binds `127.0.0.1:8081` inside the session netns (the `adb reverse`
 # equivalent). The app asks for `localhost:8081` through RN's own
 # `debug_http_host` preference — set by the debug variant's `MainApplication`.
 #
 # Usage: tools/metro/metro1-dev-loop.sh <outdir>
 #
-# Everything it starts (Metro, `acos-netd`, the guest session) it also stops.
+# Everything it starts (Metro, `raydo-netd`, the guest session) it also stops.
 set -u
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 WT=$(cd "$HERE/../.." && pwd)
 OUT=${1:-$WT/results/handoff/METRO1/run}
-ACOS=${ACOS:-$WT/.cache/metro1-target/release/acos}
-NETD=${ACOS_NETD_BIN:-$WT/.cache/metro1-target/release/acos-netd}
-PASTA=${ACOS_NET_PASTA:-$WT/.cache/metro1/build/passt-src/pasta}
+Raydo=${Raydo:-$WT/.cache/metro1-target/release/raydo}
+NETD=${RAYDO_NETD_BIN:-$WT/.cache/metro1-target/release/raydo-netd}
+PASTA=${RAYDO_NET_PASTA:-$WT/.cache/metro1/build/passt-src/pasta}
 APP=${METRO_APP_DIR:-$WT/.cache/metro1/app2}
 APK=$WT/fixtures/build/apps/rn-debug.apk
 PORT=${METRO_PORT:-8081}
 PKG=dev.acos.fixtures.rnhello
 
 MAIN_ROOT="$(bash "$WT/tools/dev/main-root.sh")"
-export ACOS_FONT_DIR=${ACOS_FONT_DIR:-$MAIN_ROOT/.cache/boot/android-34/fonts}
-export ACOS_NET_PASTA=$PASTA
-export ACOS_NETD_STATE=${ACOS_NETD_STATE:-$WT/.cache/metro1/netd-state}
-export ACOS_RUNTIME_DIR=${ACOS_RUNTIME_DIR:-$WT/.cache/metro1/rt}
-export ACOS_SESSION_SOCKET=${ACOS_SESSION_SOCKET:-$ACOS_RUNTIME_DIR/session.sock}
-export ACOS_VIEW_TEST_DIR=${ACOS_VIEW_TEST_DIR:-$WT/.cache/lv}
-export ACOS_ART_BIN=${ACOS_ART_BIN:-$WT/.cache/metro1-target/release/acos-art}
+export RAYDO_FONT_DIR=${RAYDO_FONT_DIR:-$MAIN_ROOT/.cache/boot/android-34/fonts}
+export RAYDO_NET_PASTA=$PASTA
+export RAYDO_NETD_STATE=${RAYDO_NETD_STATE:-$WT/.cache/metro1/netd-state}
+export RAYDO_RUNTIME_DIR=${RAYDO_RUNTIME_DIR:-$WT/.cache/metro1/rt}
+export RAYDO_SESSION_SOCKET=${RAYDO_SESSION_SOCKET:-$RAYDO_RUNTIME_DIR/session.sock}
+export RAYDO_VIEW_TEST_DIR=${RAYDO_VIEW_TEST_DIR:-$WT/.cache/lv}
+export RAYDO_ART_BIN=${RAYDO_ART_BIN:-$WT/.cache/metro1-target/release/raydo-art}
 
-mkdir -p "$OUT" "$ACOS_NETD_STATE"
+mkdir -p "$OUT" "$RAYDO_NETD_STATE"
 # The daemon refuses a runtime dir that group/other can reach (it holds the
 # session socket).
-mkdir -p "$ACOS_RUNTIME_DIR"
-chmod 700 "$ACOS_RUNTIME_DIR"
+mkdir -p "$RAYDO_RUNTIME_DIR"
+chmod 700 "$RAYDO_RUNTIME_DIR"
 LOG=$OUT/metro1.log
 : >"$LOG"
 
@@ -55,7 +55,7 @@ METRO_PID=""
 SESSION=""
 
 cleanup() {
-    [ -n "$SESSION" ] && env -u ACOS_HOME "$ACOS" session destroy --session "$SESSION" --json \
+    [ -n "$SESSION" ] && env -u RAYDO_HOME "$Raydo" session destroy --session "$SESSION" --json \
         >"$OUT/session-destroy.json" 2>&1
     "$NETD" shutdown >"$OUT/netd-shutdown.log" 2>&1
     if [ -n "$METRO_PID" ]; then
@@ -66,8 +66,8 @@ cleanup() {
 trap cleanup EXIT
 
 # --- preconditions ---------------------------------------------------------
-[ -x "$ACOS" ] || { note "FAIL missing acos binary: $ACOS"; exit 2; }
-[ -x "$NETD" ] || { note "FAIL missing acos-netd binary: $NETD"; exit 2; }
+[ -x "$Raydo" ] || { note "FAIL missing raydo binary: $Raydo"; exit 2; }
+[ -x "$NETD" ] || { note "FAIL missing raydo-netd binary: $NETD"; exit 2; }
 [ -x "$PASTA" ] || { note "FAIL missing pinned pasta: $PASTA (see results/handoff/NET3.md)"; exit 2; }
 [ -f "$APK" ] || { note "FAIL missing debug APK: $APK (tools/build/build-rn-hello.sh debug)"; exit 2; }
 [ -d "$APP" ] || { note "FAIL missing Metro project: $APP"; exit 2; }
@@ -99,9 +99,9 @@ curl -s -m 120 -o "$OUT/bundle-host-probe.js" \
 
 # --- 2. the relay, with the host port opened BEFORE the guest exists ------
 # A debug RN app fetches its bundle during Application startup, so the opt-in
-# cannot come after the launch: `acos-netd hostport add PORT` with no session is
+# cannot come after the launch: `raydo-netd hostport add PORT` with no session is
 # the relay-level opt-in, and the supervisor applies it to every session it
-# attaches (crates/acos-netd/src/supervisor.rs, apply_relay_host_ports).
+# attaches (crates/raydo-netd/src/supervisor.rs, apply_relay_host_ports).
 "$NETD" up >"$OUT/netd-up.log" 2>&1
 rc=$?
 note "netd_up rc=$rc pasta=$(grep -o '"pasta_version": *"[^"]*"' "$OUT/netd-up.log" | head -1)"
@@ -117,7 +117,7 @@ else
 fi
 
 # --- 3. launch the debug app (network:real) -------------------------------
-env -u ACOS_HOME "$ACOS" launch --engine art "$APK" --service network:real \
+env -u RAYDO_HOME "$Raydo" launch --engine art "$APK" --service network:real \
     --keep --label metro1 --json >"$OUT/launch.json" 2>"$OUT/launch.err"
 rc=$?
 note "launch rc=$rc stage=$(python3 - "$OUT/launch.json" <<'PY'
@@ -131,7 +131,7 @@ print(r.get("stage") or d.get("status"))
 PY
 )"
 
-env -u ACOS_HOME "$ACOS" session list --json >"$OUT/sessions.json" 2>&1
+env -u RAYDO_HOME "$Raydo" session list --json >"$OUT/sessions.json" 2>&1
 SESSION=$(python3 - "$OUT/sessions.json" <<'PY'
 import json,sys
 try:
@@ -149,7 +149,7 @@ note "session=$SESSION"
 # --- 4. wait for the bundle text, twice, with a real edit in between ------
 # `observe_text` prints the visible text of one observation, or nothing.
 observe_text() {
-    env -u ACOS_HOME "$ACOS" session observe --session "$SESSION" --text --json 2>>"$OUT/observe.err" \
+    env -u RAYDO_HOME "$Raydo" session observe --session "$SESSION" --text --json 2>>"$OUT/observe.err" \
         >"$OUT/observe-$1.json"
 }
 
@@ -169,9 +169,9 @@ wait_for_text() {
     return 1
 }
 
-if ! wait_for_text "Hello ACOS" before 90; then
+if ! wait_for_text "Hello Raydo" before 90; then
     note "--- guest log tail ---"
-    env -u ACOS_HOME "$ACOS" session logs --session "$SESSION" --json >"$OUT/logs-before.json" 2>&1
+    env -u RAYDO_HOME "$Raydo" session logs --session "$SESSION" --json >"$OUT/logs-before.json" 2>&1
     python3 - "$OUT/logs-before.json" <<'PY' | tail -40 | tee -a "$LOG"
 import json,sys
 try: d=json.load(open(sys.argv[1]))
@@ -192,8 +192,8 @@ python3 - "$APP/${METRO_EDIT_FILE:-index.js}" <<'PY'
 import sys
 p=sys.argv[1]
 s=open(p).read()
-assert "Hello ACOS" in s, "index.js changed under us; nothing to edit"
-open(p,"w").write(s.replace("Hello ACOS", "Hello Metro (reloaded)"))
+assert "Hello Raydo" in s, "index.js changed under us; nothing to edit"
+open(p,"w").write(s.replace("Hello Raydo", "Hello Metro (reloaded)"))
 print("edited", p)
 PY
 cp "$APP/${METRO_EDIT_FILE:-index.js}" "$OUT/edited.js.after"
@@ -230,7 +230,7 @@ if ! wait_for_text "Hello Metro" after 90; then
         note "host_bundle_after_edit served=OLD_TEXT (Metro did not rebuild)"
     fi
     note "metro_bundle_requests=$(grep -c 'BUNDLE  ./index.js' "$OUT/metro.log") packager_connects=$(grep -c 'Connection established' "$OUT/metro.log") packager_closes=$(grep -c 'Connection closed' "$OUT/metro.log")"
-    env -u ACOS_HOME "$ACOS" session logs --session "$SESSION" --json >"$OUT/logs-reload.json" 2>&1
+    env -u RAYDO_HOME "$Raydo" session logs --session "$SESSION" --json >"$OUT/logs-reload.json" 2>&1
     python3 - "$OUT/logs-reload.json" <<'PY' | grep -iE "react|metro|bundle|dev|reload|error|exception" | tail -30 | tee -a "$LOG"
 import json,sys
 try: d=json.load(open(sys.argv[1]))
@@ -244,9 +244,9 @@ PY
 fi
 
 # --- 5. evidence -----------------------------------------------------------
-env -u ACOS_HOME "$ACOS" session logs --session "$SESSION" --json >"$OUT/logs-after.json" 2>&1
-env -u ACOS_HOME "$ACOS" session observe --session "$SESSION" --tree --json >"$OUT/tree-after.json" 2>&1
-env -u ACOS_HOME "$ACOS" session observe --session "$SESSION" --screenshot "$OUT/frame-after.png" --json \
+env -u RAYDO_HOME "$Raydo" session logs --session "$SESSION" --json >"$OUT/logs-after.json" 2>&1
+env -u RAYDO_HOME "$Raydo" session observe --session "$SESSION" --tree --json >"$OUT/tree-after.json" 2>&1
+env -u RAYDO_HOME "$Raydo" session observe --session "$SESSION" --screenshot "$OUT/frame-after.png" --json \
     >"$OUT/frame-after.json" 2>&1
 "$NETD" status >"$OUT/netd-status.json" 2>&1
 grep -o '"host_ports":\[[^]]*\]' "$OUT/netd-status.json" | head -1 | tee -a "$LOG"

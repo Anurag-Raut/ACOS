@@ -12,10 +12,10 @@
 # The Flutter SDK location is supplied via the environment (never committed):
 #
 #   FLUTTER_SDK=/path/to/flutter tools/build/build-flutter-app.sh \
-#       fixtures/apps/flutter-counter fixtures/build/apps/acos-counter.apk
+#       fixtures/apps/flutter-counter fixtures/build/apps/raydo-counter.apk
 #
 # Optional:
-#   ACOS_ANDROIDX_JAR   path to a prebuilt AndroidX closure (defaults to
+#   RAYDO_ANDROIDX_JAR   path to a prebuilt AndroidX closure (defaults to
 #                       .cache/flutter-1/androidx.jar; generated on demand by
 #                       tools/build/flutter_androidx.py)
 #   ANDROID_HOME        Android SDK root (default $HOME/Android/Sdk)
@@ -26,7 +26,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
 APP_DIR="${1:-$ROOT/fixtures/apps/flutter-counter}"
-OUT="${2:-$ROOT/fixtures/build/apps/acos-counter.apk}"
+OUT="${2:-$ROOT/fixtures/build/apps/raydo-counter.apk}"
 APP_ABI="${APP_ABI:-x86_64}"
 
 die() { echo "build-flutter-app: error: $*" >&2; exit 1; }
@@ -127,7 +127,7 @@ if [ -f "$MATERIAL_FONTS/MaterialIcons-Regular.otf" ] && \
 fi
 
 # --- 6. AndroidX closure -----------------------------------------------------
-ANDROIDX="${ACOS_ANDROIDX_JAR:-$ROOT/.cache/flutter-1/androidx.jar}"
+ANDROIDX="${RAYDO_ANDROIDX_JAR:-$ROOT/.cache/flutter-1/androidx.jar}"
 if [ ! -f "$ANDROIDX" ]; then
     log "generating AndroidX closure"
     python3 "$ROOT/tools/build/flutter_androidx.py" "$ANDROIDX" \

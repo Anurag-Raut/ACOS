@@ -29,7 +29,7 @@ def check(name, cond, detail=""):
         print(f"FAIL {name}" + (f": {detail}" if detail else ""))
 
 
-def acos_tree(nodes):
+def raydo_tree(nodes):
     return {"nodes": nodes}
 
 
@@ -81,7 +81,7 @@ check("a 10 dp move is reported as bounds_changed",
       len(diffs) == 1 and diffs[0]["kind"] == "bounds_changed", diffs)
 
 # --- 2. keys and matching --------------------------------------------------
-nodes = pn.acos_nodes(acos_tree([
+nodes = pn.raydo_nodes(raydo_tree([
     node(cls="com.android.internal.policy.DecorView", bounds=(0, 0, 1080, 2400),
          children=[
              node("android:id/content", bounds=(0, 248, 1080, 2400), children=[
@@ -93,14 +93,14 @@ nodes = pn.acos_nodes(acos_tree([
              ]),
          ]),
 ]))
-check("ACOS tree parsing keeps the real resource ids",
+check("Raydo tree parsing keeps the real resource ids",
       [n["id"] for n in nodes if n["id"]] == ["android:id/content", "x:id/count"],
       [n["id"] for n in nodes])
-check("ACOS internal node handles are never used as resource ids",
+check("Raydo internal node handles are never used as resource ids",
       all(not n["id"].startswith("n_") for n in nodes),
       [n["id"] for n in nodes])
 
-# A phone that exposes the same views without the ACOS-only framework node.
+# A phone that exposes the same views without the Raydo-only framework node.
 phone_nodes = pn.annotate_tree([
     pn.make_node(class_name="android.widget.FrameLayout", bounds=[0, 0, 1080, 2400],
                  depth=0),
@@ -111,9 +111,9 @@ phone_nodes = pn.annotate_tree([
     pn.make_node(resource_id="x:id/count", class_name="android.widget.TextView",
                  text="0", bounds=[40, 288, 61, 334], depth=3),
 ])
-acos_nodes = pn.annotate_tree([pn.with_dp(dict(n), 420) for n in nodes])
+raydo_nodes = pn.annotate_tree([pn.with_dp(dict(n), 420) for n in nodes])
 phone_nodes = [pn.with_dp(dict(n), 400) for n in phone_nodes]
-matched, missing, extra, stats = pn.match_nodes(acos_nodes, phone_nodes)
+matched, missing, extra, stats = pn.match_nodes(raydo_nodes, phone_nodes)
 check("containers pair by tree position even with an absent framework node",
       len(matched) == 4, stats)
 
@@ -138,17 +138,17 @@ check("enabled/checked/focused/visible are compared",
       kinds == ["state_changed", "visibility_changed"], kinds)
 
 # --- 5. allowlist scoping --------------------------------------------------
-entry = {"id": "scope", "match": {"kind": "extra_in_acos",
+entry = {"id": "scope", "match": {"kind": "extra_in_raydo",
                                  "node": "id:android:id/action_bar",
                                  "phone_source": "recorded-*"},
          "reason": "test"}
-diff = {"kind": "extra_in_acos", "key": "id:android:id/action_bar"}
+diff = {"kind": "extra_in_raydo", "key": "id:android:id/action_bar"}
 check("allowlist entry matches its phone source",
       pn.allowlist_match(entry, diff, "counter", "recorded-snapshot"))
 check("allowlist entry does not leak into a live run",
       not pn.allowlist_match(entry, diff, "counter", "live"))
 check("allowlist entry does not leak into another node",
-      not pn.allowlist_match(entry, {"kind": "extra_in_acos",
+      not pn.allowlist_match(entry, {"kind": "extra_in_raydo",
                                      "key": "id:android:id/action_mode_bar"},
                              "counter", "recorded-snapshot"))
 
@@ -177,8 +177,8 @@ edge = pn.diff_pair(a, p, "id", decor_shift=shift,
 check("an edge-to-edge window height is its own explanation",
       len(edge) == 1 and edge[0].get("explained_by") == "edge_to_edge", edge)
 
-# --- 7. ACOS's own tree consistency (the rotation bug) --------------------
-rotation = pn.acos_nodes({"nodes": [
+# --- 7. Raydo's own tree consistency (the rotation bug) --------------------
+rotation = pn.raydo_nodes({"nodes": [
     {"id": "n0_", "resource_id": "", "class": "com.android.internal.policy.DecorView",
      "text": "", "content_desc": "", "bounds": [0, 0, 2400, 1080],
      "visible_bounds": [0, 0, 1080, 1080], "visible": True, "children": []},
@@ -188,7 +188,7 @@ display = pn.tree_display({"nodes": [{"bounds": [0, 0, 2400, 1080]}],
                                         "bounds": [0, 0, 2400, 1080]}]})
 bad = pn.tree_inconsistencies(rotation, display)
 check("visible_bounds clipped to a stale display is reported",
-      len(bad) == 1 and bad[0]["kind"] == "acos_tree_inconsistent", bad)
+      len(bad) == 1 and bad[0]["kind"] == "raydo_tree_inconsistent", bad)
 ok = pn.tree_inconsistencies([pn.make_node(bounds=[0, 0, 2400, 1080])], display)
 check("a consistent visible_bounds is not reported", ok == [])
 
@@ -238,7 +238,7 @@ import diff_trees  # noqa: E402
 
 art = os.path.join(REPO, ".cache/parity1/runs/counter")
 if os.path.exists(os.path.join(art, "verdict.json")):
-    side = diff_trees.AcosSide(art)
+    side = diff_trees.RaydoSide(art)
     seq, tree, source = side.tree_for_step(0)  # launch: no bound frame
     check("a step without a bound frame borrows the next tree of its epoch",
           seq is not None and source == "next_step", (seq, source))
@@ -286,7 +286,7 @@ with tempfile.TemporaryDirectory() as tmp:
           [u["step"] for u in legacy.unverified_failures()] == [1],
           legacy.unverified_failures())
 
-    acos_nodes = [
+    raydo_nodes = [
         pn.make_node(resource_id="", class_name="android.widget.EditText",
                      text="Paste your token", desc="Personal access token",
                      bounds=[0, 0, 100, 40]),
@@ -297,19 +297,19 @@ with tempfile.TemporaryDirectory() as tmp:
                                                   "Personal access token"],
            "target": None, "node_count": 2}
     res = diff_trees.compare_observations(
-        acos_nodes, obs, 420, 400, 1.5, "t", {"entries": []},
+        raydo_nodes, obs, 420, 400, 1.5, "t", {"entries": []},
         attributes_verified=False)
     kinds = sorted({d["kind"] for d in res["differences"]})
-    check("unverified capture: placement is reported as unverified, not as an ACOS bug",
+    check("unverified capture: placement is reported as unverified, not as an Raydo bug",
           "attribute_placement_unverified" in kinds
           and "accessibility_name_attribute" not in kinds
           and "text_vs_desc" not in kinds, kinds)
     obs_nolabel = dict(obs, visible_descs=["Paste your token", "Save"])
     res_u = diff_trees.compare_observations(
-        acos_nodes, obs_nolabel, 420, 400, 1.5, "t", {"entries": []},
+        raydo_nodes, obs_nolabel, 420, 400, 1.5, "t", {"entries": []},
         attributes_verified=False)
     res_v = diff_trees.compare_observations(
-        acos_nodes, obs_nolabel, 420, 400, 1.5, "t", {"entries": []},
+        raydo_nodes, obs_nolabel, 420, 400, 1.5, "t", {"entries": []},
         attributes_verified=True)
     only_u = {d["kind"] for d in res_u["differences"]
               if d.get("key") == "label:Personal access token"}
@@ -317,10 +317,10 @@ with tempfile.TemporaryDirectory() as tmp:
               if d.get("key") == "label:Personal access token"}
     check("unverified capture: a content-desc absent from the capture is unverified",
           only_u == {"attribute_placement_unverified"}, only_u)
-    check("verified capture: the same absent content-desc is label_only_in_acos",
-          only_v == {"label_only_in_acos"}, only_v)
+    check("verified capture: the same absent content-desc is label_only_in_raydo",
+          only_v == {"label_only_in_raydo"}, only_v)
     res = diff_trees.compare_observations(
-        acos_nodes, obs, 420, 400, 1.5, "t", {"entries": []},
+        raydo_nodes, obs, 420, 400, 1.5, "t", {"entries": []},
         attributes_verified=True)
     kinds = sorted({d["kind"] for d in res["differences"]})
     check("verified capture: the same placement difference is still a finding",
@@ -336,7 +336,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 "enabled": True, "visible": True, "bounds_px": [0, 0, 100, 40]}
     for verified in (False, True):
         res = diff_trees.compare_observations(
-            acos_nodes, obs_t, 420, 400, 1.5, "t", {"entries": []},
+            raydo_nodes, obs_t, 420, 400, 1.5, "t", {"entries": []},
             target_a=resolved, attributes_verified=verified)
         tkinds = {d["kind"] for d in res["differences"]}
         if verified:

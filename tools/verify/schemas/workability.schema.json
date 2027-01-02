@@ -1,11 +1,11 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "ACOS workability regression report",
+  "title": "Raydo workability regression report",
   "type": "object",
   "required": ["schema", "provenance", "summary", "items"],
   "additionalProperties": true,
   "properties": {
-    "schema": {"const": "acos.workability.v1"},
+    "schema": {"const": "raydo.workability.v1"},
     "provenance": {
       "type": "object",
       "minProperties": 1,

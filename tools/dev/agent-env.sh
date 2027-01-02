@@ -14,10 +14,10 @@
 #
 # What it sets, and why:
 #
-#   * the ART/fixture test env the briefs require -- ACOS_FONT_DIR, the
+#   * the ART/fixture test env the briefs require -- RAYDO_FONT_DIR, the
 #     .cache/{boot/android-34,art} symlinks into the shared caches and
-#     ACOS_VIEW_TEST_DIR (unix socket paths must fit SUN_LEN). It never sets
-#     ACOS_BOOT_DIR or XDG_RUNTIME_DIR, and it does not touch ACOS_HOME.
+#     RAYDO_VIEW_TEST_DIR (unix socket paths must fit SUN_LEN). It never sets
+#     RAYDO_BOOT_DIR or XDG_RUNTIME_DIR, and it does not touch RAYDO_HOME.
 #   * the small-target build flags: CARGO_PROFILE_{DEV,TEST}_DEBUG=0 and
 #     CARGO_INCREMENTAL=0 (a debug build is several GB otherwise; incremental
 #     output cannot be cached, see below).
@@ -33,32 +33,32 @@
 # Idempotent and safe to source from a script (`set -u` friendly).
 
 # --- the worktree this script lives in -------------------------------------
-ACOS_WT="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../.." && pwd)"
-export ACOS_WT
+RAYDO_WT="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../.." && pwd)"
+export RAYDO_WT
 
 # --- commit hooks: no private data or secrets leave this checkout ----------
 # Installed in the shared git folder, so worktrees on older branches run them too.
-_acos_hooks="$(git -C "$ACOS_WT" rev-parse --path-format=absolute --git-common-dir)/acos-hooks"
-mkdir -p "$_acos_hooks"
-cp "$ACOS_WT"/.githooks/* "$ACOS_WT/tools/verify/check-private.py" "$_acos_hooks/"
-git -C "$ACOS_WT" config core.hooksPath "$_acos_hooks"
-unset _acos_hooks
+_raydo_hooks="$(git -C "$RAYDO_WT" rev-parse --path-format=absolute --git-common-dir)/raydo-hooks"
+mkdir -p "$_raydo_hooks"
+cp "$RAYDO_WT"/.githooks/* "$RAYDO_WT/tools/verify/check-private.py" "$_raydo_hooks/"
+git -C "$RAYDO_WT" config core.hooksPath "$_raydo_hooks"
+unset _raydo_hooks
 
 # --- ART / fixture test env ---------------------------------
-_acos_main="$(bash "$ACOS_WT/tools/dev/main-root.sh")"
-export ACOS_FONT_DIR="$_acos_main/.cache/boot/android-34/fonts"
-export ACOS_VIEW_TEST_DIR="$ACOS_WT/.cache/lv"
-mkdir -p "$ACOS_WT/.cache/lv"
+_raydo_main="$(bash "$RAYDO_WT/tools/dev/main-root.sh")"
+export RAYDO_FONT_DIR="$_raydo_main/.cache/boot/android-34/fonts"
+export RAYDO_VIEW_TEST_DIR="$RAYDO_WT/.cache/lv"
+mkdir -p "$RAYDO_WT/.cache/lv"
 
 # The shared prerequisites (boot, art, qemu-user, bionic-arm64, flutter-1,
 # corpus) are linked from the main checkout, and the arm64 seccomp guard is built
 # once per worktree, by tools/dev/link-worktree-prereqs.sh (HYG4). Idempotent.
-bash "$ACOS_WT/tools/dev/link-worktree-prereqs.sh" || \
-    echo "acos-env: link-worktree-prereqs reported a missing prerequisite (see above)" >&2
+bash "$RAYDO_WT/tools/dev/link-worktree-prereqs.sh" || \
+    echo "raydo-env: link-worktree-prereqs reported a missing prerequisite (see above)" >&2
 
 # With the private reference app present, its tests are required, not optional.
-if [ -e "$ACOS_WT/.cache/refapp" ]; then
-    export ACOS_REFAPP_DIR="$ACOS_WT/.cache/refapp"
+if [ -e "$RAYDO_WT/.cache/refapp" ]; then
+    export RAYDO_REFAPP_DIR="$RAYDO_WT/.cache/refapp"
 fi
 
 # --- small target dirs ------------------------------------------------------
@@ -73,21 +73,21 @@ export CARGO_INCREMENTAL=0
 # The wrapper is installed by tools/sccache/build.sh (user-local, no sudo):
 #   ~/.cargo/bin/sccache -- stock sccache v0.19.0 plus one patch, see
 #   tools/sccache/README.md.
-_acos_sccache="${ACOS_SCCACHE:-}"
-if [ -z "$_acos_sccache" ]; then
+_raydo_sccache="${RAYDO_SCCACHE:-}"
+if [ -z "$_raydo_sccache" ]; then
     if command -v sccache >/dev/null 2>&1; then
-        _acos_sccache="$(command -v sccache)"
+        _raydo_sccache="$(command -v sccache)"
     elif [ -x "$HOME/.cargo/bin/sccache" ]; then
-        _acos_sccache="$HOME/.cargo/bin/sccache"
+        _raydo_sccache="$HOME/.cargo/bin/sccache"
     fi
 fi
-if [ -n "$_acos_sccache" ]; then
+if [ -n "$_raydo_sccache" ]; then
     # so `sccache --show-stats` / `--zero-stats` work in an agent shell
     case ":$PATH:" in
-        *":$(dirname "$_acos_sccache"):"*) ;;
-        *) export PATH="$(dirname "$_acos_sccache"):$PATH" ;;
+        *":$(dirname "$_raydo_sccache"):"*) ;;
+        *) export PATH="$(dirname "$_raydo_sccache"):$PATH" ;;
     esac
-    export RUSTC_WRAPPER="$_acos_sccache"
+    export RUSTC_WRAPPER="$_raydo_sccache"
     # One cache for the whole host. 40 GiB is ~2x a full workspace build and is
     # evicted LRU by sccache itself.
     export SCCACHE_DIR="${SCCACHE_DIR:-$HOME/.cache/sccache}"
@@ -98,21 +98,21 @@ if [ -n "$_acos_sccache" ]; then
     # file is the only place that sets it).
     # (the three layouts worktrees are actually checked out in: the t3 tree, the
     # main checkout, and the older `Projects/acos/.cache/wt-*` worktrees)
-    export SCCACHE_BASEDIRS="${SCCACHE_BASEDIRS:-$HOME/.t3/worktrees/acos:$_acos_main/.cache:$_acos_main}"
+    export SCCACHE_BASEDIRS="${SCCACHE_BASEDIRS:-$HOME/.t3/worktrees/raydo:$_raydo_main/.cache:$_raydo_main}"
     # The daemon keeps the configuration it was started with: after changing any
     # SCCACHE_* value below, run `sccache --stop-server` once so the next build
     # starts a server with the new settings (otherwise the old basedirs keep
     # being used and cross-worktree hits silently stop).
     # Keep the server up between builds (default is 10 min); it is a few MB.
     export SCCACHE_IDLE_TIMEOUT="${SCCACHE_IDLE_TIMEOUT:-1800}"
-    ACOS_SCCACHE_STATUS="sccache=$_acos_sccache cache=$SCCACHE_DIR ($SCCACHE_CACHE_SIZE)"
+    RAYDO_SCCACHE_STATUS="sccache=$_raydo_sccache cache=$SCCACHE_DIR ($SCCACHE_CACHE_SIZE)"
 else
     unset RUSTC_WRAPPER
-    ACOS_SCCACHE_STATUS="sccache NOT installed: builds work but are uncached (run tools/sccache/build.sh)"
+    RAYDO_SCCACHE_STATUS="sccache NOT installed: builds work but are uncached (run tools/sccache/build.sh)"
 fi
-unset _acos_sccache _acos_main
+unset _raydo_sccache _raydo_main
 
-if [ "${ACOS_ENV_QUIET:-0}" != 1 ]; then
-    printf 'acos-env: %s\n  font=%s view-test-dir=%s debug=0 incremental=0\n  %s\n' \
-        "$ACOS_WT" "$ACOS_FONT_DIR" "$ACOS_VIEW_TEST_DIR" "$ACOS_SCCACHE_STATUS"
+if [ "${RAYDO_ENV_QUIET:-0}" != 1 ]; then
+    printf 'raydo-env: %s\n  font=%s view-test-dir=%s debug=0 incremental=0\n  %s\n' \
+        "$RAYDO_WT" "$RAYDO_FONT_DIR" "$RAYDO_VIEW_TEST_DIR" "$RAYDO_SCCACHE_STATUS"
 fi

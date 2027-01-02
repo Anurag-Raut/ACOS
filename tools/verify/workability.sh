@@ -25,21 +25,21 @@ if [ "$BYPASS" -eq 1 ]; then
     exec "${PY[@]}"
 fi
 
-ACOS_ENV_QUIET=1 . "$ROOT/tools/dev/agent-env.sh"
+RAYDO_ENV_QUIET=1 . "$ROOT/tools/dev/agent-env.sh"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/.cache/target}"
 
-export ACOS_GUARDED=1
+export RAYDO_GUARDED=1
 case "$TIER" in
     0)
-        export ACOS_WORKABILITY_BUDGET_S="${ACOS_WORKABILITY_BUDGET_S:-570}"
+        export RAYDO_WORKABILITY_BUDGET_S="${RAYDO_WORKABILITY_BUDGET_S:-570}"
         exec bash "$ROOT/tools/guard/guarded.sh" --mem 6G --time 600 -- "${PY[@]}"
         ;;
     1)
-        export ACOS_WORKABILITY_BUDGET_S="${ACOS_WORKABILITY_BUDGET_S:-870}"
+        export RAYDO_WORKABILITY_BUDGET_S="${RAYDO_WORKABILITY_BUDGET_S:-870}"
         exec bash "$ROOT/tools/guard/guarded.sh" --mem 8G --time 900 -- "${PY[@]}"
         ;;
     2)
-        export ACOS_WORKABILITY_BUDGET_S="${ACOS_WORKABILITY_BUDGET_S:-3570}"
+        export RAYDO_WORKABILITY_BUDGET_S="${RAYDO_WORKABILITY_BUDGET_S:-3570}"
         exec bash "$ROOT/tools/guard/guarded.sh" --mem 16G --time 3600 -- "${PY[@]}"
         ;;
     *)

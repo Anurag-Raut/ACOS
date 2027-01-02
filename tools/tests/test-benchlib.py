@@ -160,8 +160,8 @@ def _stable(x, n=25):
 
 def test_verdict_pass_clear_win():
     legacy = bl.stats(_stable(100.0))
-    acos = bl.stats(_stable(70.0))
-    v = bl.verdict(acos, legacy, metric_type="PSS", state="warm")
+    raydo = bl.stats(_stable(70.0))
+    v = bl.verdict(raydo, legacy, metric_type="PSS", state="warm")
     eq("clear win verdict", v["verdict"], "PASS")
     check("clear win is a pass", v["pass"])
     check("clear win ratio ~0.7", abs(v["ratio"] - 0.7) < 0.02, repr(v["ratio"]))
@@ -169,8 +169,8 @@ def test_verdict_pass_clear_win():
 
 def test_verdict_tie_is_not_pass():
     legacy = bl.stats(_stable(100.0))
-    acos = bl.stats(_stable(100.5))
-    v = bl.verdict(acos, legacy, metric_type="PSS", state="warm")
+    raydo = bl.stats(_stable(100.5))
+    v = bl.verdict(raydo, legacy, metric_type="PSS", state="warm")
     eq("tie verdict", v["verdict"], "TIE")
     check("tie is NOT a pass", not v["pass"])
     eq("tie threshold recorded", v["threshold"] is not None, True)
@@ -178,8 +178,8 @@ def test_verdict_tie_is_not_pass():
 
 def test_verdict_loss_is_fail():
     legacy = bl.stats(_stable(100.0))
-    acos = bl.stats(_stable(140.0))
-    v = bl.verdict(acos, legacy, metric_type="PSS", state="warm")
+    raydo = bl.stats(_stable(140.0))
+    v = bl.verdict(raydo, legacy, metric_type="PSS", state="warm")
     eq("loss verdict", v["verdict"], "FAIL")
     check("loss is not a pass", not v["pass"])
 
@@ -187,7 +187,7 @@ def test_verdict_loss_is_fail():
 def test_verdict_missing_is_not_measured():
     legacy = bl.stats(_stable(100.0))
     v = bl.verdict([], legacy, metric_type="PSS", state="warm")
-    eq("missing acos verdict", v["verdict"], "NOT_MEASURED")
+    eq("missing raydo verdict", v["verdict"], "NOT_MEASURED")
     check("missing is not a pass", not v["pass"])
     v2 = bl.verdict(legacy, None, metric_type="PSS", state="warm")
     eq("missing legacy verdict", v2["verdict"], "NOT_MEASURED")
@@ -195,20 +195,20 @@ def test_verdict_missing_is_not_measured():
 
 def test_verdict_type_mismatch_not_comparable():
     legacy = bl.stats(_stable(100.0))
-    acos = bl.stats(_stable(50.0))
-    v = bl.verdict(acos, legacy, metric_type="CGROUP_MEMORY_CURRENT",
+    raydo = bl.stats(_stable(50.0))
+    v = bl.verdict(raydo, legacy, metric_type="CGROUP_MEMORY_CURRENT",
                    legacy_type="CGROUP_ANON_SHMEM", state="warm")
     eq("type mismatch verdict", v["verdict"], "NOT_COMPARABLE")
     check("type mismatch is not a pass", not v["pass"])
-    v2 = bl.verdict(acos, legacy, metric_type="PSS", state="cold-process",
+    v2 = bl.verdict(raydo, legacy, metric_type="PSS", state="cold-process",
                     legacy_state="warm")
     eq("state mismatch verdict", v2["verdict"], "NOT_COMPARABLE")
 
 
 def test_verdict_insufficient_samples():
     legacy = bl.stats(_stable(100.0))
-    acos = bl.stats([70.0])  # one sample cannot show a distribution
-    v = bl.verdict(acos, legacy, metric_type="PSS", state="warm", min_samples=3)
+    raydo = bl.stats([70.0])  # one sample cannot show a distribution
+    v = bl.verdict(raydo, legacy, metric_type="PSS", state="warm", min_samples=3)
     eq("insufficient verdict", v["verdict"], "INSUFFICIENT")
     check("insufficient is not a pass", not v["pass"])
 
@@ -216,12 +216,12 @@ def test_verdict_insufficient_samples():
 def test_noisy_row_cannot_pass():
     """TEETH: the M5 failure mode (22% spread) must never be a PASS."""
     legacy = bl.stats(_stable(100.0))
-    # ACOS is numerically 25% faster but wildly unstable: p5=78, p95=120.
-    acos = bl.stats([78, 95, 100, 105, 120, 80, 118, 100, 101, 99],
+    # Raydo is numerically 25% faster but wildly unstable: p5=78, p95=120.
+    raydo = bl.stats([78, 95, 100, 105, 120, 80, 118, 100, 101, 99],
                     resamples=200)
-    check("synthetic row really is >15% spread", acos["spread"] > 0.15,
-          "spread=%r" % acos["spread"])
-    v = bl.verdict(acos, legacy, metric_type="PSS", state="warm")
+    check("synthetic row really is >15% spread", raydo["spread"] > 0.15,
+          "spread=%r" % raydo["spread"])
+    v = bl.verdict(raydo, legacy, metric_type="PSS", state="warm")
     eq("noisy row verdict", v["verdict"], "NOISY")
     check("noisy row is NOT a pass", not v["pass"])
     check("noisy row reason names the gate",
@@ -231,16 +231,16 @@ def test_noisy_row_cannot_pass():
 def test_noisy_legacy_row_blocks_pass():
     legacy = bl.stats([78, 95, 100, 105, 120, 80, 118, 100, 101, 99],
                       resamples=200)
-    acos = bl.stats(_stable(50.0))
-    v = bl.verdict(acos, legacy, metric_type="PSS", state="warm")
+    raydo = bl.stats(_stable(50.0))
+    v = bl.verdict(raydo, legacy, metric_type="PSS", state="warm")
     eq("noisy legacy verdict", v["verdict"], "NOISY")
     check("noisy legacy is not a pass", not v["pass"])
 
 
 def test_verdict_higher_is_better():
     legacy = bl.stats(_stable(24.4))
-    acos = bl.stats(_stable(60.0))
-    v = bl.verdict(acos, legacy, metric_type="TASKS_PER_GIB_MIN",
+    raydo = bl.stats(_stable(60.0))
+    v = bl.verdict(raydo, legacy, metric_type="TASKS_PER_GIB_MIN",
                    state="warm", lower_is_better=False)
     eq("throughput win verdict", v["verdict"], "PASS")
     check("throughput win is a pass", v["pass"])
@@ -443,28 +443,28 @@ def test_host_gate_isolated_scans_local_processes():
         root, proc, mem, load = _isolated_fixture(d)
         other = proc / "4242"
         other.mkdir()
-        (other / "cmdline").write_bytes(b"/usr/bin/acos\0serve\0--socket\0/tmp/x")
-        (other / "comm").write_text("acos\n")
+        (other / "cmdline").write_bytes(b"/usr/bin/raydo\0serve\0--socket\0/tmp/x")
+        (other / "comm").write_text("raydo\n")
         g = bl.host_gate(d, meminfo_path=str(mem), loadavg_path=str(load),
                          check_lock=False, isolation="container",
                          cgroup_root=root, proc_root=proc)
-        check("isolated process scan refuses other ACOS process",
+        check("isolated process scan refuses other Raydo process",
               not g["ok"], repr(g["reasons"]))
-        check("process scan reason names other ACOS process",
+        check("process scan reason names other Raydo process",
               any("process scan" in r for r in g["reasons"]), repr(g["reasons"]))
-        eq("process scan lists the PID", [p["pid"] for p in g["other_acos"]], [4242])
+        eq("process scan lists the PID", [p["pid"] for p in g["other_raydo"]], [4242])
         eq("visible local process count recorded", g["visible_processes"], 1)
 
 
 def test_local_process_scan_uses_executable_argv():
-    """A shell wrapper that mentions acos-art in its arguments is not a held daemon."""
+    """A shell wrapper that mentions raydo-art in its arguments is not a held daemon."""
     with tempfile.TemporaryDirectory() as d:
         proc = Path(d)
         cases = {
-            1001: (b"/usr/bin/bash\0-c\0grep acos-art log\0", "bash"),
-            1002: (b"/opt/acos/acos-art\0--bind\0/app\0", "acos-art"),
-            1003: (b"/opt/acos/acos\0serve\0--socket\0/tmp/x\0", "acos"),
-            1004: (b"/opt/acos/acos\0verify\0scenario.yaml\0", "acos"),
+            1001: (b"/usr/bin/bash\0-c\0grep raydo-art log\0", "bash"),
+            1002: (b"/opt/raydo/raydo-art\0--bind\0/app\0", "raydo-art"),
+            1003: (b"/opt/raydo/raydo\0serve\0--socket\0/tmp/x\0", "raydo"),
+            1004: (b"/opt/raydo/raydo\0verify\0scenario.yaml\0", "raydo"),
         }
         for pid, (cmdline, comm) in cases.items():
             entry = proc / str(pid)
@@ -475,12 +475,12 @@ def test_local_process_scan_uses_executable_argv():
         (proc / "1").mkdir()
         (proc / "1" / "cmdline").write_bytes(b"/sbin/init\0")
         (proc / "1" / "comm").write_text("init\n")
-        found = bl.local_other_acos_processes(proc_root=proc)
+        found = bl.local_other_raydo_processes(proc_root=proc)
         by_pid = {row["pid"]: row for row in found}
-        eq("wrapper and non-serve acos are ignored; daemon executables match",
+        eq("wrapper and non-serve raydo are ignored; daemon executables match",
            sorted(by_pid), [1002, 1003])
         eq("matched processes report their comm",
-           [by_pid[pid]["comm"] for pid in sorted(by_pid)], ["acos-art", "acos"])
+           [by_pid[pid]["comm"] for pid in sorted(by_pid)], ["raydo-art", "raydo"])
 
 
 def test_art_lock_probe():
@@ -501,16 +501,16 @@ def test_art_lock_probe():
 # --------------------------------------------------------------------------- #
 
 def test_profile_detection():
-    eq("release path", bl.detect_profile("/r/target/release/acos"), "release")
-    eq("debug path", bl.detect_profile("/r/target/debug/acos"), "debug")
-    eq("custom target release", bl.detect_profile("/r/.cache/w29-target/release/acos"), "release")
-    eq("unknown path", bl.detect_profile("/usr/bin/acos"), "unknown")
+    eq("release path", bl.detect_profile("/r/target/release/raydo"), "release")
+    eq("debug path", bl.detect_profile("/r/target/debug/raydo"), "debug")
+    eq("custom target release", bl.detect_profile("/r/.cache/w29-target/release/raydo"), "release")
+    eq("unknown path", bl.detect_profile("/usr/bin/raydo"), "unknown")
 
 
 def test_binary_provenance_and_stamp():
     with tempfile.TemporaryDirectory() as d:
-        rel = os.path.join(d, "target", "release", "acos")
-        dbg = os.path.join(d, "target", "debug", "acos")
+        rel = os.path.join(d, "target", "release", "raydo")
+        dbg = os.path.join(d, "target", "debug", "raydo")
         os.makedirs(os.path.dirname(rel))
         os.makedirs(os.path.dirname(dbg))
         for p in (rel, dbg):
@@ -560,10 +560,10 @@ def test_sample_integral():
 
 
 def test_compare_memory_same_type():
-    acos = {"value_mib": 155.3, "metric_type": "cgroup_anon_shmem",
+    raydo = {"value_mib": 155.3, "metric_type": "cgroup_anon_shmem",
             "state": "warm", "settle_s": 60, "n": 5}
     legacy = bl.legacy_memory_reference()
-    c = bl.compare_memory(acos, legacy)
+    c = bl.compare_memory(raydo, legacy)
     eq("same-type memory verdict", c["verdict"], "COMPARABLE")
     check("same-type is comparable", c["comparable"])
     close("same-type ratio", c["ratio"], 155.3 / 130.3, 1e-9)
@@ -571,9 +571,9 @@ def test_compare_memory_same_type():
 
 def test_compare_memory_type_mismatch():
     # The MILESTONE-1 comparison: cgroup peak + launcher + bwrap vs legacy anon+shmem.
-    acos = {"value_mib": 171.4, "metric_type": "CGROUP_MEMORY_CURRENT",
+    raydo = {"value_mib": 171.4, "metric_type": "CGROUP_MEMORY_CURRENT",
             "state": "warm", "settle_s": None}
-    c = bl.compare_memory(acos, bl.legacy_memory_reference())
+    c = bl.compare_memory(raydo, bl.legacy_memory_reference())
     eq("mismatched memory types", c["verdict"], "NOT_COMPARABLE")
     check("mismatch is NOT comparable", not c["comparable"])
     check("mismatch names the types",
@@ -581,13 +581,13 @@ def test_compare_memory_type_mismatch():
 
 
 def test_compare_memory_state_and_settle():
-    acos = {"value_mib": 155.3, "metric_type": "CGROUP_ANON_SHMEM",
+    raydo = {"value_mib": 155.3, "metric_type": "CGROUP_ANON_SHMEM",
             "state": "cold-process", "settle_s": 60}
-    c = bl.compare_memory(acos, bl.legacy_memory_reference())
+    c = bl.compare_memory(raydo, bl.legacy_memory_reference())
     eq("cold vs warm NOT_COMPARABLE", c["verdict"], "NOT_COMPARABLE")
-    acos2 = {"value_mib": 155.3, "metric_type": "CGROUP_ANON_SHMEM",
+    raydo2 = {"value_mib": 155.3, "metric_type": "CGROUP_ANON_SHMEM",
              "state": "warm", "settle_s": 5}
-    c2 = bl.compare_memory(acos2, bl.legacy_memory_reference())
+    c2 = bl.compare_memory(raydo2, bl.legacy_memory_reference())
     eq("settle-time mismatch NOT_COMPARABLE", c2["verdict"], "NOT_COMPARABLE")
 
 
@@ -647,7 +647,7 @@ def test_every_protocol_assertion_code_is_classified():
     release gate can be declared INVALID for a correct run.
     """
     import re
-    src = Path(REPO, "crates/acos-protocol/src/error.rs").read_text()
+    src = Path(REPO, "crates/raydo-protocol/src/error.rs").read_text()
     name_to_code = dict(re.findall(r'ErrorCode::(\w+) => "([A-Z0-9_]+)"', src))
     # The `Status::Fail` arm lists its codes as `A | B | C => Status::Fail`.
     arms = re.findall(r'((?:ErrorCode::\w+\s*\|\s*)+ErrorCode::\w+)\s*=>\s*Status::Fail',
@@ -960,7 +960,7 @@ def test_scope_sampler_discovers_guest_sibling_and_ignores_flatpak():
 
 
 def test_concurrent_shared_data_evidence_is_owner_filtered():
-    """TEETH: under N>1 one ACOS_ART_DATA is shared by every run.
+    """TEETH: under N>1 one RAYDO_ART_DATA is shared by every run.
 
     A sampler must only charge cgroup evidence written by ITS launcher (a
     descendant); another concurrent run's `<pid>-<seq>/cgroup` is not ours. If
@@ -983,8 +983,8 @@ def test_concurrent_shared_data_evidence_is_owner_filtered():
         (data / "runs" / "900-0").mkdir(parents=True)
         (data / "runs" / "900-0" / "cgroup").write_text("0::" + other_guest + "\n")
         _fake_proc(proc_root, 100, 1, "python3", job_rel)
-        _fake_proc(proc_root, 101, 100, "acos-art", mine_guest)
-        _fake_proc(proc_root, 900, 1, "acos-art", other_guest)
+        _fake_proc(proc_root, 101, 100, "raydo-art", mine_guest)
+        _fake_proc(proc_root, 900, 1, "raydo-art", other_guest)
         sampler = bl.ScopeSampler(cg_root / job_rel.lstrip("/"), interval=0.02,
                                   info_dirs=[data], pss_every=0,
                                   proc_root=proc_root, cgroup_root=cg_root,

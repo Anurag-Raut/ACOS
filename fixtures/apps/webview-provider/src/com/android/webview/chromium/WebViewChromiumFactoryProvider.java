@@ -8,9 +8,9 @@ package com.android.webview.chromium;
 import android.webkit.*;
 
 public class WebViewChromiumFactoryProvider implements android.webkit.WebViewFactoryProvider {
-    static final String TAG = "ACOSWvProvider";
-    /** WIRE.md §0: the session socket ACOS bind-mounts into the guest. */
-    static final String SOCKET_PATH = "/run/acos/webview.sock";
+    static final String TAG = "RAYDOWvProvider";
+    /** WIRE.md §0: the session socket Raydo bind-mounts into the guest. */
+    static final String SOCKET_PATH = "/run/raydo/webview.sock";
     private final android.webkit.WebViewDelegate mDelegate;
     private AcosWebViewTransport.Transport mTransport;
     private AcosCookieManager mCookieManager;
@@ -110,7 +110,7 @@ public class WebViewChromiumFactoryProvider implements android.webkit.WebViewFac
     @Override
     public android.webkit.TokenBindingService getTokenBindingService() {
         throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewFactoryProvider.getTokenBindingService()Landroid/webkit/TokenBindingService;");
+                "Raydo WebView provider: unsupported method WebViewFactoryProvider.getTokenBindingService()Landroid/webkit/TokenBindingService;");
     }
     @Override
     public android.webkit.TracingController getTracingController() {

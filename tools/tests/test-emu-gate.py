@@ -21,7 +21,7 @@ emu_gate = load_emu_gate()
 COMMIT = "a" * 40
 
 
-def valid_acos_doc():
+def valid_raydo_doc():
     return {"commit": COMMIT, "metrics": {
         row[4]: {"p50": 10} for row in emu_gate.METRICS if row[0] != "throughput"
     }}
@@ -35,7 +35,7 @@ def valid_emu_doc():
 
 def valid_suite_doc():
     return {
-        "schema": "acos-suite/2",
+        "schema": "raydo-suite/2",
         "workload_sha256": "b" * 64,
         "n_concurrent": 10,
         "rounds": 3,
@@ -51,21 +51,21 @@ def valid_suite_doc():
 
 
 class EmuGateTests(unittest.TestCase):
-    def _run_gate(self, acos_doc, emu_doc, suite_doc):
+    def _run_gate(self, raydo_doc, emu_doc, suite_doc):
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
-            p_acos = t / "acos.json"
+            p_raydo = t / "raydo.json"
             p_emu = t / "emu.json"
             p_suite = t / "suite.json"
             p_out = t / "gate.json"
-            p_acos.write_text(json.dumps(acos_doc))
+            p_raydo.write_text(json.dumps(raydo_doc))
             p_emu.write_text(json.dumps(emu_doc))
             p_suite.write_text(json.dumps(suite_doc))
             buf_out = io.StringIO()
             buf_err = io.StringIO()
             with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
                 rc = emu_gate.main([
-                    "--acos", str(p_acos),
+                    "--raydo", str(p_raydo),
                     "--emu", str(p_emu),
                     "--suite", str(p_suite),
                     "--json", str(p_out),
@@ -74,26 +74,26 @@ class EmuGateTests(unittest.TestCase):
 
     def test_suite_flag_required(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
-            emu_gate.main(["--acos", "a", "--emu", "b"])
+            emu_gate.main(["--raydo", "a", "--emu", "b"])
         self.assertEqual(ctx.exception.code, 2)
 
     def test_eligible_suite_and_all_valid_rows_pass(self):
-        rc, doc = self._run_gate(valid_acos_doc(), valid_emu_doc(), valid_suite_doc())
+        rc, doc = self._run_gate(valid_raydo_doc(), valid_emu_doc(), valid_suite_doc())
         self.assertEqual(rc, 0)
         self.assertTrue(doc["pass"])
         self.assertEqual(doc["worse"], [])
         self.assertEqual(doc["not_measured"], [])
         self.assertIsNone(doc["suite_error"])
         tp = [r for r in doc["metrics"] if r["id"] == "throughput"][0]
-        self.assertEqual(tp["acos"], 60.0)
+        self.assertEqual(tp["raydo"], 60.0)
         self.assertEqual(tp["verdict"], "better")
 
-    def test_suite_overrides_any_acos_throughput_value(self):
-        acos = valid_acos_doc()
-        acos["metrics"]["m11_tasks_per_gib_min_n10"] = {"p50": 99.0}
+    def test_suite_overrides_any_raydo_throughput_value(self):
+        raydo = valid_raydo_doc()
+        raydo["metrics"]["m11_tasks_per_gib_min_n10"] = {"p50": 99.0}
         suite = valid_suite_doc()
         suite["m11"]["gate_eligible"] = False
-        rc, doc = self._run_gate(acos, valid_emu_doc(), suite)
+        rc, doc = self._run_gate(raydo, valid_emu_doc(), suite)
         self.assertEqual(rc, 1)
         self.assertFalse(doc["pass"])
         self.assertIn("throughput", doc["not_measured"])
@@ -101,7 +101,7 @@ class EmuGateTests(unittest.TestCase):
 
     def test_rejects_invalid_suite(self):
         for key, val in [
-            ("schema", "acos-suite/1"), ("workload_sha256", None),
+            ("schema", "raydo-suite/1"), ("workload_sha256", None),
             ("provenance", {"git_head": "b" * 40}), ("n_concurrent", 1),
             ("rounds", 2), ("gate_eligible", "true"), ("round_m11", [60, 61]),
         ]:
@@ -109,7 +109,7 @@ class EmuGateTests(unittest.TestCase):
                 suite = valid_suite_doc()
                 target = suite if key in suite else suite["m11"]
                 target[key] = val
-                rc, doc = self._run_gate(valid_acos_doc(), valid_emu_doc(), suite)
+                rc, doc = self._run_gate(valid_raydo_doc(), valid_emu_doc(), suite)
                 self.assertEqual(rc, 1)
                 self.assertIn("throughput", doc["not_measured"])
 
@@ -117,14 +117,14 @@ class EmuGateTests(unittest.TestCase):
         for bad in (None, 0.0, -5.0, "60.0", True, float("nan"), float("inf")):
             suite = valid_suite_doc()
             suite["m11"]["m11_tasks_per_gib_min"] = bad
-            rc, doc = self._run_gate(valid_acos_doc(), valid_emu_doc(), suite)
+            rc, doc = self._run_gate(valid_raydo_doc(), valid_emu_doc(), suite)
             self.assertEqual(rc, 1)
             self.assertFalse(doc["pass"])
 
     def test_missing_or_invalid_required_rows_fail(self):
-        acos = valid_acos_doc()
-        del acos["metrics"]["m5_screenshot_ms"]
-        rc, doc = self._run_gate(acos, valid_emu_doc(), valid_suite_doc())
+        raydo = valid_raydo_doc()
+        del raydo["metrics"]["m5_screenshot_ms"]
+        rc, doc = self._run_gate(raydo, valid_emu_doc(), valid_suite_doc())
         self.assertEqual(rc, 1)
         self.assertFalse(doc["pass"])
         self.assertIn("screenshot", doc["not_measured"])
@@ -132,7 +132,7 @@ class EmuGateTests(unittest.TestCase):
         for bad in (None, "10", True, -1.0, float("nan"), float("inf")):
             emu = valid_emu_doc()
             emu["rows"]["reset_ms"] = {"p50": bad}
-            rc, doc = self._run_gate(valid_acos_doc(), emu, valid_suite_doc())
+            rc, doc = self._run_gate(valid_raydo_doc(), emu, valid_suite_doc())
             self.assertEqual(rc, 1)
             self.assertFalse(doc["pass"])
             self.assertIn("reset", doc["not_measured"])
@@ -140,7 +140,7 @@ class EmuGateTests(unittest.TestCase):
     def test_reference_only_missing_or_invalid_exempt(self):
         emu = valid_emu_doc()
         del emu["rows"]["warm_launch_ms"]
-        rc, doc = self._run_gate(valid_acos_doc(), emu, valid_suite_doc())
+        rc, doc = self._run_gate(valid_raydo_doc(), emu, valid_suite_doc())
         self.assertEqual(rc, 0)
         self.assertTrue(doc["pass"])
         ref = [r for r in doc["metrics"] if r["id"] == "warm_launch_frame"][0]
@@ -149,14 +149,14 @@ class EmuGateTests(unittest.TestCase):
 
         emu = valid_emu_doc()
         emu["rows"]["warm_launch_ms"] = {"p50": "invalid"}
-        rc, doc = self._run_gate(valid_acos_doc(), emu, valid_suite_doc())
+        rc, doc = self._run_gate(valid_raydo_doc(), emu, valid_suite_doc())
         self.assertEqual(rc, 0)
         self.assertTrue(doc["pass"])
 
     def test_worse_metric_still_fails(self):
-        acos = valid_acos_doc()
-        acos["metrics"]["m5_screenshot_ms"] = {"p50": 600.0}
-        rc, doc = self._run_gate(acos, valid_emu_doc(), valid_suite_doc())
+        raydo = valid_raydo_doc()
+        raydo["metrics"]["m5_screenshot_ms"] = {"p50": 600.0}
+        rc, doc = self._run_gate(raydo, valid_emu_doc(), valid_suite_doc())
         self.assertEqual(rc, 1)
         self.assertFalse(doc["pass"])
         self.assertEqual(doc["worse"], ["screenshot"])

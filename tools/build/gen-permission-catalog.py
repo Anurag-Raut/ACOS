@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate `crates/acos-services/src/permission_catalog.rs`.
+"""Generate `crates/raydo-services/src/permission_catalog.rs`.
 
 SYSUI3B: the permission dialog asks the guest framework
 `PackageManager.getPermissionInfo(...)` / `getPermissionGroupInfo(...)`, which
@@ -26,8 +26,8 @@ module's published table (`TRANSCRIBED_GROUPS`).
 Usage:
     tools/build/gen-permission-catalog.py [--aosp DIR] [--out FILE]
 
-Defaults: `$ACOS_AOSP` or `<main checkout>/.cache/aosp`, output
-`crates/acos-services/src/permission_catalog.rs`.
+Defaults: `$RAYDO_AOSP` or `<main checkout>/.cache/aosp`, output
+`crates/raydo-services/src/permission_catalog.rs`.
 """
 
 import argparse
@@ -228,12 +228,12 @@ def rust_opt_str(value):
 
 def main():
     parser = argparse.ArgumentParser()
-    default_aosp = os.environ.get("ACOS_AOSP", str(MAIN_ROOT / ".cache/aosp"))
+    default_aosp = os.environ.get("RAYDO_AOSP", str(MAIN_ROOT / ".cache/aosp"))
     parser.add_argument("--aosp", default=default_aosp)
     here = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     parser.add_argument(
         "--out",
-        default=os.path.join(here, "crates/acos-services/src/permission_catalog.rs"),
+        default=os.path.join(here, "crates/raydo-services/src/permission_catalog.rs"),
     )
     args = parser.parse_args()
 

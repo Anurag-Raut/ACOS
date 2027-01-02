@@ -8,7 +8,7 @@ MAIN_ROOT = Path(subprocess.check_output(
 
 REPO = MAIN_ROOT
 APK = REPO / "fixtures/build/apps/counter.apk"
-ACOS = Path(os.environ.get("W60_ACOS", str(REPO / "target/release/acos")))
+Raydo = Path(os.environ.get("W60_RAYDO", str(REPO / "target/release/raydo")))
 OUT = Path(__file__).resolve().parent / "reps"
 OUT.mkdir(parents=True, exist_ok=True)
 
@@ -51,14 +51,14 @@ class Serve:
         self.stdout = open(self.scratch / "serve.stdout", "w")
         self.stderr = open(self.scratch / "serve.log", "w")
         env = dict(os.environ,
-                   ACOS_RUNTIME_DIR=str(self.scratch / "runtime"),
-                   ACOS_CACHE_DIR=str(self.scratch / "cache"),
-                   ACOS_SERVE_ARTIFACTS=str(self.scratch / "sessions"),
-                   ACOS_KILLWATCH_LOG=str(killlog),
+                   RAYDO_RUNTIME_DIR=str(self.scratch / "runtime"),
+                   RAYDO_CACHE_DIR=str(self.scratch / "cache"),
+                   RAYDO_SERVE_ARTIFACTS=str(self.scratch / "sessions"),
+                   RAYDO_KILLWATCH_LOG=str(killlog),
                    LD_PRELOAD=str(REPO/".cache/w60/killwatch.so"))
         if os.environ.get("W60_ART_BIN"):
-            env["ACOS_ART_BIN"] = os.environ["W60_ART_BIN"]
-        self.argv = [str(ACOS), "serve", "--socket", self.sock, "--engine", "art",
+            env["RAYDO_ART_BIN"] = os.environ["W60_ART_BIN"]
+        self.argv = [str(Raydo), "serve", "--socket", self.sock, "--engine", "art",
                      "--idle-timeout", "900", "--max-sessions", "8"]
         self.proc = subprocess.Popen(self.argv, cwd=str(REPO), env=env,
                                      stdin=subprocess.DEVNULL, stdout=self.stdout,
@@ -142,7 +142,7 @@ def run_rep(rep, n=5):
             sid = "w60_%s_%d" % (tag, i)
             base = {"request_id": "w60-%s-%d" % (tag, i), "session_id": sid}
             t0 = time.time()
-            r = client.call("acos_launch", {"base": base, "apk": str(APK)})
+            r = client.call("raydo_launch", {"base": base, "apk": str(APK)})
             new = descendants(serve.proc.pid)
             env = r["raw"].get("envelope") or {}
             val = env.get("result") or {}
@@ -167,7 +167,7 @@ def run_rep(rep, n=5):
     finally:
         if client is not None:
             for s in doc.get("sessions") or []:
-                try: client.call("acos_destroy", {"base": {"request_id": "d", "session_id": s["session_id"]}})
+                try: client.call("raydo_destroy", {"base": {"request_id": "d", "session_id": s["session_id"]}})
                 except Exception: pass
             try: client.close()
             except Exception: pass

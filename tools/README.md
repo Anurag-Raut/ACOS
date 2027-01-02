@@ -1,4 +1,4 @@
-# ACOS tooling
+# Raydo tooling
 
 ## Layout
 
@@ -22,7 +22,7 @@ New script? Pick the folder above; if none fits, add a folder and a row here.
 ## microG opt-in APKs
 
 `tools/gms/fetch-microg.sh` downloads the pinned official microG Services and
-Companion release pair into the private cache (`$ACOS_CACHE/.cache/microg` or
+Companion release pair into the private cache (`$RAYDO_CACHE/.cache/microg` or
 `.cache/microg`). It verifies the release tag, both package names, versions,
 release signer, SHA-256 digests and LICENSE before publishing the pair with
 LICENSE and NOTICE. Set `ANDROID_HOME` or `ANDROID_SDK_ROOT` and have
@@ -57,7 +57,7 @@ tools/verify/run-suite.sh --freeze-inputs .cache/hill/inputs.json
 tools/art-runtime/run-exclusive.sh --task HILL --exclusive -- \
   tools/guard/guarded.sh --mem 16G --time 900 -- tools/verify/run-suite.sh \
   --inputs .cache/hill/inputs.json --rounds 3 --concurrency 10 \
-  --acos "$CARGO_TARGET_DIR/release/acos" --acos-art "$CARGO_TARGET_DIR/release/acos-art" \
+  --raydo "$CARGO_TARGET_DIR/release/raydo" --raydo-art "$CARGO_TARGET_DIR/release/raydo-art" \
   --out .cache/hill/base.json
 python3 tools/bench/compare-suite.py .cache/hill/base.json .cache/hill/candidate.json
 ```
@@ -69,7 +69,7 @@ a throughput win. The comparison returns keep (0), reject (1) or inconclusive
 a patch, also check the feature scenarios, negative controls and latency and memory
 with `tools/bench/ab-compare.py`. Record the hypothesis, revisions and outcome
 in the experiment log. Pass the eligible suite JSON to `emu_gate.py --suite`
-alongside the matching ACOS timing and emulator results.
+alongside the matching Raydo timing and emulator results.
 
 Fixture and suite APK builds are deterministic: `tools/build/apk_append.py`
 normalizes ZIP entries and timestamps, and `tools/build/gen-debug-keystore.py`
@@ -82,7 +82,7 @@ APK, reference image and scenario against it before running.
 
 `tools/verify/workability.sh` runs static checks, curated real-ART scenarios,
 the full 25-tool MCP stdio smoke, system-app install smoke, ignored real-ART
-Rust tests, and opt-in heavy tests, then writes an `acos.workability.v1`
+Rust tests, and opt-in heavy tests, then writes an `raydo.workability.v1`
 report matching `tools/verify/schemas/workability.schema.json`.
 
 ```bash
@@ -93,15 +93,15 @@ tools/verify/workability.sh --diff-only base.json candidate.json
 python3 tools/tests/test-workability.py
 ```
 
-- Tier 0 (<60s, no ART): layout, status, silent-skip audit, `acos-protocol`
-  tests, MCP doc/contract tests, `acos-services` module-kit and module-doc
+- Tier 0 (<60s, no ART): layout, status, silent-skip audit, `raydo-protocol`
+  tests, MCP doc/contract tests, `raydo-services` module-kit and module-doc
   tests, and the scenario `app:` path audit.
 - Tier 1 (~3-5 min, real ART): Tier 0 plus the curated pillar manifest
   `tools/verify/suites/tier1-workability.yaml` (18 positive scenarios and 18
   pinned negative twins), `tools/release/mcp_smoke.py --mode full`, and
   `tools/release/smoke-system-apps.sh`.
 - Tier 2 (release gate): Tier 0/1 plus every scenario YAML, the ignored
-  real-ART `acos-cli` and `acos-mcp` tests, `test-webview-heavy.sh`,
+  real-ART `raydo-cli` and `raydo-mcp` tests, `test-webview-heavy.sh`,
   `test-s8-live.sh`, and optional installed-prefix smoke with `--with-install`.
 - Flags: `--tier 0|1|2`, `--strict`, `--profile debug|release`,
   `--baseline FILE`, `--diff-only BASE CAND`, `--only PATTERN`,
@@ -118,13 +118,13 @@ python3 tools/tests/test-workability.py
 | Script | What it does |
 |---|---|
 | `tools/bench/metrics.sh` | Wraps `tools/bench/run-metrics.py` in a host-wide ART lock and `guarded.sh` when not already inside one, then forwards all arguments. |
-| `tools/bench/isolated/run.sh` | Runs `tools/bench/metrics.sh` in a resource-allocated Docker container (24 CPUs, 40 GiB, private cgroup namespace, delegated cgroup subtree). Sets `ACOS_METRICS_ISOLATION=container` so the gate uses local cgroup signals instead of host loadavg/MemAvailable. Set `ACOS_ISO_TMPFS=.cache/metrics` to keep the scratch files in memory when another program uses the disk. |
+| `tools/bench/isolated/run.sh` | Runs `tools/bench/metrics.sh` in a resource-allocated Docker container (24 CPUs, 40 GiB, private cgroup namespace, delegated cgroup subtree). Sets `RAYDO_METRICS_ISOLATION=container` so the gate uses local cgroup signals instead of host loadavg/MemAvailable. Set `RAYDO_ISO_TMPFS=.cache/metrics` to keep the scratch files in memory when another program uses the disk. |
 | `tools/bench/isolated/entrypoint.sh` | Delegates a container-local cgroup subtree to the host user and drops privileges before starting the metrics wrapper. |
 | `tools/bench/isolated/systemd-run` | Minimal `systemd-run --user --scope` shim for the container; creates cgroup v2 scopes and applies memory, PID and OOM properties. |
-| `tools/bench/isolated/Dockerfile` | Defines the Arch Linux base image (`acos-iso-base`) used by `tools/bench/isolated/run.sh`. |
-| `tools/bench/run-metrics.py` | Unified metrics runner (`--tier pr\|release\|ab\|modules`) emitting `acos-metrics-report/1` (release tiers) or `acos-module-metrics-report/1` (`modules` tier), with `--compare`, `--accept-baseline`, `--emit-release` and host-gate waiting. |
+| `tools/bench/isolated/Dockerfile` | Defines the Arch Linux base image (`raydo-iso-base`) used by `tools/bench/isolated/run.sh`. |
+| `tools/bench/run-metrics.py` | Unified metrics runner (`--tier pr\|release\|ab\|modules`) emitting `raydo-metrics-report/1` (release tiers) or `raydo-module-metrics-report/1` (`modules` tier), with `--compare`, `--accept-baseline`, `--emit-release` and host-gate waiting. |
 | `tools/build/make-large-apk.py` | Builds the signed ~100 MiB padded copy of `counter.apk` (`fixtures/build/apps/counter-large.apk`, never committed) for `run-metrics.py --arm large-apk`. |
-| `tools/build/hwui-abi-row.py` | Prints the private `libhwui` functions of one image as a table row for `crates/acos-art/shim/window_replay.c`; `--check` compares a library with the table. |
+| `tools/build/hwui-abi-row.py` | Prints the private `libhwui` functions of one image as a table row for `crates/raydo-art/shim/window_replay.c`; `--check` compares a library with the table. |
 | `tools/build/build-compose-layer-probe.sh` | Builds the `compose-layer-probe` fixture with Compose 1.7.8 and 1.9.0. Downloads 8 MB of libraries at the first run and checks their SHA-256. |
 | `tools/build/build-compose-instrumented.sh` | Builds the `compose-instrumented` app and androidTest APKs (Compose 1.7.8, Kotlin 2.0.21, AndroidX Test, Compose test) without Gradle. Downloads and SHA-256 checks 66 library files and 7 Kotlin toolchain jars at the first run. |
 | `tools/bench/test_run_metrics.py` | Unit tests for the unified runner, the large-APK and first-launch arms, module manifest and sample validation and the live module sampler. Use it as the measurement gate for MA and MG8. |
@@ -132,18 +132,18 @@ python3 tools/tests/test-workability.py
 | `tools/bench/metrics_compare.py` | Compares two report JSONs with statistical and practical thresholds into four states (`PASS`, `WARN`, `REGRESSION`, `INCONCLUSIVE`), exit codes 0/0/1/2. |
 | `tools/bench/agent_efficiency.py` | Live MCP budget suite for help size, counter replies, covered-node ratio, tree caps and MCP-vs-CLI inspection overhead. |
 | `tools/bench/render_metrics_md.py` | Renders an accepted report into `results/metrics/vX.Y.Z.md` and updates the trend table and snapshot links in `results/metrics/README.md`. |
-| `tools/bench/acos_bench.py` | Phase benchmark harness (latency, cold, memory, loop1/5/10) merged into reports by the runner. |
+| `tools/bench/raydo_bench.py` | Phase benchmark harness (latency, cold, memory, loop1/5/10) merged into reports by the runner. |
 | `tools/bench/benchlib.py` | Shared statistics (`iqr`, `mad`, `trimmed_mean`, `summary`, `mann_whitney_u`, `bootstrap_diff_ci`), host gate and JSON helpers. |
-| `tools/compat/run-app-set.py` | Real-app compatibility report over the manifest `tools/compat/apps.tsv` (inspect → launch → observe → up to 2 taps; report only, exit 0). Result values: `works` (non-empty non-placeholder tree and ≥1 tap OK), `launched` (tree present, no tappable targets), `degraded` (empty/placeholder tree or backend error), `hang`, `unsupported`, `crash`. When no target is visible, the runner polls for up to 6 s. The paint check reads the complete tree. Widely spaced labels in a transparent window can still be read as a blank screen, so check the screenshot before you trust `blank`. Text that the runner cannot check, or an incomplete tree, gives `degraded`/`TEXT_UNVERIFIED`, never `works`. A Session with earlier app data gives `degraded`/`SESSION_REUSED`. All sweeps share one boot image in `.cache/compat-boot-image` (override: `ACOS_BOOT_IMAGE_CACHE`); an unmeasured warm-up launch validates or builds it first. An attempt that still builds the image counts as a warm-up and runs again once. `--retries N` repeats an app that does not work; `summary` in the JSON always reports the first-attempt and final pass rates, the app hangs, the timeouts before the boot image was ready (`boot_image_unready`), the `TEXT_UNVERIFIED` count and the skipped apps (not in the rates). |
-| `tools/compat/run-emulator-set.py` | Stock API 34 emulator counterpart of `run-app-set.py` over the same manifest (install → launch → settle → screenshot → uiautomator tree → up to 2 taps → crash/ANR check from logcat → uninstall). It imports the classification helpers from `run-app-set.py`. Use `--serial` (default `emulator-5556`), `--adb-port` (default 5154), `--out` for raw evidence and `--emulator-pid-file` for the emulator host RSS. It sets the three animation scales to 0 so `uiautomator dump` reaches idle on animated screens. Nodes with invalid bounds or non-clickable text shorter than one glyph line (21 px) are not visible, which drops uiautomator bounds slivers and matches the ACOS covered-text strip threshold. Launch uses the package `resolve-activity` result and waits for the `Displayed` logcat line, so launch redirects and permission dialogs do not block. WebView pages are verified from the screenshot because a uiautomator tree has no virtual page nodes; Chromium error text, blank text regions and blank WebView rectangles still fail. A `screencap` failure names `FLAG_SECURE` when the window blocks screenshots. Non-`works` apps run once more (`--retries`, default 1) and keep the first attempt in `attempt_history`. |
+| `tools/compat/run-app-set.py` | Real-app compatibility report over the manifest `tools/compat/apps.tsv` (inspect → launch → observe → up to 2 taps; report only, exit 0). Result values: `works` (non-empty non-placeholder tree and ≥1 tap OK), `launched` (tree present, no tappable targets), `degraded` (empty/placeholder tree or backend error), `hang`, `unsupported`, `crash`. When no target is visible, the runner polls for up to 6 s. The paint check reads the complete tree. Widely spaced labels in a transparent window can still be read as a blank screen, so check the screenshot before you trust `blank`. Text that the runner cannot check, or an incomplete tree, gives `degraded`/`TEXT_UNVERIFIED`, never `works`. A Session with earlier app data gives `degraded`/`SESSION_REUSED`. All sweeps share one boot image in `.cache/compat-boot-image` (override: `RAYDO_BOOT_IMAGE_CACHE`); an unmeasured warm-up launch validates or builds it first. An attempt that still builds the image counts as a warm-up and runs again once. `--retries N` repeats an app that does not work; `summary` in the JSON always reports the first-attempt and final pass rates, the app hangs, the timeouts before the boot image was ready (`boot_image_unready`), the `TEXT_UNVERIFIED` count and the skipped apps (not in the rates). |
+| `tools/compat/run-emulator-set.py` | Stock API 34 emulator counterpart of `run-app-set.py` over the same manifest (install → launch → settle → screenshot → uiautomator tree → up to 2 taps → crash/ANR check from logcat → uninstall). It imports the classification helpers from `run-app-set.py`. Use `--serial` (default `emulator-5556`), `--adb-port` (default 5154), `--out` for raw evidence and `--emulator-pid-file` for the emulator host RSS. It sets the three animation scales to 0 so `uiautomator dump` reaches idle on animated screens. Nodes with invalid bounds or non-clickable text shorter than one glyph line (21 px) are not visible, which drops uiautomator bounds slivers and matches the Raydo covered-text strip threshold. Launch uses the package `resolve-activity` result and waits for the `Displayed` logcat line, so launch redirects and permission dialogs do not block. WebView pages are verified from the screenshot because a uiautomator tree has no virtual page nodes; Chromium error text, blank text regions and blank WebView rectangles still fail. A `screencap` failure names `FLAG_SECURE` when the window blocks screenshots. Non-`works` apps run once more (`--retries`, default 1) and keep the first attempt in `attempt_history`. |
 | `tools/compat/apps.tsv` | Text manifest (name, framework, F-Droid version URL, sha256) of the 9 real F-Droid apps and one local control app. |
 | `tools/compat/pick-apps.py` | Builds a seeded random sample of 100 unseen F-Droid apps from `index-v2.json` (seed 20261225). It selects the suggested preferred-signer version, filters minSdk <= 34, last update within 24 months of 2024-12-25, APK <= 150 MB, old-manifest exclusion (repeat `--old-manifest` for several lists), and no native code or x86_64 native code. It counts dropped ARM-only candidates, checks the launcher activity with aapt2, verifies sha256, detects the framework from APK content, and writes a manifest. Run it with `python3 -I` because downloaded APKs are untrusted. |
 | `tools/compat/apps-new-100.tsv` | Frozen 100-app manifest from `tools/compat/pick-apps.py` (name, framework, F-Droid URL, sha256, license). |
 | `tools/compat/apps-new-100-set2.tsv` | Frozen second 100-app manifest from `tools/compat/pick-apps.py` (seed 20261228), excluding apps from `apps.tsv`, `apps-new-100.tsv`, `apps-arm-30.tsv` and `apps-arm-30-set2.tsv`. |
 | `tools/compat/long-use-30.yaml` | 30 long-use tasks for `apps-new-100-set2.tsv`, tested on the API 34 emulator: 5 to 8 steps each, optional first-run setup, and required final text. Format documented at the top of the file. |
-| `tools/compat/run-long-use.py` | Runs the long-use tasks of `long-use-30.yaml` on ACOS with one new `acos` CLI session per app, setup and steps with `launch` as task reset with app data, saves the tree and screenshot after each step in `.cache`, checks visible `final_text` after the last step, and retries a failed task once. |
-| `tools/compat/scan-sdk-gaps.py` | Scans local APK DEX files (`python3 -I`) and ranks public API 34 SDK manager methods that reach unsupported or tombstoned ACOS Binder APIs by APK count. |
-| `tools/compat/run-cts-module.py` | Runs one Android 14 CTS module APK (with its helper APKs) through `acos test` or an emulator `am instrument`, counts passed/failed/skipped/not-run tests per the `am instrument -w -r` text, and writes a `result.json`; use `python3 -I` on downloaded APKs. |
+| `tools/compat/run-long-use.py` | Runs the long-use tasks of `long-use-30.yaml` on Raydo with one new `raydo` CLI session per app, setup and steps with `launch` as task reset with app data, saves the tree and screenshot after each step in `.cache`, checks visible `final_text` after the last step, and retries a failed task once. |
+| `tools/compat/scan-sdk-gaps.py` | Scans local APK DEX files (`python3 -I`) and ranks public API 34 SDK manager methods that reach unsupported or tombstoned Raydo Binder APIs by APK count. |
+| `tools/compat/run-cts-module.py` | Runs one Android 14 CTS module APK (with its helper APKs) through `raydo test` or an emulator `am instrument`, counts passed/failed/skipped/not-run tests per the `am instrument -w -r` text, and writes a `result.json`; use `python3 -I` on downloaded APKs. |
 
 ```bash
 python3 tools/bench/agent_efficiency.py --out .cache/metrics/agent-eff.json
@@ -169,7 +169,7 @@ python3 tools/bench/test_run_metrics.py
 smaller than 25 KB, so the standard tiers cannot show it. The arm launches the padded APK and
 its base `counter.apk` in ABBA order. It records strict launch time, APK-ready
 time and Session Controller peak RSS for both, and `size_cost` holds the median
-differences. It writes its own `acos-large-apk-report/1` report, so the standard
+differences. It writes its own `raydo-large-apk-report/1` report, so the standard
 74 metrics and their baselines do not change. `--compare` accepts only an earlier
 report of this arm with the same two APKs. `--reps` sets the outer repetitions
 (default 3) and `--latency-reps` the launches per APK (default 10).
@@ -179,16 +179,16 @@ tools/build/make-large-apk.py            # on the Host: needs the Android SDK an
 tools/bench/metrics.sh --arm large-apk --out .cache/metrics/large-apk.json
 ```
 
-To measure an older build, pass both `--acos` and `--acos-art`.
+To measure an older build, pass both `--raydo` and `--raydo-art`.
 
 ### First-launch arm
 
 `--arm first-launch` measures what `install.sh` moves out of the first launch.
 Each repetition installs into a new prefix (about 1.7 GB, deleted afterwards),
 evicts the page cache and launches `counter.apk` once from that prefix. Its
-`acos-first-launch-report/1` report holds two metrics outside the standard 74:
+`raydo-first-launch-report/1` report holds two metrics outside the standard 74:
 
-- `m3_first_launch_after_install_ms`: spawn the installed `acos serve` to the
+- `m3_first_launch_after_install_ms`: spawn the installed `raydo serve` to the
   first correct screen. A launch without `boot_image.cache=hit` gives no sample.
 - `install_boot_image_ms`: the boot-image step of `install.sh`.
 
@@ -197,13 +197,13 @@ needs `javac`, so run it on the Host and not in the metrics container. `--reps`
 sets the number of installs (default 5).
 
 ```bash
-tools/bench/metrics.sh --arm first-launch --acos target/release/acos --out .cache/metrics/first-launch.json
+tools/bench/metrics.sh --arm first-launch --raydo target/release/raydo --out .cache/metrics/first-launch.json
 ```
 
 ### Module workload tier (MI)
 
 `tools/bench/run-metrics.py --tier modules` measures opt-in modules without
-changing release reports. It requires `ACOS_METRICS_ISOLATION=container` and
+changing release reports. It requires `RAYDO_METRICS_ISOLATION=container` and
 rejects Host mode. Arguments:
 
 - `--arm {matrix,media,keystore}` selects one MI mode.
@@ -212,7 +212,7 @@ rejects Host mode. Arguments:
 - `--reps N` sets fresh repetitions per arm (`1..5`).
 
 The runner reads only `.cache/module-inputs/manifest.json` (schema
-`acos-module-inputs/1`). The manifest pins the workload and input files with
+`raydo-module-inputs/1`). The manifest pins the workload and input files with
 relative paths and SHA-256 digests. It must not contain `command`, `cmd`,
 `argv`, `shell` or `shell_command` hooks. The runner validates every path,
 digest, file and arm inventory before use.
@@ -228,12 +228,12 @@ feeds it only fixed MI arguments, never a shell command:
 
 The workload writes Session cgroups to `--progress` as JSON:
 `{"sessions": [{"session": 0, "cgroup": "path"}]}`. Cgroup paths resolve under
-`ACOS_CGROUP_ROOT` or `/sys/fs/cgroup`. The sampler validates each PID against
+`RAYDO_CGROUP_ROOT` or `/sys/fs/cgroup`. The sampler validates each PID against
 the Session cgroup membership in `/proc/<pid>/cgroup` and identifies it by
 `(pid, start_time)`.
 
 The workload writes one result JSON to `--out` (schema
-`acos-module-workload-result/1`) with:
+`raydo-module-workload-result/1`) with:
 
 - Invocation identity: `mode`, `arm`, `batch_id`, `concurrency` and `rep`.
   Every field must match the runner request. Swapped or mislabeled results
@@ -265,7 +265,7 @@ Silence arms (`candidate-off`, `microg-installed-unused`, `pre-auto-unused`,
 `candidate-omitted-unused`, `explicit-off`) must report zero events. Active
 arms must report at least one paired dispatch/callback event.
 
-The sampler emits `acos-module-sample/1` records. For every Session process it
+The sampler emits `raydo-module-sample/1` records. For every Session process it
 reads `smaps_rollup` PSS, anonymous, shared and private memory, CPU ticks and
 voluntary context switches. A snapshot verifies `(pid, start_time)` before and
 after the reads and against the registered Session identity. The sampler
@@ -319,12 +319,12 @@ intentionally checked-in `fixtures/expected/`.
 
 | Script | What it does |
 |---|---|
-| `guarded.sh` | Runs any command under a hard host memory + wall-clock bound (systemd `MemoryMax` / `ulimit -v`, `timeout`), kills the whole process group on exit/timeout/error, exports `ACOS_HOST_RSS_MAX`/`ACOS_WALL_MAX_SECS`, and removes its scratch. **Every** `cargo test`, `acos run-dex`, benchmark or build must go through it. |
-| `ramguard.sh` | Host RAM watchdog loop. Kills `target/*/acos*` processes when `MemAvailable` drops below ~9 GiB (~85% used) or a single ACOS process exceeds 8 GiB RSS, logging to `results/tmp/ramguard.log`. |
+| `guarded.sh` | Runs any command under a hard host memory + wall-clock bound (systemd `MemoryMax` / `ulimit -v`, `timeout`), kills the whole process group on exit/timeout/error, exports `RAYDO_HOST_RSS_MAX`/`RAYDO_WALL_MAX_SECS`, and removes its scratch. **Every** `cargo test`, `raydo run-dex`, benchmark or build must go through it. |
+| `ramguard.sh` | Host RAM watchdog loop. Kills `target/*/raydo*` processes when `MemAvailable` drops below ~9 GiB (~85% used) or a single Raydo process exceeds 8 GiB RSS, logging to `results/tmp/ramguard.log`. |
 | `build-fixtures.sh` | Compiles every `fixtures/dexprogs/<name>/` with `javac --release 11`, runs it on the host JVM to capture `fixtures/expected/dexprogs/<name>.{stdout,exit[,stderr]}`, then converts it to DEX with `d8` into `fixtures/build/dexprogs/<name>/classes.dex`. |
 | `build-apps.sh` | Builds `fixtures/apps/hello-views` and `fixtures/apps/hello-jni` into signed, zipaligned APKs under `fixtures/build/apps/` using `aapt2 + javac + d8 + zipalign + apksigner` (and NDK clang for the JNI libs). Verifies each with `apksigner verify` and `aapt2 dump badging`. |
 | `apk_append.py` | Helper used by `build-apps.sh` to add `classes.dex` / `lib/**` to an `aapt2`-linked APK without a synthetic `META-INF/MANIFEST.MF`. |
-| `verify-all.sh` | CI-style honesty gate (HONESTY_AUDIT #11 / W94-A #1): builds the DEX/apps/NDK fixtures, exports `ACOS_REQUIRE_FIXTURES=1`, then runs the fixture gate test plus every fixture-dependent differential/e2e test. A missing fixture is a failure, never a `SKIP`. `--no-build` reuses a warm cache. |
+| `verify-all.sh` | CI-style honesty gate (HONESTY_AUDIT #11 / W94-A #1): builds the DEX/apps/NDK fixtures, exports `RAYDO_REQUIRE_FIXTURES=1`, then runs the fixture gate test plus every fixture-dependent differential/e2e test. A missing fixture is a failure, never a `SKIP`. `--no-build` reuses a warm cache. |
 
 Expectations under `fixtures/expected/` are labelled **jvm-reference** (host
 OpenJDK 17), not Android/ART-verified. See `fixtures/README.md`.
@@ -340,20 +340,20 @@ execute or build guest code runs under a hard memory and wall-clock bound, and
 frees its resources as soon as it is done:
 
 ```bash
-tools/guard/guarded.sh --mem 4G --time 300 -- cargo test -p acos-vm
-tools/guard/guarded.sh --mem 2G --time 60  -- ./target/release/acos run-dex x.dex --main Main
+tools/guard/guarded.sh --mem 4G --time 300 -- cargo test -p raydo-vm
+tools/guard/guarded.sh --mem 2G --time 60  -- ./target/release/raydo run-dex x.dex --main Main
 tools/guard/guarded.sh --mem 6G --time 3600 -- tools/bench/bench-vm.sh
 ```
 
 * `guarded.sh` prefers a systemd user scope (`MemoryMax`, swap off) and falls
   back to `ulimit -v`; it always wraps the command in `timeout`, kills the
-  process group on every exit path, and exports `ACOS_HOST_RSS_MAX` (default
-  `2G`) and `ACOS_WALL_MAX_SECS` so the VM aborts with the structured errors
+  process group on every exit path, and exports `RAYDO_HOST_RSS_MAX` (default
+  `2G`) and `RAYDO_WALL_MAX_SECS` so the VM aborts with the structured errors
   `HOST_MEMORY_LIMIT` / `TIMEOUT` even without the wrapper.
 * `tools/build/build-fixtures.sh` and `tools/build/build-apps.sh` re-exec themselves under
   `guarded.sh` automatically.
 * Run `tools/guard/ramguard.sh &` during a parallel wave. It acts *before* 90% by
-  killing ACOS processes once `MemAvailable < 9 GiB` (≈85% used); pass `--once`
+  killing Raydo processes once `MemAvailable < 9 GiB` (≈85% used); pass `--once`
   for a single check, `--dry-run` to log without killing.
 * Scratch artifacts live under `target/tmp/` (gitignored) and are removed by
   the runner on exit. Do not leave processes, fds, temp dirs or `.cache`
@@ -363,7 +363,7 @@ tools/guard/guarded.sh --mem 6G --time 3600 -- tools/bench/bench-vm.sh
 ## Running tests
 
 ```bash
-tools/guard/guarded.sh --mem 4G --time 900 -- cargo test -p acos-vm
+tools/guard/guarded.sh --mem 4G --time 900 -- cargo test -p raydo-vm
 tools/guard/guarded.sh --mem 4G --time 900 -- cargo clippy --workspace -- -D warnings
 tools/guard/guarded.sh --mem 2G --time 300 -- tools/verify/diff-dexprogs.sh --corelib real
 tools/guard/guarded.sh --mem 6G --time 3600 -- tools/verify/verify-all.sh
@@ -371,4 +371,4 @@ tools/guard/guarded.sh --mem 6G --time 3600 -- tools/verify/verify-all.sh
 
 `tools/verify/diff-dexprogs.sh`, `tools/bench/bench-vm.sh` and the build scripts invoke
 `guarded.sh` themselves; the explicit wrapper above is the rule for ad-hoc
-`cargo`/`acos` commands.
+`cargo`/`raydo` commands.

@@ -6,13 +6,13 @@
 # the same shape of failure: the run ended, the host did not go back to its earlier
 # state. This tool is the cheap, repeatable check for that:
 #
-#   processes   dalvikvm64 / bwrap / acos-art / SessionMain (matched on comm or
+#   processes   dalvikvm64 / bwrap / raydo-art / SessionMain (matched on comm or
 #               cmdline), identified by pid **and** start time so pid reuse cannot
 #               hide or invent a leak
 #   cgroups     systemd scopes under /sys/fs/cgroup with a memory ceiling
-#               (MemoryMax) that belong to an acos/guarded run
+#               (MemoryMax) that belong to an raydo/guarded run
 #   scratch     per-run directories under the repo: target/tmp/guarded.*,
-#               .cache/tmp, .cache/acos-*, .cache/art/data/session/*,
+#               .cache/tmp, .cache/raydo-*, .cache/art/data/session/*,
 #               .cache/art/data/runs/* (S4 per-run data roots)
 #   sockets     listening AF_UNIX/AF_INET sockets owned by a matched process
 #   memfds      memfd: file descriptors held by a matched process
@@ -28,12 +28,12 @@
 # scratch; put it under .cache/, never /tmp.
 #
 # Env:
-#   ACOS_LEAKCHECK_ROOTS  colon-separated extra roots to scan for scratch dirs
+#   RAYDO_LEAKCHECK_ROOTS  colon-separated extra roots to scan for scratch dirs
 #                         (e.g. a test's own --data dir under .cache/)
 #
 # Examples:
 #   tools/art-runtime/leakcheck.sh watch .cache/h1/before.run -- \
-#       tools/guard/guarded.sh --mem 4G --time 300 -- ./target/debug/acos-art render-app \
+#       tools/guard/guarded.sh --mem 4G --time 300 -- ./target/debug/raydo-art render-app \
 #           --apk fixtures/build/apps/counter.apk --out .cache/h1/counter
 #   tools/art-runtime/leakcheck.sh snapshot .cache/h1/s0.tsv
 #   tools/art-runtime/leakcheck.sh check    .cache/h1/s0.tsv
@@ -63,12 +63,12 @@ mkdir -p "$(dirname "$state")"
 scan() {
     # stdin is the heredoc, never the caller's: a scanner that read the caller's
     # script would silently "scan" garbage (seen while developing this tool).
-    ACOS_LEAKCHECK_ROOT="$ROOT" python3 - <<'PY'
+    RAYDO_LEAKCHECK_ROOT="$ROOT" python3 - <<'PY'
 import glob, os, re, sys
 
-root = os.environ["ACOS_LEAKCHECK_ROOT"]
-extra = [p for p in os.environ.get("ACOS_LEAKCHECK_ROOTS", "").split(":") if p]
-PATTERNS = ("dalvikvm64", "bwrap", "acos-art", "SessionMain")
+root = os.environ["RAYDO_LEAKCHECK_ROOT"]
+extra = [p for p in os.environ.get("RAYDO_LEAKCHECK_ROOTS", "").split(":") if p]
+PATTERNS = ("dalvikvm64", "bwrap", "raydo-art", "SessionMain")
 
 def read(path, mode="r"):
     try:
@@ -144,7 +144,7 @@ if text:
 # ---- systemd memory scopes ----------------------------------------------
 cgroups = []
 cg_root = "/sys/fs/cgroup"
-want = re.compile(r"(acos|guarded|acos-art|systemd-run)", re.I)
+want = re.compile(r"(raydo|guarded|raydo-art|systemd-run)", re.I)
 for dirpath, dirnames, filenames in os.walk(cg_root):
     depth = dirpath.count(os.sep) - cg_root.count(os.sep)
     if depth >= 7:
@@ -154,7 +154,7 @@ for dirpath, dirnames, filenames in os.walk(cg_root):
 
 # ---- per-run scratch directories ----------------------------------------
 scratch = []
-for pat in ("target/tmp/*", ".cache/tmp/*", ".cache/acos-*",
+for pat in ("target/tmp/*", ".cache/tmp/*", ".cache/raydo-*",
             ".cache/art/data/session/*", ".cache/art/data/runs/*"):
     scratch += glob.glob(os.path.join(root, pat))
 for r in extra:

@@ -2,7 +2,7 @@
 # test-agent-loop.sh -- tests for the W49 agent-loop benchmark (fake daemon).
 #
 # The real driver (tools/art-runtime/agent_loop.py) is exercised against a fake
-# `acos serve` Unix socket, so no guest runs. The suite has teeth in both
+# `raydo serve` Unix socket, so no guest runs. The suite has teeth in both
 # directions:
 #
 #   A. a working loop (all verbs ok, small tree) is reported overall PASS, with
@@ -19,11 +19,11 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-export ACOS_REPO="$ROOT"
+export RAYDO_REPO="$ROOT"
 TMP="$ROOT/.cache/tests/agent-loop-$$"
 rm -rf "$TMP"; mkdir -p "$TMP/fake/release" "$TMP/out"
-printf '#!/bin/sh\nexit 0\n' > "$TMP/fake/release/acos"
-chmod +x "$TMP/fake/release/acos"
+printf '#!/bin/sh\nexit 0\n' > "$TMP/fake/release/raydo"
+chmod +x "$TMP/fake/release/raydo"
 
 PASSES=0; FAILURES=0
 check() { # check NAME CONDITION [DETAIL]
@@ -36,7 +36,7 @@ import argparse, json, os, socket, sys, time
 
 def envelope(ok, status="pass", result=None, error=None):
     out = {"request_id": "fake", "ok": ok, "status": status,
-           "backend": "acos-native", "fidelity": "native-runtime",
+           "backend": "raydo-native", "fidelity": "native-runtime",
            "metrics": {"wall_ms": 0}}
     if result is not None:
         out["result"] = result
@@ -75,12 +75,12 @@ def handle(req, mode):
     session = (args.get("base") or {}).get("session_id", "")
     if tool == "ping":
         return envelope(True, result={"pong": True, "pid": os.getpid()})
-    if mode == "broken" and tool not in ("acos_reset",):
+    if mode == "broken" and tool not in ("raydo_reset",):
         return envelope(False, "unsupported", error=dict(BLOCKED))
-    if tool == "acos_launch":
+    if tool == "raydo_launch":
         return envelope(True, result={"reached_stage": "first_frame",
                                       "published_frames": 1})
-    if tool == "acos_observe_tree":
+    if tool == "raydo_observe_tree":
         if mode == "slow_tree":
             # Slow every 4th tree call: p95 is then ~600 ms without making the
             # whole test wait for every sample.
@@ -89,20 +89,20 @@ def handle(req, mode):
                 time.sleep(0.6)
         return envelope(True, result={"session_id": session, "tree": tree(mode, session),
                                       "truncated": False})
-    if tool == "acos_observe":
+    if tool == "raydo_observe":
         path = args.get("screenshot")
         if path:
             with open(path, "wb") as f:
                 f.write(b"\x89PNG\r\n\x1a\n" + b"\0" * 64)
             return envelope(True, result={"screenshot": {"path": path, "bytes": 72}})
         return envelope(True, result={"frame": {"frame_seq": 1}})
-    if tool in ("acos_tap", "acos_text", "acos_key"):
+    if tool in ("raydo_tap", "raydo_text", "raydo_key"):
         return envelope(True, result={"accepted": True, "state_changed": True})
-    if tool == "acos_logs":
+    if tool == "raydo_logs":
         return envelope(True, result={"count": 1, "logs": [
-            {"tag": "AcosFixture", "line": "onCreate"},
-            {"tag": "AcosFixture", "line": "onResume"}]})
-    if tool == "acos_reset":
+            {"tag": "RaydoFixture", "line": "onCreate"},
+            {"tag": "RaydoFixture", "line": "onResume"}]})
+    if tool == "raydo_reset":
         return envelope(True, result={"state_reset": True})
     return envelope(False, "error", error={"code": "INTERNAL", "message": tool,
                                            "retryable": False, "class": "harness"})
@@ -135,7 +135,7 @@ run_case() { # run_case NAME MODE
     python3 -I "$TMP/fake_daemon.py" --socket "$sock" --mode "$mode" &
     local fake=$!
     for _ in $(seq 1 100); do [ -S "$sock" ] && break; sleep 0.05; done
-    ACOS_BENCH_BINARY="$TMP/fake/release/acos" python3 -I \
+    RAYDO_BENCH_BINARY="$TMP/fake/release/raydo" python3 -I \
         "$ROOT/tools/art-runtime/agent_loop.py" --socket "$sock" \
         --out "$TMP/out/$name.json" --markdown "$TMP/out/$name.md" \
         --scratch "$TMP/scratch-$name" --apps counter,form-validation \
@@ -149,7 +149,7 @@ jsonval() { # jsonval FILE EXPR
     python3 -I - "$1" "$2" <<'PY'
 import json, os, sys
 d = json.load(open(sys.argv[1]))
-sys.path.insert(0, os.environ.get("ACOS_REPO", ".") + "/tools/bench")
+sys.path.insert(0, os.environ.get("RAYDO_REPO", ".") + "/tools/bench")
 import benchlib
 if sys.argv[2] == "schema_ok":
     print("1" if not benchlib.validate_matrix(d) else "0")

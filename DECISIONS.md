@@ -1,4 +1,4 @@
-# ACOS — Decision log (ADRs)
+# Raydo — Decision log (ADRs)
 
 Status: accepted decisions by the project lead, recorded here with rationale.
 Dates use the project clock (2026-11-10). Each ADR lists context, decision,
@@ -18,7 +18,7 @@ forbids embedding C++ ART. The latest legacy commit also records a user decision
 to build an "own lightweight Android testing runtime" rather than keep stripping
 AOSP.
 
-**Decision.** ACOS is a **new, clean-sheet Rust workspace**. The managed runtime
+**Decision.** Raydo is a **new, clean-sheet Rust workspace**. The managed runtime
 — DEX parse/verify/interpret, object model, GC, class loader, threading, JNI
 function tables/native bridge — is implemented in Rust. There is **no
 `libart` embedding**. Native ELF/C/C++ guest libraries remain valid inputs and
@@ -91,11 +91,11 @@ generate dozens of placeholder crates merely to fill a diagram."
 **Decision.** Start with the smallest cohesive set and split only when
 interfaces stabilise:
 
-1. `acos-dex` — parse + verify + decode DEX.
-2. `acos-apk` — ZIP/APK, manifest, resources.
-3. `acos-vm` — interpreter + heap (added later, once dex/apk interfaces are
+1. `raydo-dex` — parse + verify + decode DEX.
+2. `raydo-apk` — ZIP/APK, manifest, resources.
+3. `raydo-vm` — interpreter + heap (added later, once dex/apk interfaces are
    stable).
-4. `acos-cli` — the `acos` binary and typed JSON contract.
+4. `raydo-cli` — the `raydo` binary and typed JSON contract.
 
 **Rationale.** Minimises parallel interface churn across concurrent agents and
 keeps the first real execution slice small and testable.
@@ -118,7 +118,7 @@ handoff explicitly permits standard host tools as build tools.
 
 **Decision.** `javac`/`d8`/`aapt2` (and the rest of the local Android build
 tools) are allowed **as build tools for fixtures only**. They are **never** in
-the ACOS execution path. The runtime that executes an APK remains Rust-driven.
+the Raydo execution path. The runtime that executes an APK remains Rust-driven.
 
 **Rationale.** Build tooling is not the product; reimplementing a DEX compiler
 now would delay real execution. It also keeps fixture provenance reproducible.
@@ -189,7 +189,7 @@ eventually `android.*`) semantics. Two options:
   execute it with the Rust VM plus Rust natives.
 
 **Decision (updated 2026-11-10).** ADR-0007 superseded the (a)-now ordering:
-ACOS goes straight to **(b)** — real core-library DEX on the Rust VM with Rust
+Raydo goes straight to **(b)** — real core-library DEX on the Rust VM with Rust
 natives — because reimplementing the framework is infeasible and fidelity-
 critical. The original recommendation below is kept for history.
 
@@ -218,7 +218,7 @@ core-library DEX and reviewing licences.
 
 **Status:** accepted (2026-11-10). Resolves ADR-0006 as option (b).
 
-**Decision.** ACOS executes the **REAL Android 14 (API 34) boot-classpath
+**Decision.** Raydo executes the **REAL Android 14 (API 34) boot-classpath
 bytecode** on the Rust VM and supplies Rust implementations of the `native`
 methods. The boot classpath is:
 `core-oj`, `core-libart`, `okhttp`, `bouncycastle`, `apache-xml`, `framework`,
@@ -241,14 +241,14 @@ methods. The boot classpath is:
 v039 obtainable unprivileged from the installed image.
 
 **Consequences.**
-- The hand-written Rust core-library built-ins in `acos-vm` are a **TEMPORARY
+- The hand-written Rust core-library built-ins in `raydo-vm` are a **TEMPORARY
   bootstrap** for the 20-program fixture corpus only; they will be replaced by
   the real core-library DEX + true natives.
 - Selective Rust replacement of individual framework methods is allowed **only
   as a measured optimisation verified equal to the original** (same observable
   behaviour, differential-tested).
 - The VM must load, verify and execute large platform DEX (boot classpath),
-  with hiddenapi flags parsed (already supported by `acos-dex`).
+  with hiddenapi flags parsed (already supported by `raydo-dex`).
 
 ---
 
@@ -332,7 +332,7 @@ framework. The handle/arena design (ADR-0009) is what makes it possible.
 
 **Status:** accepted (2026-11-10).
 
-**Decision.** A Rust software 2D backend (`crate acos-render`: tiny-skia
+**Decision.** A Rust software 2D backend (`crate raydo-render`: tiny-skia
 rasteriser + Rust text shaping, Android `fonts.xml`/typeface resolution,
 `RenderNode`/display-list model, frame sequence + cause id + content hash,
 damage tracking) is bound to the framework's `android.graphics` natives.
@@ -354,12 +354,12 @@ graphics native work-list: `RenderNode` 54, `Paint` 23, `Canvas` 17,
 
 **Status:** rejected for now (2026-11-10); revisit trigger defined.
 
-**Decision.** ACOS does **not** embed Google's C++ `libart` with a Rust system
+**Decision.** Raydo does **not** embed Google's C++ `libart` with a Rust system
 layer.
 
 **Rationale.** It would reach app compatibility sooner, but gives up control of
 heap layout, sharing and snapshotting — which are exactly the levers for the
-memory/start/reset metrics that are ACOS's reason to exist.
+memory/start/reset metrics that are Raydo's reason to exist.
 
 **Revisit trigger.** The gates in ADR-0010 fail, **or** interpreter interaction
 latency cannot meet targets even with the JIT plan in ADR-0013.
@@ -387,10 +387,10 @@ latency still needs a plan.
 **Status:** accepted (2026-11-10).
 
 **Decision.** Guest NDK libraries (Bionic-targeted ELF, **x86_64 first**) are
-loaded by a Rust loader (`crate acos-native-loader`) with an explicit,
+loaded by a Rust loader (`crate raydo-native-loader`) with an explicit,
 auditable Bionic-compat symbol table. Missing symbols are a structured
 `UNSUPPORTED_NATIVE_SYMBOL` error, **never a silent stub**. `JNIEnv`/`JavaVM`
-tables are implemented in Rust against the VM (`crate acos-jni`, planned).
+tables are implemented in Rust against the VM (`crate raydo-jni`, planned).
 **ARM-only libraries are `WRONG_ABI` for now**; translation deferred.
 *Superseded in part by the ADR-0018 update (W59-A, 2026-11-11):* when the APK
 ships native code but no host-ABI `lib/<abi>/`, the launch gate and the daemon
@@ -431,7 +431,7 @@ download and fits the RAM guard at 2 GiB.
 **Status:** accepted for development; **OPEN for human/legal review before any
 distribution**.
 
-**Decision.** ACOS **never bundles or redistributes** Android/OpenJDK bytecode.
+**Decision.** Raydo **never bundles or redistributes** Android/OpenJDK bytecode.
 It loads **unmodified jars extracted from the user's own installed SDK system
 image at runtime** (`tools/fetch/extract-bootclasspath.sh` → `.cache/boot/android-34`,
 gitignored).
@@ -442,11 +442,11 @@ bouncycastle/conscrypt are per their licences.
 
 **OPEN for human/legal review before any distribution:**
 1. whether supplying **replacement `native` implementations** interacts with the
-   Classpath exception (ACOS supplies natives for the very classes it loads), and
+   Classpath exception (Raydo supplies natives for the very classes it loads), and
 2. the fact that production (`user`) images may ship **dex-stripped** boot jars;
    only a `userdebug` image was tested here.
 
-**Rationale.** A runtime-only, user-provided-image posture avoids ACOS
+**Rationale.** A runtime-only, user-provided-image posture avoids Raydo
 triggering redistribution obligations today, while flagging the two genuine
 uncertainties. Does **not** block development.
 
@@ -458,19 +458,19 @@ uncertainties. Does **not** block development.
 
 **Status:** accepted (2026-11-10); fix in progress at time of writing.
 
-**Decision.** ACOS follows **Android load semantics** in `acos-dex`: a **SHA-1
+**Decision.** Raydo follows **Android load semantics** in `raydo-dex`: a **SHA-1
 signature mismatch is accepted by default** and reported as
 `signature_valid=false`; **Adler-32 is enforced**; a **strict mode** exists
 (`ParseOptions::STRICT`).
 
 **Rationale / finding that motivated it.** Android does not verify the DEX SHA-1
 signature at load time, and platform hiddenapi tooling rewrites boot dex without
-updating it. `acos-dex` initially rejected every boot-classpath dex with
+updating it. `raydo-dex` initially rejected every boot-classpath dex with
 `DEX_BAD_SIGNATURE`; matching Android's actual behaviour is required to load the
 real boot classpath at all.
 
-**Evidence pointer.** `crates/acos-dex/src/lib.rs` (`ParseOptions`,
-`signature_valid`) and `crates/acos-dex/tests/boot_jars.rs`
+**Evidence pointer.** `crates/raydo-dex/src/lib.rs` (`ParseOptions`,
+`signature_valid`) and `crates/raydo-dex/tests/boot_jars.rs`
 (`signature_mismatches_accepted`); finding recorded in
 `docs/FINDINGS.md` and `EXPERIMENTS.md`.
 
@@ -491,7 +491,7 @@ real boot classpath at all.
   autonomously; implementation is done by subagents in parallel; decisions and
   findings are recorded in the repo; **verified work is committed locally (no
   push)**.
-- **One consumer (owner directive D1, 2026-11-10).** ACOS has exactly one
+- **One consumer (owner directive D1, 2026-11-10).** Raydo has exactly one
   consumer: an AI coding agent. No human-facing UX. Machine-first JSON/MCP,
   structured errors, stable ids. See `SPEC.md` "Owner directives".
 
@@ -500,21 +500,21 @@ real boot classpath at all.
 Status: accepted (owner directive, 2026-11-10).
 
 - Host RAM use must never exceed 90% (the host has 62 GB and no swap, so exceeding it can hard-crash the PC). The internal target is 85%; guards act when MemAvailable drops below ~9 GiB.
-- Every VM, test, benchmark and emulator process runs under a memory and wall-clock bound (`tools/guard/guarded.sh`, `tools/guard/ramguard.sh`; VM-side `ACOS_HOST_RSS_MAX` and `ACOS_WALL_MAX_SECS` with structured errors `HOST_MEMORY_LIMIT` / `TIMEOUT`).
+- Every VM, test, benchmark and emulator process runs under a memory and wall-clock bound (`tools/guard/guarded.sh`, `tools/guard/ramguard.sh`; VM-side `RAYDO_HOST_RSS_MAX` and `RAYDO_WALL_MAX_SECS` with structured errors `HOST_MEMORY_LIMIT` / `TIMEOUT`).
 - Resources are released as soon as they are no longer needed: processes, fds, temp dirs, scratch artifacts, finished agents, merged worktrees.
 - Orchestrator checks `free -m` before dispatching a parallel wave and gives every implementer the bounded-run rule.
-- Incident that motivated this: a debug `acos run-dex` of 01_hello ran for about 2.8 h and reached 45 GB RSS (see docs/FINDINGS.md). It was killed by hand.
+- Incident that motivated this: a debug `raydo run-dex` of 01_hello ran for about 2.8 h and reached 45 GB RSS (see docs/FINDINGS.md). It was killed by hand.
 - **Implementation (W12, 2026-11-10).**
-  - `acos-vm::limits::HostGuard` enforces `ACOS_HOST_RSS_MAX` (default 2 GiB -> structured `HOST_MEMORY_LIMIT`) and `ACOS_WALL_MAX_SECS` (default 600 -> structured `TIMEOUT`). Sampled on allocation/GC thresholds and once per scheduler turn (RSS read throttled to 100 ms) and on the blocking looper pump, so it holds independently of `ACOS_HEAP_MAX`. Documented in `docs/AGENT_API.md` §16.
-  - **Root cause.** The vm-perf merge rewrote `interp.rs::run_batch` and omitted `ThreadStatus::Parked` from its yield condition; `interp::run` then reset the current thread to `Runnable` on its periodic pre-emption. A looper thread parked in `nativePollOnce` was therefore re-run forever at 100% host CPU once the VM held more than one thread, never reaching the blocking `pump`; the VM had no host-side ceiling, so the runaway was unbounded. Fixed by yielding on `Parked` and only pre-empting a thread that is still `Running`. Regression: `acos-vm` `tests/looper_cpu_mt.rs`, `tests/host_limits.rs`, and the `limits.rs` unit tests (the MT CPU test fails 308->808 ticks with the original code).
+  - `raydo-vm::limits::HostGuard` enforces `RAYDO_HOST_RSS_MAX` (default 2 GiB -> structured `HOST_MEMORY_LIMIT`) and `RAYDO_WALL_MAX_SECS` (default 600 -> structured `TIMEOUT`). Sampled on allocation/GC thresholds and once per scheduler turn (RSS read throttled to 100 ms) and on the blocking looper pump, so it holds independently of `RAYDO_HEAP_MAX`. Documented in `docs/AGENT_API.md` §16.
+  - **Root cause.** The vm-perf merge rewrote `interp.rs::run_batch` and omitted `ThreadStatus::Parked` from its yield condition; `interp::run` then reset the current thread to `Runnable` on its periodic pre-emption. A looper thread parked in `nativePollOnce` was therefore re-run forever at 100% host CPU once the VM held more than one thread, never reaching the blocking `pump`; the VM had no host-side ceiling, so the runaway was unbounded. Fixed by yielding on `Parked` and only pre-empting a thread that is still `Running`. Regression: `raydo-vm` `tests/looper_cpu_mt.rs`, `tests/host_limits.rs`, and the `limits.rs` unit tests (the MT CPU test fails 308->808 ticks with the original code).
   - `tools/guard/guarded.sh` is the mandatory bounded wrapper (`systemd-run` `MemoryMax`/swap-off, `ulimit -v` fallback, `timeout`, process-group kill, scratch cleanup); `tools/verify/diff-dexprogs.sh`, `tools/bench/bench-vm.sh` and `tools/build-*.sh` invoke it; `tools/guard/ramguard.sh` is the host watchdog. See `tools/README.md`.
-  - Resources are freed on every exit path: `guarded.sh` kills the whole process group and removes its scratch; `diff-dexprogs.sh` uses `target/tmp/` and traps its removal; `bench-vm.sh` removes `target/tmp/acos-bench`; `ramguard.sh` logs to `results/tmp/ramguard.log`.
+  - Resources are freed on every exit path: `guarded.sh` kills the whole process group and removes its scratch; `diff-dexprogs.sh` uses `target/tmp/` and traps its removal; `bench-vm.sh` removes `target/tmp/raydo-bench`; `ramguard.sh` logs to `results/tmp/ramguard.log`.
 
 ### ADR-0018 note — native loader sandbox gap (W35-A, 2026-11-10)
 
 Status: accepted as a **limitation**, not a solution.
 
-- `acos-native-loader` maps guest ELF `PROT_EXEC` and runs it **in the host
+- `raydo-native-loader` maps guest ELF `PROT_EXEC` and runs it **in the host
   process**. There is no seccomp filter, landlock rule, user/mount namespace or
   separate sandbox process, so a loaded `.so` gets the host syscall surface.
 - Path confinement is now enforced (`LoaderConfig::allow_host_paths`, default
@@ -525,8 +525,8 @@ Status: accepted as a **limitation**, not a solution.
   until the mapped code runs under a seccomp/landlock sandbox. Today the only
   entry point is `jni_glue::load_library_impl`, which raises
   `UNSUPPORTED_JAVA_API` when no JNI host is installed, and no workspace crate
-  depends on `acos-jni`; only its own tests/examples exercise the loader. Do not
-  wire native loading into `acos run`/`verify` without the sandbox.
+  depends on `raydo-jni`; only its own tests/examples exercise the loader. Do not
+  wire native loading into `raydo run`/`verify` without the sandbox.
 - Enforcement point: the default `LoaderConfig` refuses out-of-root paths; a
   future product path must additionally refuse to load native code unless an
   explicit sandbox feature is enabled. See `HONESTY_AUDIT.md` #1/§2 rank 1.
@@ -536,24 +536,24 @@ Status: accepted as a **limitation**, not a solution.
 Status: the ADR-0018 note's product ban is **conditionally lifted** behind an
 opt-in flag plus the ADR-0022 confinement layer; the default remains off.
 
-- **Opt-in.** `ACOS_NATIVE=1` (or `acos launch --native`) enables APK native
+- **Opt-in.** `RAYDO_NATIVE=1` (or `raydo launch --native`) enables APK native
   code for one launch process. Default is off until the security review passes,
   exactly as the W35-A note required.
 - **ABI gate.** Before anything is extracted or mapped, the APK's `lib/<abi>/`
   directories are compared with the host ABI (`x86_64`). An APK with native
   code only for other ABIs fails with `UNSUPPORTED_ABI` naming every ABI it does
-  provide (`acos-apk::Apk::check_native_abi`, `HOST_ABI`).
-- **Never trust names.** `acos-apk::Apk::extract_native_lib(s)` copies a `.so`
+  provide (`raydo-apk::Apk::check_native_abi`, `HOST_ABI`).
+- **Never trust names.** `raydo-apk::Apk::extract_native_lib(s)` copies a `.so`
   into the app's VFS lib directory only after validating the ABI and file name
   as single path components; `..`, `/`, `\` and NUL are `ZIP_SLIP`. The written
   path is re-checked to stay a direct child of the destination. Stored vs
   deflated entries and their in-APK `data_offset` are retained so the
   uncompressed case can be mapped `fd+offset` rather than copied (loader-side
   `android_dlopen_ext` mmap is the follow-up).
-- **Confinement precedes guest code.** `acos-native-loader` already refuses to
-  map a guest `.so` unless `acos_sandbox::confinement_active()` is true
+- **Confinement precedes guest code.** `raydo-native-loader` already refuses to
+  map a guest `.so` unless `raydo_sandbox::confinement_active()` is true
   (`LoaderConfig::require_confinement`, ADR-0022). The launch gate calls
-  `acos_sandbox::confine` in the launch process *before* the session worker
+  `raydo_sandbox::confine` in the launch process *before* the session worker
   thread is spawned, because seccomp is installed with `TSYNC` and must run while
   single-threaded. If a required layer is unavailable the launch fails closed
   with `CONFINEMENT_UNAVAILABLE`; no native code is loaded.
@@ -565,7 +565,7 @@ opt-in flag plus the ADR-0022 confinement layer; the default remains off.
 - **Not yet wired.** Extracting on-demand at the `System.loadLibrary` call site
   into the VFS lib dir, and MCP parity for `--native`, remain open; the loader
   already accepts the APK `lib/<abi>/` bytes and enforces confinement, so the
-  product `acos`/MCP launch path still needs the JNI runtime attached. Until
+  product `raydo`/MCP launch path still needs the JNI runtime attached. Until
   then `--native` proves the ABI/confinement gate and fails closed, and no
   runtime `System.loadLibrary` reaches untrusted ELF code.
 
@@ -575,19 +575,19 @@ Status: accepted, narrows ADR-0002/ADR-0014 without rewriting them.
 
 - **One ABI-miss code.** `UNSUPPORTED_ABI` is the code for "the APK ships
   native code, but none for this host's ABI". The CLI gate (commit 3f3b114)
-  already did this; the daemon RN backend (`acos-runtime::RnSessionError`) and
-  the Flutter session (`acos-jni::FlutterSessionError`) now report it too
+  already did this; the daemon RN backend (`raydo-runtime::RnSessionError`) and
+  the Flutter session (`raydo-jni::FlutterSessionError`) now report it too
   instead of `WRONG_ABI`. The MCP `launch` path is therefore consistent with
-  `acos launch` regardless of route.
-- **`WRONG_ABI` kept, narrowly.** It remains the `acos-native-loader` code for
+  `raydo launch` regardless of route.
+- **`WRONG_ABI` kept, narrowly.** It remains the `raydo-native-loader` code for
   one ELF whose `e_machine`/class is not what the in-process loader executes.
   That is a different condition (a mapped library, not an APK-level ABI
   inventory), and changing it would alter the loader policy contract and its
   `policy` test; the ADR-0014 note above is retained for history.
-- **Landlock is its own family.** `acos-art::Error::LandlockUnavailable`
+- **Landlock is its own family.** `raydo-art::Error::LandlockUnavailable`
   (stable code `LANDLOCK_UNAVAILABLE`) replaces reusing
   `Error::SeccompUnavailable` for the S6 guest ruleset, and the code is in
-  `acos-protocol::ErrorCode`. The seccomp filter and the Landlock ruleset still
+  `raydo-protocol::ErrorCode`. The seccomp filter and the Landlock ruleset still
   ship in one guard bundle, but a filesystem-confinement failure is now
   distinguishable from a syscall-filter failure in logs and JSON.
 - **One table.** `docs/ERROR_CODES.md` lists code, meaning, component and exit
@@ -598,14 +598,14 @@ Status: accepted, narrows ADR-0002/ADR-0014 without rewriting them.
 Status: accepted, implements the W59-A/E1 rule on the ART route without changing it.
 
 - **Context.** The E1 note above made every *route* report one code, but on the
-  ART path `acos-art` still logged `NativeLibInstall::UnsupportedAbi` and started
+  ART path `raydo-art` still logged `NativeLibInstall::UnsupportedAbi` and started
   the guest ("the guest must still fail with its own `UnsatisfiedLinkError`").
   The caller therefore saw `GUEST_EXITED` (or `INTERNAL` on the older path) for
   an APK the documentation says is `UNSUPPORTED_ABI` (REL3a §3, goal 4).
-- **Decision.** The ABI decision is made from the APK index in `acos-apk`
-  (`Apk::abi_gate()`) and enforced in `acos-art` at the `native-libs` stage —
-  before the image, props, logd or any guest process — so `acos launch/verify
-  --engine art`, `acos serve` sessions and MCP `acos_launch/acos_verify` all get
+- **Decision.** The ABI decision is made from the APK index in `raydo-apk`
+  (`Apk::abi_gate()`) and enforced in `raydo-art` at the `native-libs` stage —
+  before the image, props, logd or any guest process — so `raydo launch/verify
+  --engine art`, `raydo serve` sessions and MCP `raydo_launch/raydo_verify` all get
   `UNSUPPORTED_ABI`, `status: "unsupported"`, `retryable: false` and
   `details.apk_abis`/`host_abi`/`libs_sample`. Nothing is a pass.
 - **The rule is AOSP's, per package.** `PackageManager` chooses one ABI for the
@@ -629,27 +629,27 @@ Status: accepted, implements the W59-A/E1 rule on the ART route without changing
 Status: accepted (2026-11-10), based on research/render-fidelity/REPORT.md.
 
 - Measured per-glyph coverage error vs the real device screenshot (positions removed): tiny-skia no AA 0.0582 mean, tiny-skia + AA 0.0458, HarfBuzz + FreeType (no hinting, grayscale) 0.0163, Skia m157 CPU 0.0549 (and +12.5% ink). Android 14 uses Skia m112/m124; no skia-safe release maps to it, and building AOSP Skia/Minikin from source is a multi-day, >1 GB port.
-- Decision: keep the Rust renderer (acos-render), replace glyph rasterisation with FreeType (FT_LOAD_NO_HINTING | FT_LOAD_RENDER, grayscale A8 masks) shaped by rustybuzz (HarfBuzz port), blit masks in acos-render. Fix Paint::default().anti_alias (Android's Paint() has ANTI_ALIAS_FLAG; current default renders text with 2 grey levels).
+- Decision: keep the Rust renderer (raydo-render), replace glyph rasterisation with FreeType (FT_LOAD_NO_HINTING | FT_LOAD_RENDER, grayscale A8 masks) shaped by rustybuzz (HarfBuzz port), blit masks in raydo-render. Fix Paint::default().anti_alias (Android's Paint() has ANTI_ALIAS_FLAG; current default renders text with 2 grey levels).
 - Keep revisiting if shadows/layers/filters parity (non-text) becomes the dominant error; then re-evaluate a pinned Skia CPU path.
 - Licence: FreeType under FTL, HarfBuzz MIT.
 
-## ADR-0020 — SQLite engine boundary: vendored `rusqlite` in a new `acos-sqlite` crate
+## ADR-0020 — SQLite engine boundary: vendored `rusqlite` in a new `raydo-sqlite` crate
 
 Status: accepted (W49-A, 2026-11-10), supersedes no previous decision.
 
 - **Context.** The `android.database.sqlite` framework path
   (`SQLiteDatabase` → `SQLiteConnectionPool` → `SQLiteConnection.native*`,
   plus `CursorWindow.native*`) is pure Java over a C engine. G-03 in
-  `results/dogfood/GAPS.md` records that ACOS had no SQLite code at all, so the
+  `results/dogfood/GAPS.md` records that Raydo had no SQLite code at all, so the
   `sqlite-crud` fixture and any DB-using app stopped at the first native.
 - **Decision.** Link the SQLite C amalgamation through the audited
   `rusqlite` wrapper (feature `bundled`, crate `rusqlite = "0.37"`), isolated
-  in the new `crates/acos-sqlite`. `acos-vm` keeps `#![forbid(unsafe_code)]`;
+  in the new `crates/raydo-sqlite`. `raydo-vm` keeps `#![forbid(unsafe_code)]`;
   the FFI unsafe lives only in the external `rusqlite` / `libsqlite3-sys`
-  dependencies, and `acos-sqlite`'s own code is also
-  `#![forbid(unsafe_code)]`. No ACOS crate other than `acos-sqlite` links
+  dependencies, and `raydo-sqlite`'s own code is also
+  `#![forbid(unsafe_code)]`. No Raydo crate other than `raydo-sqlite` links
   SQLite. Licences: SQLite is public domain; `rusqlite` is MIT.
-- **Why not directly in `acos-vm`.** `rusqlite::Statement` borrows its
+- **Why not directly in `raydo-vm`.** `rusqlite::Statement` borrows its
   `Connection`, so statement lifetime would force self-referential or raw
   pointer handling inside the interpreter crate. The facade keeps the FFI and
   its lifetime rules in one place and exposes an owned, statement-oriented API.
@@ -668,13 +668,13 @@ Status: accepted (W49-A, 2026-11-10), supersedes no previous decision.
   natives (`nativeExecuteForBlobFileDescriptor`, `nativeRegisterCustom*`,
   parcel/`SQLiteDebug` paths) stay structured `UNSUPPORTED_JAVA_API` — never a
   faked result.
-- **Evidence.** `crates/acos-vm/tests` + `fixtures/dexprogs/28_sqlite_basic`
+- **Evidence.** `crates/raydo-vm/tests` + `fixtures/dexprogs/28_sqlite_basic`
   (create/insert/query/update/delete, commit/rollback, UNIQUE/NOT NULL,
   BLOB/type/NULL, BINARY/NOCASE). Captured from the real API-34 x86_64 ART
   (`app_process`, because the framework natives are registered by
   `AndroidRuntime` and not by `dalvikvm64`):
   `fixtures/expected-art/dexprogs/28_sqlite_basic.stdout` is byte-identical to
-  the ACOS run, over three deterministic ART runs.
+  the Raydo run, over three deterministic ART runs.
   `tools/verify/diff-dexprogs.sh --corelib real` = 28 pass / 0 fail / 0 unsupported.
 
 ## ADR-0021 — JNI native OS-thread attach: process-global slots + owner-bound VM (W54-A)
@@ -683,8 +683,8 @@ Status: accepted (2026-11-11), workstream 3 of cross-platform apps.
 
 - **Context.** Complex native engines (Hermes, the Flutter engine, fbjni) call
   `AttachCurrentThread` from OS threads created with `pthread_create`, then make
-  JNI calls with a per-thread `JNIEnv`. ACOS runs one VM on one host thread;
-  `acos-vm` is `#![forbid(unsafe_code)]` and `Rc`/`RefCell`-based, so its state
+  JNI calls with a per-thread `JNIEnv`. Raydo runs one VM on one host thread;
+  `raydo-vm` is `#![forbid(unsafe_code)]` and `Rc`/`RefCell`-based, so its state
   is neither `Send` nor `Sync`. The previous `AttachCurrentThread` returned the
   owner's environment unconditionally and `GetEnv` always succeeded, which is
   wrong on a native thread.
@@ -705,7 +705,7 @@ Status: accepted (2026-11-11), workstream 3 of cross-platform apps.
   and a suspend protocol) that cannot be landed safely inside the W54-A window.
   The API surface and per-thread attach shipped now are the safe subset; the
   broker is the follow-up.
-- **Evidence.** `fixtures/jni/acos_jni_slots.c` spawns a real `pthread` and
+- **Evidence.** `fixtures/jni/raydo_jni_slots.c` spawns a real `pthread` and
   asserts `GetEnv == JNI_EDETACHED` → `AttachCurrentThread == JNI_OK` → same-env
   `GetEnv == JNI_OK` → `DetachCurrentThread == JNI_OK` → `JNI_EDETACHED`
   (`jni_native_fixture`, bit 10). `jni_slots::javavm_attach_getenv_and_versions`
@@ -718,45 +718,45 @@ brokered re-entrant mutex now* has landed.
 
 - **Decision.** An attached native OS thread that owns no `*mut Vm` no longer
   fails VM-touching slots with `JNI_NO_VM`. It enqueues a request in
-  `acos-jni/src/broker.rs` and blocks on a `Condvar` for the reply. The owner
+  `raydo-jni/src/broker.rs` and blocks on a `Condvar` for the reply. The owner
   drains the queue at two safe points: the interpreter/`run_inner` loop (via the
-  safe Rust hook `acos-vm/src/natives/safe_point.rs`) and an explicit nested
-  pump while the owner is itself blocked in a native call (`acos_jni_broker_pump`
+  safe Rust hook `raydo-vm/src/natives/safe_point.rs`) and an explicit nested
+  pump while the owner is itself blocked in a native call (`raydo_jni_broker_pump`
   / `JniRuntime::pump_broker`). This makes synchronous
   owner→native→worker→Java→owner patterns terminate instead of deadlocking.
 - **Invariant.** The `Vm` is still only dereferenced by its owner thread. A
   worker's forced thread id lets the owner run the slot against the worker's
   reference frames and pending-exception slot, which the owner owns and frees on
-  `Detach`. The safe-point hook is re-entrancy-guarded. `acos-vm` remains
-  `#![forbid(unsafe_code)]`; `unsafe` is confined to `acos-jni/src/broker.rs`
+  `Detach`. The safe-point hook is re-entrancy-guarded. `raydo-vm` remains
+  `#![forbid(unsafe_code)]`; `unsafe` is confined to `raydo-jni/src/broker.rs`
   with `SAFETY` comments.
 - **Errors and limits.** Java exceptions are marshalled back through the
   worker's `ExceptionCheck`/`ExceptionOccurred`; broker faults become structured
   errors; an unserviced reply is `JNI_BROKER_TIMEOUT` (default 5 s,
-  `ACOS_JNI_BROKER_TIMEOUT_MS`). A worker that never issues a VM request owns no
+  `RAYDO_JNI_BROKER_TIMEOUT_MS`). A worker that never issues a VM request owns no
   frames and detaches without a round trip.
-- **Evidence.** `crates/acos-jni/tests/jni_broker.rs` (7 tests, incl. 8 workers ×
+- **Evidence.** `crates/raydo-jni/tests/jni_broker.rs` (7 tests, incl. 8 workers ×
   1000 calls, GC stress with held local/global refs, balanced reference
   accounting, and the Java-throw path) plus the NDK fixture
-  `acos_jni_test_broker_worker` driven by
+  `raydo_jni_test_broker_worker` driven by
   `jni_native_fixture::native_fixture_worker_brokers_java_call`. Green 20× under
-  `ACOS_GC_STRESS=1`; `clippy -D warnings` on `acos-jni`; workspace check and
+  `RAYDO_GC_STRESS=1`; `clippy -D warnings` on `raydo-jni`; workspace check and
   `diff-dexprogs --corelib real` all pass.
 
 ---
 
-## ADR-0022 — Native confinement layer: `acos-sandbox`, no sudo, fail closed
+## ADR-0022 — Native confinement layer: `raydo-sandbox`, no sudo, fail closed
 
 Status: accepted (W53-A, 2026-11-11), supersedes the ADR-0018 note's
 "native loader sandbox gap" as a *limitation* (the gap is now closed by a
 layer; product wiring is still pending).
 
-- **Context.** `acos-native-loader` maps guest ELF `PROT_EXEC` and runs it in
+- **Context.** `raydo-native-loader` maps guest ELF `PROT_EXEC` and runs it in
   the host process. The ADR-0018 note recorded that this is unsandboxed and
   therefore disabled for product paths. Cross-platform apps (workstream 1)
   need a confinement layer before an untrusted APK `.so` can run inside the
-  ACOS session process, with **no sudo and no kernel/system changes**.
-- **Decision.** Add `crates/acos-sandbox`, the *only* ACOS crate allowed to
+  Raydo session process, with **no sudo and no kernel/system changes**.
+- **Decision.** Add `crates/raydo-sandbox`, the *only* Raydo crate allowed to
   hold the `unsafe`/`libc` calls needed to enter a sandbox. It exposes a
   capability probe (`probe`, `Capabilities`), a profile (`ConfineProfile`), an
   orchestrator (`confine`) and a live fork probe (`probe_live`). Layers, in
@@ -795,9 +795,9 @@ layer; product wiring is still pending).
   `LoaderError::ConfinementRequired` (code `CONFINEMENT_UNAVAILABLE`) unless
   the process reports confinement. Trusted in-process tests use the
   clearly-named `LoaderConfig::for_tests_without_confinement()`; product paths
-  must not. `acos sandbox-probe` reports capabilities and a live layer report
+  must not. `raydo sandbox-probe` reports capabilities and a live layer report
   as JSON.
-- **Evidence.** `cargo test -p acos-sandbox` runs `sandbox_child` as a separate
+- **Evidence.** `cargo test -p raydo-sandbox` runs `sandbox_child` as a separate
   process and asserts, with confinement on, that `exec`, `ptrace`,
   `process_vm_readv`, `socket(AF_INET)`, and open/write outside the allowed
   roots fail while threads, `mmap(PROT_EXEC)`, `futex`, read of the read-only
@@ -840,7 +840,7 @@ layer; product wiring is still pending).
   residual risk is only that a guest can reserve more address space before
   `ENOMEM`. Recommendation for the product profile: keep a finite bound but
   size it for the native-engine reservation (8-16 GiB) rather than 4 GiB, or
-  give `acos-jni` an engine-aware `ConfineProfile`. W93-A did **not** change
+  give `raydo-jni` an engine-aware `ConfineProfile`. W93-A did **not** change
   the product default (other workstreams depend on it); the per-run override is
   recorded here.
 
@@ -848,16 +848,16 @@ layer; product wiring is still pending).
 
 **Status:** accepted (2026-11-11).
 
-**Context.** The typed-IR tier (`crates/acos-vm/src/exec.rs`, ADR-0013 / §8.9)
+**Context.** The typed-IR tier (`crates/raydo-vm/src/exec.rs`, ADR-0013 / §8.9)
 decoded loop bodies into a compact `Op` stream and ran them in a tight `match`
 loop. `new-instance`, `new-array`, `const-string`, and every `invoke-*` lowered
 to `Op::Fallback`: the loop stopped before them and the general interpreter ran
 one instruction. On the allocation/GC programs this left `BenchAlloc` ~2x and
 `BenchGc` ~4.4x behind `java -Xint`, and the tier stayed opt-in
-(`ACOS_EXEC=ir`).
+(`RAYDO_EXEC=ir`).
 
 **Decision.** Run the VM-touching slow ops inside the tier through a trampoline
-and make the tier the default execution path, with `ACOS_EXEC=interp` (also
+and make the tier the default execution path, with `RAYDO_EXEC=interp` (also
 `off`/`0`) as the escape hatch.
 
 * `Op::NewInstance`, `Op::NewArray`, `Op::ConstString` and `Op::Invoke` are
@@ -869,7 +869,7 @@ and make the tier the default execution path, with `ACOS_EXEC=interp` (also
 * GC safety is preserved by construction: the frame never leaves
   `vm.threads[t].frames`, so its `regs`/`refs` are visible to the mark phase at
   every allocation, and the destination is written before any further
-  allocation. `ACOS_GC_STRESS=1` passes 27/27.
+  allocation. `RAYDO_GC_STRESS=1` passes 27/27.
 * `invoke` positions the frame at the invoke, pushes the callee, and returns to
   the scheduler so the callee body runs; the caller's pc is advanced by
   `pop_frame` as before. A generic `Op::Fallback` (monitor, switch, check-cast,
@@ -877,7 +877,7 @@ and make the tier the default execution path, with `ACOS_EXEC=interp` (also
   catch-table and resolution-error semantics are unchanged.
 
 **Evidence** (release, 5 interleaved rounds, `vmbench` min, host 32 threads,
-`ACOS_CORELIB` default; `results/bench/w73a-ir-before.json` /
+`RAYDO_CORELIB` default; `results/bench/w73a-ir-before.json` /
 `w73a-ir-after.json`):
 
 | Program | IR off (ms) | IR on (ms) | speedup |
@@ -900,8 +900,8 @@ the tier never applies to it (the row is the `enabled()` check alone).
 
 * `tools/verify/diff-dexprogs.sh --corelib real`: 27/27 normal and `--gc-stress`, IR on
   and off.
-* `crates/acos-vm/tests/ir_equivalence.rs`, `cargo test -p acos-vm`,
-  `cargo clippy -p acos-vm --lib --tests -- -D warnings`, and
+* `crates/raydo-vm/tests/ir_equivalence.rs`, `cargo test -p raydo-vm`,
+  `cargo clippy -p raydo-vm --lib --tests -- -D warnings`, and
   `cargo check --workspace --all-targets`: green.
 
 **Consequences.** The tier is the default; the general interpreter remains
@@ -938,7 +938,7 @@ missed every probe and fell through to the tuple-keyed `dispatch_cache`
   therefore every `Option<Object>` slot moved per allocation/free) shrinks.
 * `take_field_vec` uses `clear` + `resize` instead of `resize` + `fill`.
 
-**Evidence** (`results/bench/w89a-after.json`; 5 interleaved `acos run-dex`
+**Evidence** (`results/bench/w89a-after.json`; 5 interleaved `raydo run-dex`
 rounds, min of each config, host JVM 17 `-Xint`; supplementary in-process
 `vmbench` best-of-8 is more stable):
 
@@ -962,11 +962,11 @@ dispatch or mark/sweep (measured `gc_ms` is ~7% of `BenchGc`), so a size-class
 arena remains the next lever.
 
 **Consequences.** Fused dispatch and the 4-way cache are on by default; no new
-`unsafe` (crate still `#![forbid(unsafe_code)]`). `cargo test -p acos-vm`,
+`unsafe` (crate still `#![forbid(unsafe_code)]`). `cargo test -p raydo-vm`,
 clippy `-D warnings --no-deps`, `cargo check --workspace --all-targets`, and
 `tools/verify/diff-dexprogs.sh --corelib real` 27/27 normal + `--gc-stress` are green.
 
-## ADR-0025 — Software GLES2/EGL substrate inside the guest (`acos-gles`)
+## ADR-0025 — Software GLES2/EGL substrate inside the guest (`raydo-gles`)
 
 **Context.** Third-party native libraries (Flutter's legacy GL backend, React
 Native GL modules, any NDK app that links `libGLESv2.so`) call the real EGL/GLES
@@ -976,7 +976,7 @@ from a driver we cannot audit.
 
 **Decision.** Provide a Rust implementation of the GLES2 subset those engines
 actually use, installed into the confined guest process by the native loader
-(`acos-jni::ndk_host`, `gles_host`) and linked as `libEGL.so`/`libGLESv2.so`.
+(`raydo-jni::ndk_host`, `gles_host`) and linked as `libEGL.so`/`libGLESv2.so`.
 It is also usable in-process by the renderer tests. Rules:
 
 * A GLSL ES 1.00 interpreter parses and evaluates shader source per vertex /
@@ -1007,7 +1007,7 @@ ART reference captures (`results/render/`), not against a device GPU.
    root and per-session memory limit (ZS F1–F3, needed for verification
    correctness, not only security). It becomes the default when it wins on the
    real agent loop at N=10 (Z7 gate: ≥25 % whole-system vs the optimised current
-   path, incl. the shared boot image) with 0 false passes. Owner view: ACOS is a
+   path, incl. the shared boot image) with 0 false passes. Owner view: Raydo is a
    test/verification environment with no real users, so hostile-APK hardening is
    not a blocker beyond protecting the host. Host-protecting kernel layers
    (bwrap, seccomp, Landlock) stay on every child.
@@ -1022,7 +1022,7 @@ ART reference captures (`results/render/`), not against a device GPU.
 4. **Boot image default = `shared-fixed`, built once and cached on disk** (reused
    across serves; rebuilt only when the system image changes). Image ASLR is
    given up (owner accepted). `lz4` stays selectable.
-5. **ACOS `settle: fast` stays an opt-in agent navigation mode; it never backs a
+5. **Raydo `settle: fast` stays an opt-in agent navigation mode; it never backs a
    pass and benchmark headline rows are strict.** The bench loop's reset step
    stays strict (M6 341 ms vs the 300 ms target is accepted; the zygote is the
    route to a faster reset). Separate rule: orchestration never uses the Claude
@@ -1048,10 +1048,10 @@ the tracked benchmark metrics (M4–M8) at parity with the viewer off.
 
 **Decisions.**
 
-1. **Viewer surface = a local browser page** (`acos view`, 127.0.0.1 only, random token in the URL).
+1. **Viewer surface = a local browser page** (`raydo view`, 127.0.0.1 only, random token in the URL).
    It works in T3 Code's built-in preview pane, any browser, and needs no native window.
 2. **Frames stream only while a viewer is connected.** Every live session registers cheap metadata
-   (`$XDG_RUNTIME_DIR/acos/live/<id>.json`: agent/client, project dir, APK, activity, stream
+   (`$XDG_RUNTIME_DIR/raydo/live/<id>.json`: agent/client, project dir, APK, activity, stream
    socket); the launcher's frame tap does nothing (one atomic check) with no subscriber. With a
    subscriber: half-resolution (540×1200) lossy frames (JPEG/WebP) from the C1 compositor's latest
    frame, encoded on a separate thread, ≤ 15 fps, drop-latest, never blocking the compositor or an
@@ -1063,7 +1063,7 @@ the tracked benchmark metrics (M4–M8) at parity with the viewer off.
    is not enough.
 4. **Metro: a single-port forwarder, opt-in per session.** The sandbox keeps `--unshare-net`; one
    forwarder maps guest 127.0.0.1:8081 to the host Metro port (like `adb reverse`), nothing else.
-   Requires the app's debug build (owner's agents build it; ACOS consumes). Dev-mode RN launch
+   Requires the app's debug build (owner's agents build it; Raydo consumes). Dev-mode RN launch
    latency is tracked as its own metric (edit→changed-frame target ≤ ~1.5 s), never mixed into the
    release-build metrics. A one-hour spike answers the risks first (dev-server host detection,
    Hermes dev mode / Fast Refresh / LogBox inside the sandbox, Gradle debug build offline).
@@ -1090,17 +1090,17 @@ vs 43 % (n = 120/120) — noise.
 1. Fast-settle metrics are gated on the **pooled 5 %-trimmed mean** (+5 % and +2 ms) from raw
    samples (`tools/bench/ab-compare.py`), with a ≥ 10 pp drop in first-slot share flagged for a
    look. The old median-of-p50s gate is still printed beside it and still gates strict metrics.
-2. The bench takes 40 fast samples per rep by default (+~57 s/rep; `--fast-reps` / `ACOS_BENCH_FAST_REPS`).
+2. The bench takes 40 fast samples per rep by default (+~57 s/rep; `--fast-reps` / `RAYDO_BENCH_FAST_REPS`).
 3. Ship v0.2.1 (main = int-021): no metric regresses under either gate; M5 −57 %, M8 form fast −28 %.
 4. The FB2 placeholder verdict and the VIEW1 live view are NOT in v0.2.1: both reviews returned
    "merge after fixes" (FB2c, VIEW1c in flight).
 
 ## ADR-0029 — Service modules: attachable Android building blocks (owner + orchestrator, 2026-11-16)
 
-**Context.** The RefApp floating-button run showed ACOS covered ~15 % of a real change: no
+**Context.** The RefApp floating-button run showed Raydo covered ~15 % of a real change: no
 accessibility service, overlay windows, second app, intents, WebView, network, notifications,
 permissions, rotation or sensors. Today ~50 services are registered lazily in
-`crates/acos-services/src/registry.rs`; unknown names return null. Owner: every missing service must
+`crates/raydo-services/src/registry.rs`; unknown names return null. Owner: every missing service must
 be buildable and attachable/detachable per session like building blocks. Full plan:
 `docs/PLAN_2026-11-16.md`.
 
@@ -1108,16 +1108,16 @@ be buildable and attachable/detachable per session like building blocks. Full pl
 1. A *module* owns a set of Android system pieces and has a manifest (provides, requires, profiles,
    RAM/startup budget, security class, control ops, `hot` or `at-launch`). Today's services are the
    always-attached `core` module.
-2. Profiles: `off`, `stub`, `scripted`, `real`. Interface in `acos-services`: `attach`, `detach`,
+2. Profiles: `off`, `stub`, `scripted`, `real`. Interface in `raydo-services`: `attach`, `detach`,
    `control`, `report`, on the existing `ServiceHost::register` seam. Detach leaves no registration,
    thread, fd or socket.
 3. Unattached known names answer with a tombstone: `UNSUPPORTED_ANDROID_API` naming the module and the
    attach call. Never a silent null presented as a phone, never a fake success.
-4. API: `acos_launch {services:[...]}`, scenario `services:` block, `acos_services`
-   (attach/detach/list/status, `hot` modules only on live sessions), `acos_service_ctl`.
+4. API: `raydo_launch {services:[...]}`, scenario `services:` block, `raydo_services`
+   (attach/detach/list/status, `hot` modules only on live sessions), `raydo_service_ctl`.
 5. Verdicts list attached modules and profiles; a pass relying on `stub`/`scripted` says so; an
    assertion needing an `off` module is `unsupported`.
-6. `acos_capabilities` and help limits are generated from the module registry.
+6. `raydo_capabilities` and help limits are generated from the module registry.
 7. Conformance kit per module: manifest valid; attach/detach twice returns RAM, threads, fds to
    baseline; honest-report test; negative test; N=20 density within budget.
 8. Foundations: module framework, window layer stack in C1 (absorbs ROT9), multi-process sessions
@@ -1130,11 +1130,11 @@ be buildable and attachable/detachable per session like building blocks. Full pl
 
 **Decision.**
 1. The session keeps its network namespace; `pasta` (passt, rootless) provides a NATed interface,
-   bundled static in the install (GPL-2 licence shipped), checked by `acos doctor`.
+   bundled static in the install (GPL-2 licence shipped), checked by `raydo doctor`.
 2. seccomp allows `AF_INET`/`AF_INET6` only when the network module is attached.
 3. No route to host loopback or the LAN gateway by default (`--no-map-gw`); host ports only when named
    (Metro 8081 in v0.5.0).
-4. ACOS serves `/dev/socket/dnsproxyd` (netd replacement); the image ships the AOSP CA store.
+4. Raydo serves `/dev/socket/dnsproxyd` (netd replacement); the image ships the AOSP CA store.
 5. Connectivity reports a validated internet network; hot controls: offline/online, latency/loss,
    optional HAR recording proxy.
 6. Default profile `real` only if the spike A/B shows no regression in cold launch, warm launch,
@@ -1147,7 +1147,7 @@ be buildable and attachable/detachable per session like building blocks. Full pl
 separate renderer process and a hwui GPU functor and would cost ~150–250 MiB per session.
 
 **Decision.**
-1. ACOS ships its own WebView provider package, loaded by the framework's `WebViewFactory`. It
+1. Raydo ships its own WebView provider package, loaded by the framework's `WebViewFactory`. It
    implements `android.webkit` by driving a pinned `chrome-headless-shell` (Chrome for Testing,
    installer download with checksum) on the host over the DevTools protocol, through the host broker.
    The guest never sees a raw DevTools socket. Chromium runs in its own bwrap sandbox and follows the
@@ -1155,7 +1155,7 @@ separate renderer process and a hwui GPU functor and would cost ~150–250 MiB p
 2. Frames are painted into the View at its size and density; touch, scroll and IME go through
    DevTools input; `evaluateJavascript` and `addJavascriptInterface` (bindings + shim) work both
    ways; request interception backs `shouldOverrideUrlLoading`/`shouldInterceptRequest` and serves
-   `file:///android_asset` and `content://`; the page accessibility tree is merged into the ACOS UI
+   `file:///android_asset` and `content://`; the page accessibility tree is merged into the Raydo UI
    tree as virtual nodes.
 3. One Chromium per host, one browser context per session. Verdicts name the engine version and
    `fidelity` states it is host Blink, not the phone's WebView build.
@@ -1178,12 +1178,12 @@ until the package manager knows a second package, and a pre-existing `PackageInf
 (String16 arrays written where AOSP writes `writeString8Array`) desyncs `getPackageInfo` for any
 app. Decision: keep the host-Chromium design; the in-session gate is re-run in v0.4.0 right after the
 multi-package PMS foundation lands; the parcel defect is fixed in v0.3.0 as its own root-cause item
-(audit every ACOS parcelable writer against AOSP `writeToParcel`). The Android WebView APK fallback
+(audit every Raydo parcelable writer against AOSP `writeToParcel`). The Android WebView APK fallback
 stays rejected.
 
 **ADR-0031 amendment (2026-11-17, WVFAIR).** Frame production stays serialised per engine — two
 targets calling `beginFrame` at once crashed the pinned engine — but the serialisation is now a
-*fair* queue (`crates/acos-webview/src/fair.rs`), not one mutex: one attempt in flight, bounded by
+*fair* queue (`crates/raydo-webview/src/fair.rs`), not one mutex: one attempt in flight, bounded by
 750 ms while another view is waiting (2 s when the engine serves a single view, i.e. the budget it
 always had), one outstanding pull per view (coalesced), priority for the frames the input path needs,
 and structured timeouts instead of unbounded blocking. Frame pulls run on their own threads, so they
@@ -1206,13 +1206,13 @@ step; the installer carries it and the module resolves it from the image first.
    `guarded.sh` and every run script do) killed the host's engine for *every* session — the
    MERGE040A `NO_VIEW: no view <id>` plus one `render` that never answered, in another agent's run.
    `gate.rs::spawn_broker` now starts the daemon inside its **own transient scope**
-   (`systemd-run --user --scope --collect --unit=acos-webview-<endpoint tag>-<pid> …`), so the
+   (`systemd-run --user --scope --collect --unit=raydo-webview-<endpoint tag>-<pid> …`), so the
    daemon's cgroup is the unit's and nothing a session does can take it down. It keeps its
    `--idle-shutdown-secs` lifetime rule, and `--collect` unloads the unit when it exits. Where
    systemd --user is not usable the gate logs a warning and falls back to today's `setsid` (a
    session teardown then kills the engine for everyone — documented, not silent);
-   `ACOS_WEBVIEW_SCOPE=0` selects that arm explicitly. Measured (host test,
-   `cargo test -p acos-webview --test broker_scope`, both arms with the real engine): with the
+   `RAYDO_WEBVIEW_SCOPE=0` selects that arm explicitly. Measured (host test,
+   `cargo test -p raydo-webview --test broker_scope`, both arms with the real engine): with the
    scope the broker survives its session scope's SIGKILL and a second session gets a real PNG frame
    from the same engine (`broker_spawns == 0`); with the fallback the broker dies with the scope and
    the second session has to start a new engine (`broker_spawns == 1`) — the bug, pinned.
@@ -1221,7 +1221,7 @@ step; the installer carries it and the module resolves it from the image first.
    earlier branch holding the host endpoint, so a run of the new code silently measured the old
    code. The gate ⇄ daemon attach handshake is now `attach:2` and carries a **build id**
    (`version + git sha + workspace source digest`, one shared implementation in
-   `build-support/fingerprint.rs`, the same identity REL3D uses for `acos serve`); the daemon must
+   `build-support/fingerprint.rs`, the same identity REL3D uses for `raydo serve`); the daemon must
    report the same one. A daemon of another build with live sessions is left alone and the gate
    uses its own endpoint (`<dir>/broker-<source8>.sock`); with no session it stops itself and the
    gate takes `broker.sock` over. An `ok` without a build id is refused like a mismatch. The guest
@@ -1233,8 +1233,8 @@ step; the installer carries it and the module resolves it from the image first.
 1. **EOF probes no longer spin `wv-accept` or `write_attach`.** `server::read_line` and `gate::write_attach` previously ignored `Ok(0)` on `UnixStream::read` (infinite 100% CPU loop whenever a peer connected and closed without `\n`, e.g., `ServerHandle::stop`, `bind_socket`, or `main`'s race probe). Both now fail closed immediately on EOF.
 2. **An exiting broker cannot clobber its replacement.** `ServerHandle::stop` no longer calls `UnixStream::connect(&self.socket)` (the listener is nonblocking and `wv-watch` wakes via condvar), and `ServerHandle::drop` only unlinks `&self.socket` if `(st_dev, st_ino)` matches the socket it bound.
 3. **Idle mismatched brokers (`sessions == Some(0)`) are replaced within a bounded window using `SO_PEERCRED`.** When a shared daemon refuses `attach:2` with `BUILD_MISMATCH` and `sessions == 0`, the gate records `(pid, uid, starttime)` from `SO_PEERCRED` + `/proc/<pid>/stat`, waits up to `1500ms` for the peer **process** to exit completely (preventing an older unpatched daemon's delayed `ServerHandle::drop` from unlinking the newly spawned broker's socket), then sends `SIGTERM` (1500 ms wait) → `SIGKILL` (500 ms wait) to the verified same-UID peer PID if still alive before respawning on `broker.sock`.
-4. **Busy or unknown-session mismatched brokers are never killed.** When `sessions > 0`, `sessions` is unknown (`attach` refusal/timeout on a wedged listener), or the endpoint is `BrokerSource::External`, the gate leaves the existing daemon untouched and switches to the build-private socket (`<dir>/broker-<source8>.sock`), bounded by a 3 s attach I/O timeout so even a wedged old canonical daemon falls back inside the 12 s launch budget. Transient scope unit names add a monotonic sequence (`acos-webview-<tag>-<seq>-<pid>`) so retries/multi-gate processes never collide.
-5. **Per-session runtime dirs (`<runtime>/acos-wv/<pid>-<n>`) are cleaned on drop and swept when stale.** `RunDir::drop` cleans `<runtime>/acos-wv/<pid>-<n>` (covering `webview: off` and non-gate sessions where no `Gate::drop` runs), and `ArtRoot::sweep_stale_runs` sweeps leftover `<pid>-<n>` directories whose owner PID has exited.
+4. **Busy or unknown-session mismatched brokers are never killed.** When `sessions > 0`, `sessions` is unknown (`attach` refusal/timeout on a wedged listener), or the endpoint is `BrokerSource::External`, the gate leaves the existing daemon untouched and switches to the build-private socket (`<dir>/broker-<source8>.sock`), bounded by a 3 s attach I/O timeout so even a wedged old canonical daemon falls back inside the 12 s launch budget. Transient scope unit names add a monotonic sequence (`raydo-webview-<tag>-<seq>-<pid>`) so retries/multi-gate processes never collide.
+5. **Per-session runtime dirs (`<runtime>/raydo-wv/<pid>-<n>`) are cleaned on drop and swept when stale.** `RunDir::drop` cleans `<runtime>/raydo-wv/<pid>-<n>` (covering `webview: off` and non-gate sessions where no `Gate::drop` runs), and `ArtRoot::sweep_stale_runs` sweeps leftover `<pid>-<n>` directories whose owner PID has exited.
 
 ## ADR-0032 — Settle is not a pixel rule: content stability for every wait and assertion (REL3A, 2026-11-17)
 
@@ -1243,8 +1243,8 @@ the product in three ways: `wait_for` had no settle option and always ran the st
 so a screen whose pixels never stop animating could only time out (31 s `TIMEOUT`, `reason: queue` /
 `newer-store`, `animations: off` did not help); `assert_text` advertised `timeout_ms` and ignored it
 (it read the bound frame ~1 ms after the action and failed while the result list was still loading);
-and `acos_tap` answered `status: pass` with `settle.settled:false` — a false green for an agent that
-reads only `status`. MCP `acos_verify` also lacked the `animations` and `native` arguments the CLI has,
+and `raydo_tap` answered `status: pass` with `settle.settled:false` — a false green for an agent that
+reads only `status`. MCP `raydo_verify` also lacked the `animations` and `native` arguments the CLI has,
 while the engine's own hint told agents to use `animations:off`.
 
 **Decision.**
@@ -1271,7 +1271,7 @@ while the engine's own hint told agents to use `animations:off`.
    settled observations until the condition holds or the deadline passes, and the frame it judged
    becomes the bound frame; without it the old single-observation, no-extra-traversal path is unchanged
    (benchmark metrics unaffected).
-6. **MCP parity:** `acos_verify` gains `animations` (`on`/`off`) and `native`, matching `acos verify`
+6. **MCP parity:** `raydo_verify` gains `animations` (`on`/`off`) and `native`, matching `raydo verify`
    (`REL3F`'s one-front-door rule). Every hint that names an option names a real one.
 
 **Consequences.** `wait_for`/assertion settle records now name `content` where they previously could
@@ -1297,7 +1297,7 @@ a **window plus a guest signal**, never a count of samples.
 1. The mount wait is a *change* wait for every settle rule. It hands the guest the tree it just
    published (`baseline_tree`) and asks with the strict change rule, whatever the caller's rule is
    (the caller's rule is proven on the mounted tree afterwards). It is bounded by the
-   `ACOS_ART_FIRST_FRAME_MS` window, not by a traversal count; a guest that answers before the window
+   `RAYDO_ART_FIRST_FRAME_MS` window, not by a traversal count; a guest that answers before the window
    has run out is paced (`FIRST_FRAME_PROBE_PACE_MS`) and observed again.
 2. `placeholder` requires the skeleton to be stable **for the whole window** (report:
    `first_frame.window_ms`, `window_spent`) with no frame/pixel movement. Eight samples in a
@@ -1317,7 +1317,7 @@ evidence instead of trusting the verdict.
 `AMBIGUOUS_SELECTOR`, `TREE_TRUNCATED`, `END_OF_LIST`, `INPUT_NOT_HANDLED`): a correct negative that
 fails with one of them is a `correct_negative`, never an `unclassified` row (v0.3.0 gate F2). The
 matrix's default fixture set is built on demand (`tools/verify/run-matrix.sh` → `tools/build/build-apps.sh
-ACOS_APP_ONLY=<missing>`) so a stale `fixtures/build` cannot produce an `APK_IO` row (F3).
+RAYDO_APP_ONLY=<missing>`) so a stale `fixtures/build` cannot produce an `APK_IO` row (F3).
 ADR-0030 note (SPIKE-NET2): the guest has no path to netfilter at all: `AF_NETLINK`, raw `AF_INET`
 and `SO_MARK` are denied by seccomp, CapEff is 0, and the guest userns is not the netns owner; a
 session whose drop rules cannot be installed fails closed. Session 1's AF_INET seccomp branch was dead
@@ -1332,12 +1332,12 @@ traffic, per-session online/offline, latency and HAR controls), keep the host-lo
 fail-closed behaviour, and cost near zero per session; it needs its own design note and a security
 review before implementation. Per-session pasta remains the proven fallback.
 
-**ADR-0029/0030/0031 amendment (owner, 2026-11-16): security takes a back seat.** ACOS is a tool
+**ADR-0029/0030/0031 amendment (owner, 2026-11-16): security takes a back seat.** Raydo is a tool
 agents use while developing apps, not an OS end users run. The mandatory security reviews in
 ADR-0030 and ADR-0031 are dropped. The shared network relay needs no inter-session traffic isolation
 beyond correctness (sessions must not disturb each other's results or controls). Cheap safeguards
 stay: no default guest route to host localhost services (it also protects the MCP daemon and
-`acos view`), explicit host-port opt-in (Metro), and fail-closed where it costs nothing. Any hardening
+`raydo view`), explicit host-port opt-in (Metro), and fail-closed where it costs nothing. Any hardening
 that costs RAM or latency is out. Verdict honesty (0 false passes) is unaffected.
 
 **ADR-0029 note (MODNOTIF2, 2026-11-16): service-layer option C, built first.** The orchestrator chose
@@ -1357,8 +1357,8 @@ without any window/dialog code. Three decisions were taken while building it:
    a grant changes both. A permission with no runtime entry still answers from the manifest, so
    install-time grants keep working; a runtime (dangerous) permission now starts **not** granted, as on
    a phone.
-3. **`requestPermissions` never resolves to a grant ACOS cannot complete.** The framework starts an
-   `Intent` at `com.android.permissioncontroller` and expects `onRequestPermissionsResult`; ACOS
+3. **`requestPermissions` never resolves to a grant Raydo cannot complete.** The framework starts an
+   `Intent` at `com.android.permissioncontroller` and expects `onRequestPermissionsResult`; Raydo
    installs no such app and has no activity-result delivery from the system side
    (`IApplicationThread` + `ActivityResultItem`), so the ATMS answers the structured
    `PERMISSION_UI_UNAVAILABLE` with the configured state (`granted` when everything is already granted
@@ -1368,7 +1368,7 @@ without any window/dialog code. Three decisions were taken while building it:
    belongs to the multi-process/`mproc` work, not to the service layer.
 
 **ADR-0029/0031 note (WV8, 2026-11-16): `webview` is a module, and the two decisions it carries.**
-The WebView track is finished as an ADR-0029 module (`crates/acos-services/src/modules/webview.rs`),
+The WebView track is finished as an ADR-0029 module (`crates/raydo-services/src/modules/webview.rs`),
 so the last two open questions get a recorded answer instead of an implementer's choice:
 
 1. **Viewport contract (decision).** `WebSettings.setUseWideViewPort(false)` — Android's default and
@@ -1378,7 +1378,7 @@ so the last two open questions get a recorded answer instead of an implementer's
    uses Chromium's Android default of 980 CSS px (`mobile: true`), which is what a phone does.
    `setLoadWithOverviewMode(true)` is a *visual* scale on top (`Emulation.setPageScaleFactor`,
    `cssWidth / layoutWidth`), so it never changes the layout width. Both arms are measured against the
-   pinned engine (`crates/acos-webview/tests/wv8_viewport.rs`) and through the guest provider in
+   pinned engine (`crates/raydo-webview/tests/wv8_viewport.rs`) and through the guest provider in
    `scenarios/webview-probe.yaml` (pages with and without a meta tag, layout width read from the page).
 2. **Frames stay at the engine's CSS resolution (decision, follows WV7's measurement).** The wire
    reports the frame's real pixel size and the guest scales it into the `View`. This pinned
@@ -1405,15 +1405,15 @@ finding, refused by name until this track). The Intent is now part of the same h
 `LaunchActivityItem`:
 
 1. **The host encodes the real `Intent` bytes; the guest only unmarshals them.**
-   `acos_services::client_transaction::encode_launch_intent` writes `Intent.writeToParcel` exactly as
+   `raydo_services::client_transaction::encode_launch_intent` writes `Intent.writeToParcel` exactly as
    this image does (including a data URI as the image's `Uri.parse` StringUri: type tag 1 + String8),
    and the guest's `LaunchMain` calls the framework's own `Intent.CREATOR` before building the
    transaction. It is never rebuilt guest-side from loose fields, so `getIntent()` cannot differ from
    what the caller declared. The bytes are proven by the real-Java differential
-   (`crates/acos-runtime/tests/client_transaction_java.rs`) and pinned as a golden
-   (`crates/acos-services/tests/fixtures/intent-launch-extras.bin`).
+   (`crates/raydo-runtime/tests/client_transaction_java.rs`) and pinned as a golden
+   (`crates/raydo-services/tests/fixtures/intent-launch-extras.bin`).
 2. **An extra's Java type is part of the value, and survives the JSON hop.** Every surface
-   (scenario → engine → `ACOSLAUNCH_INTENT`; `acos launch`/`acos_launch` → daemon) carries
+   (scenario → engine → `RAYDOLAUNCH_INTENT`; `raydo launch`/`raydo_launch` → daemon) carries
    `ExtraValue` over JSON, so the writer emits the explicit `{type, value}` form for `long` and
    `float`: a plain JSON `7` is inferred an `int` (4-byte `VAL_INTEGER`) and a plain `1.5` a `double`
    (`java.lang.Double`), which is a different `Bundle` entry than the caller asked for. Measured:
@@ -1431,11 +1431,11 @@ attach), B2 flat 26 MiB from N=1 to 20; aggregate ~15–18 MB/s through one past
 tool). Orchestrator decisions on the open questions: the LAN/host-loopback drop rules live in the relay
 netns (guest has no capability there); a dead relay is fail-closed (every session reports the network
 unavailable, never a silent offline) and the supervisor restarts it; host ports (Metro) are opened per
-session on request by a REDIRECT on that session's veth; the relay supervisor and `acos-netd`
+session on request by a REDIRECT on that session's veth; the relay supervisor and `raydo-netd`
 (dnsproxyd) live in the existing host broker; per-session pasta (BASE) stays as a fallback arm for
 one release. Option A (own userspace stack) remains the upgrade path if the throughput ceiling bites.
 ADR-0030 note (NET1, orchestrator): the relay supervisor is its own lazily started process
-(`acos-netd`), not code inside the MCP broker, because it must own the user namespace that holds the
+(`raydo-netd`), not code inside the MCP broker, because it must own the user namespace that holds the
 relay netns and every session netns, and plain CLI use has no broker. Host-port opt-in is pasta
 `-t <port>` plus a per-session DROP for sessions that did not opt in (simpler than an fd-passing
 REDIRECT proxy). Attach cost 15–49 ms (exec-based) is accepted for v0.4.0; rtnetlink (~2 ms) moves to
@@ -1444,7 +1444,7 @@ ADR-0030 correction (NET3, measured on the pinned pasta): the `-t <port>` + DROP
 superseded. `pasta -T <port>` serves only the target netns, never a relay-joined session, and pasta
 rejects address-qualified `-T` (`Listening address not allowed`). Host-port opt-in is therefore the
 gated `--map-host-loopback` address plus a per-session `ACCEPT` for an opted-in port, with a small
-`acos-netd forward` binding the session's own `127.0.0.1:<port>`; sessions that did not opt in get a
+`raydo-netd forward` binding the session's own `127.0.0.1:<port>`; sessions that did not opt in get a
 tcp-reset (that is what "refused" means), not a `DROP` (a DROP stalled guest boot ~4.5 s). Evidence:
 `results/handoff/NET3.md`, branch `net3`.
 
@@ -1455,22 +1455,22 @@ browser context per session. Engine sandbox: bwrap with the host root read-only 
 with SIGTRAP before logging, and full root minimisation is not pursued (security takes a back seat for
 this tool). Chromium's own namespace sandbox stays on. Measured: fixed 130 MiB PSS, +3.9 MiB per extra
 session context, frame p95 15.6 ms at 1080x2400. Activation is lazy (no Chromium for sessions that
-never create a WebView); the per-session socket lives in a short per-session dir mounted at `/run/acos`.
+never create a WebView); the per-session socket lives in a short per-session dir mounted at `/run/raydo`.
 
 ADR-0029 amendment (owner, 2026-11-16, after MPROC4): **the host builds launch transactions.** A
 launch into an already-running process (and every later launch flavour: extras, results, flags,
 singleTop/onNewIntent) is a `ClientTransaction` with `LaunchActivityItem` (+ lifecycle items) encoded by
-the ACOS activity manager from the image dex shape and delivered on the existing host transport, the
-way system_server does; no ACOS helper inside the app builds launches (option B rejected). Codecs are
+the Raydo activity manager from the image dex shape and delivered on the existing host transport, the
+way system_server does; no Raydo helper inside the app builds launches (option B rejected). Codecs are
 checked byte-for-byte against real Java (the MODNOTIF4 differential). MPROC4's guest-marshalled first
 launch of a freshly spawned process is migrated onto the same encoder.
 
 **ADR-0029 amendment (owner, 2026-11-16, after MODNOTIF): system UI comes from system apps in the
-guest.** The permission dialog and the notification shade are provided by small ACOS system apps
+guest.** The permission dialog and the notification shade are provided by small Raydo system apps
 installed in the session image and run as their own ART process (multi-process foundation): a
 `com.android.permissioncontroller` package with `GrantPermissionsActivity` answering the framework's own
-`buildRequestPermissionsIntent`, and an ACOS shade/system-UI app. The same mechanism later provides the
-launcher, Settings targets and the share chooser. ACOS does not paint host-side windows (option A
+`buildRequestPermissionsIntent`, and an Raydo shade/system-UI app. The same mechanism later provides the
+launcher, Settings targets and the share chooser. Raydo does not paint host-side windows (option A
 rejected). The `notifications` and `permissions` service layers (state, control ops) are built now;
 names a module replaces (`notification`, `statusbar`, `permission`) move out of `core` into their
 modules so detach restores the core answer (orchestrator).
@@ -1500,8 +1500,8 @@ Three contract details, each documented where it lives:
    reads `r.intent.getComponent()` and crashes on null. An implicit start therefore records the
    resolved component (SYSUI1 found this on the first ART run of the dialog).
 2. **The two facts the controller cannot query are passed in the launch.** A real controller calls
-   `IPermissionManager.getPermissionFlags`; the ACOS guest app cannot reach the hidden interface, so
-   the host puts `acos.permission.GRANTED` / `acos.permission.FIXED` (and the requesting package) in
+   `IPermissionManager.getPermissionFlags`; the Raydo guest app cannot reach the hidden interface, so
+   the host puts `raydo.permission.GRANTED` / `raydo.permission.FIXED` (and the requesting package) in
    the launch extras, and the app does what `GrantPermissionsActivity` does with them — skip
    already-granted permissions, answer "don't ask again" ones denied, and return without drawing when
    nothing is left to ask. The result Intent carries the AOSP extras plus
@@ -1528,7 +1528,7 @@ Two rules this track had to settle, both applied in one place each:
    harness bug (the notification shade's row tap). The backend now proves the removal against its own
    window record — a tap, a host-observed delivery with a handled guest ack, the top-most touchable
    pre-action window containing the point, that window absent afterwards, something still on screen —
-   and publishes `settle.bound: "window-removed", handled: "window-removed"`; `acos-verify`'s
+   and publishes `settle.bound: "window-removed", handled: "window-removed"`; `raydo-verify`'s
    `eval_tap_change` is the one place the tap contract accepts it. A window that vanishes with no
    delivered input keeps its timeout (the guard, with tests).
 2. **The primary process's package is the launcher's fact.** `attachApplication` carries no package
@@ -1558,7 +1558,7 @@ Both sides stay authoritative for their own launches; the record now says **who 
   host can deliver it.
 
 `AmsState::pending_launch_for_tag(tag, package)` is the one selector both delivery paths read:
-**tag 0 (the primary) is offered only `Host` launches**; every spawned tag is `ACOSLAUNCH_HOST_SCHEDULES`
+**tag 0 (the primary) is offered only `Host` launches**; every spawned tag is `RAYDOLAUNCH_HOST_SCHEDULES`
 and is offered every origin (MPROC7's "the guest waits for the host's transaction"). The guest's adopt
 path (`AmsState::adopt_launch_token`) takes only `Guest` launches, so a shade launch stays queued for
 the peer instead of being bound to a token the guest invented.
@@ -1600,30 +1600,30 @@ Three rules the WebView track had to settle, each measured first
 
 **ADR-0029 amendment (owner, 2026-11-18, MULTIWIN3): module control seam is option A — a `ServiceHost` guest-command outbox.**
 
-Modules live in `acos-services` and run on the binder peer thread (`Module::control`), while the guest process's stdin command channel (`ROTATE`, `WINDOW`, …) and probe wait live in `acos-art`'s launcher loop. A module control op that changes window or configuration state (`multiwindow.enter_split`, `multiwindow.resize`, `multiwindow.exit`, and later rotation and PiP) needs both host-side `WmsState` mutation and guest-side delivery settled to a fresh UI probe sample in the same control reply.
+Modules live in `raydo-services` and run on the binder peer thread (`Module::control`), while the guest process's stdin command channel (`ROTATE`, `WINDOW`, …) and probe wait live in `raydo-art`'s launcher loop. A module control op that changes window or configuration state (`multiwindow.enter_split`, `multiwindow.resize`, `multiwindow.exit`, and later rotation and PiP) needs both host-side `WmsState` mutation and guest-side delivery settled to a fresh UI probe sample in the same control reply.
 
 **Decision.** `ServiceHost` owns a typed guest-command outbox (`GuestCommand`, starting with `GuestCommand::Window { task, process, rect, app_bounds, windowing_mode }`). During `Module::control`, the module mutates `WmsState` (via `ServiceHost::wms()`) and pushes one or more `GuestCommand`s onto the host outbox (`ServiceHost::push_guest_command`). When the peer thread finishes handling a `services` control request, it drains the outbox (`ServiceHost::drain_guest_commands`) and returns the commands alongside the control reply to the launcher loop. The launcher loop writes each command to the stdin of the guest process that owns the task, waits for a fresh probe sample (`sample.seq > before`, failing closed with `NO_FRESH_TREE` / `GUEST_EXITED`), and attaches the settled `probe_seq` and `tree` to the same control reply.
 
 **Consequences.**
 - One reusable seam for all host-driven window/config transitions (`multiwindow` now; rotation and PiP later — `rotate` stays on its existing launcher path until migrated).
-- `acos-services` stays decoupled from `acos-art` process handles and probe loops; unit tests in `acos-services` can inspect the queued `GuestCommand`s directly via `ServiceHost::drain_guest_commands`.
+- `raydo-services` stays decoupled from `raydo-art` process handles and probe loops; unit tests in `raydo-services` can inspect the queued `GuestCommand`s directly via `ServiceHost::drain_guest_commands`.
 - The module itself never computes or fabricates guest layout; host-computed geometry flows from `WmsState` through `GuestCommand` to the guest's activity override `Configuration` and `relayout`.
 
-## ADR-0033 — Interactive `acos view` (amends ADR-0027 §5, HUMANVIEW1, 2026-11-25)
+## ADR-0033 — Interactive `raydo view` (amends ADR-0027 §5, HUMANVIEW1, 2026-11-25)
 
-**Context.** ADR-0027 §5 kept `acos view` strictly view-only so human clicks could not race an agent driving the same session. Owner request (HUMANVIEW1, `docs/HUMAN_VIEW_SPEC.md`): humans should be able to interact with a live session in `acos view` (inside T3 Code's built-in browser tab or any local browser) like a normal emulator window—tapping, dragging, scrolling, typing, pressing Back/Home/Recents, and rotating—while agents keep driving the same session and stay able to distinguish human actions from their own.
+**Context.** ADR-0027 §5 kept `raydo view` strictly view-only so human clicks could not race an agent driving the same session. Owner request (HUMANVIEW1, `docs/HUMAN_VIEW_SPEC.md`): humans should be able to interact with a live session in `raydo view` (inside T3 Code's built-in browser tab or any local browser) like a normal emulator window—tapping, dragging, scrolling, typing, pressing Back/Home/Recents, and rotating—while agents keep driving the same session and stay able to distinguish human actions from their own.
 
-**Decision.** ADR-0027 §5 is amended: `acos view` accepts interactive human input on live (non-verify) sessions under the same local security, provenance, and zero-cost invariants:
+**Decision.** ADR-0027 §5 is amended: `raydo view` accepts interactive human input on live (non-verify) sessions under the same local security, provenance, and zero-cost invariants:
 
-1. **Local, Host-checked, token-gated WebSocket.** Input arrives over one WebSocket per watched session, `/api/input/<session_id>?t=<token>`, using a small hand-written RFC 6455 frame codec in `crates/acos-cli/src/view/ws.rs` (no new network crate). Connections enforce the ADR-0027 §1 / VIEW1c bounds: `127.0.0.1`-only bind, exact `Host: 127.0.0.1:<port>` check, constant-time 256-bit token check, 64-connection cap, and `SO_PEERCRED` same-uid verification on the upstream socket.
+1. **Local, Host-checked, token-gated WebSocket.** Input arrives over one WebSocket per watched session, `/api/input/<session_id>?t=<token>`, using a small hand-written RFC 6455 frame codec in `crates/raydo-cli/src/view/ws.rs` (no new network crate). Connections enforce the ADR-0027 §1 / VIEW1c bounds: `127.0.0.1`-only bind, exact `Host: 127.0.0.1:<port>` check, constant-time 256-bit token check, 64-connection cap, and `SO_PEERCRED` same-uid verification on the upstream socket.
 2. **Existing guest input path + provenance (`source: panel`).** The hub runs one ordered worker per session that translates `touch` (`down`/`move`/`up`/`cancel`), `scroll`, `key`, `text`, and `rotate` messages into the session's existing `InputDispatch` (`panel_touch`, `panel_key`, `panel_text`, `panel_rotate`), never introducing a separate guest input implementation. Every event dispatched this way is tagged `source: "panel"` in `/api/events` and the producer's `E` feed, while agent tool actions are tagged `source: "agent"`. A WebSocket disconnect mid-gesture dispatches `cancel` for any active pointer.
-3. **Verify runs stay strictly watch-only.** Sessions launched by `acos verify` advertise `watch_only: true` in the live registry and refuse all `/api/input` messages with `VERIFY_WATCH_ONLY` (recorded in the event feed; verdict and settle semantics unchanged).
+3. **Verify runs stay strictly watch-only.** Sessions launched by `raydo verify` advertise `watch_only: true` in the live registry and refuse all `/api/input` messages with `VERIFY_WATCH_ONLY` (recorded in the event feed; verdict and settle semantics unchanged).
 4. **Zero-cost when unused; 1.0× PNG @ 30 fps while interacting.** `/api/input` is opened lazily on first human interaction. Watch-only viewers stay at `0.5` scale PNG @ `15` fps. While at least one `/api/input` WebSocket is open on a non-verify session, the hub upgrades its single upstream subscription to `1.0` scale PNG @ `30` fps (measured **2.08 ms** mean encode at 1080×2400 on this host, vs ~40+ ms for scalar 1.0× JPEG in the `image` crate) and reverts to `0.5` PNG @ `15` fps when the last input socket closes. With no viewer connected, the producer still performs a single atomic load and zero encoding.
 
 **Consequences.**
 - Input-to-changed-frame latency measures **p50 = 66.70 ms, p95 = 68.90 ms** (50 reps, 1080×2400 PNG @ 30 fps; targets ≤ 100 ms / ≤ 200 ms).
-- 4-rep interleaved A/B against `v0.4.1` (`acos_bench.py --phase memory,latency --animations on`) passes both the old median gate and the lattice trimmed-mean gate across all 32 metrics (`within-noise`), and 4-rep interleaved idle CPU with a page open and idle (`0.242 %`) matches closed (`0.233 %`).
-- `docs/LIVE_VIEW.md` §8, `docs/AGENT_GUIDE.md`, and `docs/MCP.md` are updated to reflect interactive `acos view` and `source: panel`.
+- 4-rep interleaved A/B against `v0.4.1` (`raydo_bench.py --phase memory,latency --animations on`) passes both the old median gate and the lattice trimmed-mean gate across all 32 metrics (`within-noise`), and 4-rep interleaved idle CPU with a page open and idle (`0.242 %`) matches closed (`0.233 %`).
+- `docs/LIVE_VIEW.md` §8, `docs/AGENT_GUIDE.md`, and `docs/MCP.md` are updated to reflect interactive `raydo view` and `source: panel`.
 - **Numbering note:** `ADR-0033` remains assigned to HUMANVIEW1; if parked PR #5 (`devpanel`) is revived, its device-panel ADR must take the next free number (`ADR-0034`+).
 
 ---
@@ -1634,7 +1634,7 @@ Modules live in `acos-services` and run on the binder peer thread (`Module::cont
 - **D2 (`scripted` only, no timer thread):** Nothing runs unless explicitly triggered by the agent (`run`, `stop`, `fire`); no background scheduler timer thread is spawned.
 - **D3 (no virtual clock / no guest clock shifting):** There is no `advance_clock` and no guest clock offset. `run` and `fire` execute on demand; JobScheduler backoff (`linear`/`exponential`, 10 s floor, 5 h cap) is recorded and listed (`attempt`, `reschedule_in_ms`, `eligible_at_ms`), not simulated; WorkManager retry/backoff is verified by waiting real wall time (10 s minimum).
 - **D4 (separate `system.battery` module):** Charging, battery level/low, device-idle, and storage-low state live in `system.battery` (`off`/`scripted`, `hot`), which serves `batteryproperties`/`batterystats`, the sticky `ACTION_BATTERY_CHANGED` store, and power/battery/storage transition broadcasts. When `system.battery` is `off`, those constraints are reported as `unknown` (treated as unsatisfied, never silently satisfied).
-- **D5 (Rust AOSP-derived semantics, not `services.jar`):** `JobSchedulerService`/`AlarmManagerService` from `services.jar` are not booted in a `system_server` process; ACOS implements AOSP-derived binder codecs and execution callbacks (`IJobService`/`IJobCallback`, `IIntentSender`, `IAlarmListener`/`IAlarmCompleteListener`) in Rust with explicit constraint and `force` labels.
+- **D5 (Rust AOSP-derived semantics, not `services.jar`):** `JobSchedulerService`/`AlarmManagerService` from `services.jar` are not booted in a `system_server` process; Raydo implements AOSP-derived binder codecs and execution callbacks (`IJobService`/`IJobCallback`, `IIntentSender`, `IAlarmListener`/`IAlarmCompleteListener`) in Rust with explicit constraint and `force` labels.
 - **D6 (`canScheduleExactAlarms` stays `true`):** `canScheduleExactAlarms()` remains `true` for now and is explicitly reported in `system.jobs` `status`.
 
 ---
@@ -1646,7 +1646,7 @@ Modules live in `acos-services` and run on the binder peer thread (`Module::cont
 **Decision.**
 
 1. **No launch flag.** `HotReload.java` starts a method trace for some milliseconds at the first reload. ART itself then drops its compiled code and changes to the debuggable state. During the trace the guest loads `libacos_hot_reload.so`, which keeps that state (`Runtime::SetRuntimeDebugState`) and takes the JVMTI environment.
-2. **The Session Controller compares** (`crates/acos-art/src/hot_reload.rs`). It compares the classes by content, not by DEX index, and writes one single-class DEX file per changed class. ART redefines the loaded classes in one call, so all of them change or none does. A class that is not loaded comes from the new APK, which goes first on the class path.
+2. **The Session Controller compares** (`crates/raydo-art/src/hot_reload.rs`). It compares the classes by content, not by DEX index, and writes one single-class DEX file per changed class. ART redefines the loaded classes in one call, so all of them change or none does. A class that is not loaded comes from the new APK, which goes first on the class path.
 3. **Added members use structural redefinition.** ART needs index-based JNI ids for this. The agent finds the id field through the code of `Runtime::SetJniIdType` in the user's own `libart.so`; if it does not find the expected instruction, it refuses, and the app starts again. Ids that native code already holds would become invalid, so a changed class whose name or member names occur in a native library of the app starts the app again.
 4. **Resources follow `ActivityThread`'s `PACKAGE_REPLACED` code.** The visible activities are recreated at once, stopped ones when they come back.
 5. **Honest fallback.** Each change that ART cannot take, and each error of ART, ends in `mode: app_restarted` with the reason. `swapped` means that ART accepted every change.
@@ -1661,13 +1661,13 @@ Modules live in `acos-services` and run on the binder peer thread (`Module::cont
 
 ## ADR-0036 — CPU replay of RenderNodes in software windows (V012-RENDER-NODES, 2026-12-27)
 
-**Context.** ACOS windows have a software canvas. AOSP's software canvas throws on `Canvas.drawRenderNode` and ignores `RenderEffect` and layer shadows. Compose graphics layers (1.7 and newer) use them, so apps crashed or lost content. The owner chose option D2 of `results/handoff/V012-RENDER-STUDY/REPORT.md`: replay on the CPU, no GPU and no RenderThread.
+**Context.** Raydo windows have a software canvas. AOSP's software canvas throws on `Canvas.drawRenderNode` and ignores `RenderEffect` and layer shadows. Compose graphics layers (1.7 and newer) use them, so apps crashed or lost content. The owner chose option D2 of `results/handoff/V012-RENDER-STUDY/REPORT.md`: replay on the CPU, no GPU and no RenderThread.
 
 **Decision.**
 
 1. **A window changes only when it needs it.** The trigger is a drawn `RenderNode`, a visible node with a `RenderEffect`, or a raised node that no View owns. The window stays in replay mode until it closes. All other windows keep the earlier drawing path.
 2. **Record as Android does.** `RenderNodeOverlay` (framework overlay v4) records the views into one root node with the same steps as `ThreadedRenderer`.
-3. **Replay with hwui's own code.** `window_replay.c` calls the `prepareTree`, layer and frame functions of the image's own `libhwui` on the UI thread. The target is the `SkCanvas` of the window. ACOS adds no drawing code of its own.
+3. **Replay with hwui's own code.** `window_replay.c` calls the `prepareTree`, layer and frame functions of the image's own `libhwui` on the UI thread. The target is the `SkCanvas` of the window. Raydo adds no drawing code of its own.
 4. **Known builds only.** One table holds the build ID, the function addresses with their first bytes, and the field offsets. An unknown build ID or one failed check refuses all of them. The stock exception stays, and the window is reported as `lost` in the UI tree, the launch reply, the observation and the verdict.
 5. **Blur edges.** The CPU blur of Skia knows only transparent edges. `RenderEffectOverlay` puts a small shader before the blur for the clamp, repeat and mirror edges.
 6. **Honest settle.** Node animators of a replayed window run in the replay and ask for the next frame. A window with a running animation does not settle.
@@ -1676,5 +1676,5 @@ Modules live in `acos-services` and run on the binder peer thread (`Module::cont
 
 **Consequences.**
 - A new SDK image with another `libhwui` needs a new table row (`docs/IMAGE_ABI_NOTEBOOK.md`, "libhwui window replay").
-- A sysroot must carry overlay v4. ACOS names the command when it does not.
+- A sysroot must carry overlay v4. Raydo names the command when it does not.
 - A window in replay mode also draws the shadows of its raised views, as a phone does. Other windows still do not.

@@ -436,7 +436,7 @@ public class WebViewChromium implements android.webkit.WebViewProvider {
     @Override
     public boolean showFindDialog(java.lang.String p0, boolean p1) {
         throw new UnsupportedOperationException(
-                "ACOS WebView provider: unsupported method WebViewProvider.showFindDialog(Ljava/lang/String;Z)Z");
+                "Raydo WebView provider: unsupported method WebViewProvider.showFindDialog(Ljava/lang/String;Z)Z");
     }
     @Override
     public void stopLoading() {

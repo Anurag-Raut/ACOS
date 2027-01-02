@@ -3,7 +3,7 @@
 
 One node model for both sides of a parity run:
 
-  ACOS ART   `tree/<frame_seq>.json` (what `acos verify` records per step)
+  Raydo ART   `tree/<frame_seq>.json` (what `raydo verify` records per step)
   phone      `uiautomator dump` XML (live) or an agent-device snapshot JSON
              (`fixtures/reference-device/<app>/snapshot-*.json`, recorded)
 
@@ -11,7 +11,7 @@ Everything here is pure: no adb, no host, no network. `diff_trees.py` builds a
 report from these primitives and `tools/tests/test-parity-harness.py` tests
 them against the checked-in captures.
 
-Why dp.  The phone is 1080x2400 @ 400 dpi (Android 15), the ACOS reference
+Why dp.  The phone is 1080x2400 @ 400 dpi (Android 15), the Raydo reference
 session is 1080x2400 @ 420 dpi (Android 14 image). The same `dp` layout is then
 a *different* number of pixels on each side, so comparing raw pixels would
 report every node as a difference. Bounds are converted to dp with each side's
@@ -143,15 +143,15 @@ def with_dp(node, dpi):
     return node
 
 
-# --- ACOS -----------------------------------------------------------------
+# --- Raydo -----------------------------------------------------------------
 
-def acos_nodes(tree_doc):
-    """`acos verify` `tree/<seq>.json` -> flat node list in pre-order."""
+def raydo_nodes(tree_doc):
+    """`raydo verify` `tree/<seq>.json` -> flat node list in pre-order."""
     out = []
 
     def walk(children, depth):
         for raw in children or []:
-            # Only the Android resource-id: ACOS's `id` field is its internal
+            # Only the Android resource-id: Raydo's `id` field is its internal
             # node handle (`n4_dev.acos.fixtures.counter:id/count`), not a
             # resource id. Using it as a fallback invents ids the phone has
             # never seen.
@@ -170,7 +170,7 @@ def acos_nodes(tree_doc):
                 visible=raw.get("visible", True),
                 # `bounds` is the node's rect in display coordinates, the same
                 # quantity uiautomator reports. `visible_bounds` (a separate
-                # ACOS field) is checked for consistency by the harness and
+                # Raydo field) is checked for consistency by the harness and
                 # must never replace `bounds`: after a rotation it can be
                 # clipped to a stale display rect.
                 bounds=raw.get("bounds"),
@@ -213,7 +213,7 @@ def clip(bounds, display):
 
 
 def tree_inconsistencies(nodes, display):
-    """ACOS's own `visible_bounds` must be `bounds` clipped to the display.
+    """Raydo's own `visible_bounds` must be `bounds` clipped to the display.
 
     A node whose visible rect disagrees with that is an evidence defect in the
     tree an agent reads (the rotation bug PARITY1 found), independent of the
@@ -227,14 +227,14 @@ def tree_inconsistencies(nodes, display):
         expected = clip(node["bounds_px"], display)
         if vb != expected:
             out.append({
-                "kind": "acos_tree_inconsistent",
+                "kind": "raydo_tree_inconsistent",
                 "key": node_key(node),
                 "field": "visible_bounds",
-                "acos": {"bounds_px": node["bounds_px"],
+                "raydo": {"bounds_px": node["bounds_px"],
                          "visible_bounds_px": vb,
                          "display_px": display,
                          "expected_visible_bounds_px": expected},
-                "reason": ("ACOS's visible_bounds is not the node's bounds "
+                "reason": ("Raydo's visible_bounds is not the node's bounds "
                            "clipped to the session display"),
             })
     return out
@@ -342,7 +342,7 @@ def split_windows(nodes):
 def select_window(nodes, windows_meta=None):
     """The window an agent is looking at, plus the others.
 
-    ACOS's tree carries every window (`windows[]` with `z`); the topmost
+    Raydo's tree carries every window (`windows[]` with `z`); the topmost
     application window is the one whose UI an agent reads (a dialog covers the
     activity behind it). Without metadata the last root wins, which is the
     order both `uiautomator dump` and the agent-device snapshot append windows
@@ -470,15 +470,15 @@ def _shift_node(node, shift):
     return moved
 
 
-def match_nodes(acos, phone, class_pair_dp=8.0, rescue_dp=6.0):
-    """Pair ACOS and phone nodes.
+def match_nodes(raydo, phone, class_pair_dp=8.0, rescue_dp=6.0):
+    """Pair Raydo and phone nodes.
 
-    Returns `(pairs, missing_in_acos, extra_in_acos, stats)` where each pair is
-    `(acos_node, phone_node, matched_by)` and `matched_by` is one of
+    Returns `(pairs, missing_in_raydo, extra_in_raydo, stats)` where each pair is
+    `(raydo_node, phone_node, matched_by)` and `matched_by` is one of
     `root`, `id`, `text`, `desc`, `class`, or `rescue:<why>`.
 
-    `missing_in_acos` holds nodes only the phone has; `extra_in_acos` holds
-    nodes only ACOS has.
+    `missing_in_raydo` holds nodes only the phone has; `extra_in_raydo` holds
+    nodes only Raydo has.
 
     Nodes with a resource-id, text or content-desc are paired by that key (the
     same identity an Android selector uses). Nodes that only have a class --
@@ -492,20 +492,20 @@ def match_nodes(acos, phone, class_pair_dp=8.0, rescue_dp=6.0):
     does not expose its id or label: identical text, identical content-desc,
     or same class and role within `rescue_dp`.
     """
-    stats = {"acos_nodes": len(acos), "phone_nodes": len(phone)}
+    stats = {"raydo_nodes": len(raydo), "phone_nodes": len(phone)}
     pairs = []
-    acos = annotate_tree(list(acos))
+    raydo = annotate_tree(list(raydo))
     phone = annotate_tree(list(phone))
 
     # The window root is the same node on both sides even when the concrete
-    # class differs (ACOS exposes the framework DecorView, a phone snapshot
+    # class differs (Raydo exposes the framework DecorView, a phone snapshot
     # often starts at the decor's FrameLayout). Pair those first so the whole
     # tree is not shifted by one node.
-    if acos and phone and acos[0].get("depth") == 0 and phone[0].get("depth") == 0:
-        pairs.append((acos.pop(0), phone.pop(0), "root"))
+    if raydo and phone and raydo[0].get("depth") == 0 and phone[0].get("depth") == 0:
+        pairs.append((raydo.pop(0), phone.pop(0), "root"))
 
     strong, weak = {}, {}
-    for node in acos:
+    for node in raydo:
         bucket = strong if node_key(node).split(":", 1)[0] in ("id", "text", "desc") else weak
         bucket.setdefault(node_key(node), ([], []))[0].append(node)
     for node in phone:
@@ -628,7 +628,7 @@ def diff_pair(a, p, matched_by, tol_dp=1.5, strict_class=False,
     base = {
         "key": node_key(a),
         "matched_by": matched_by,
-        "acos": _brief(a),
+        "raydo": _brief(a),
         "phone": _brief(p),
     }
 
@@ -644,18 +644,18 @@ def diff_pair(a, p, matched_by, tol_dp=1.5, strict_class=False,
     if a["text"] != p["text"]:
         if a["text"] and not p["text"] and a["text"] == p["desc"]:
             add("text_vs_desc", name=a["text"],
-                acos_field="text", phone_field="content_desc",
+                raydo_field="text", phone_field="content_desc",
                 field="text->desc")
         elif p["text"] and not a["text"] and p["text"] == a["desc"]:
             add("text_vs_desc", name=p["text"],
-                acos_field="content_desc", phone_field="text",
+                raydo_field="content_desc", phone_field="text",
                 field="desc->text")
         else:
-            add("text_changed", field="text", acos=a["text"], phone=p["text"])
+            add("text_changed", field="text", raydo=a["text"], phone=p["text"])
     if a["desc"] != p["desc"]:
         if not (a["desc"] == p["text"] or p["desc"] == a["text"]):
             add("desc_changed", field="content_desc",
-                acos=a["desc"], phone=p["desc"])
+                raydo=a["desc"], phone=p["desc"])
 
     # boolean state: only where both sides report a value
     for field in ("enabled", "checked", "focused", "selected"):
@@ -663,22 +663,22 @@ def diff_pair(a, p, matched_by, tol_dp=1.5, strict_class=False,
         if av is None or pv is None:
             continue
         if bool(av) != bool(pv):
-            add("state_changed", field=field, acos=bool(av), phone=bool(pv))
+            add("state_changed", field=field, raydo=bool(av), phone=bool(pv))
 
     # visibility
     if bool(a.get("visible")) != bool(p.get("visible")):
         add("visibility_changed", field="visible",
-            acos=bool(a.get("visible")), phone=bool(p.get("visible")))
+            raydo=bool(a.get("visible")), phone=bool(p.get("visible")))
 
     # class: report a role change always; a concrete class change only under
     # --strict-class (the container/VC class name is a framework detail).
     if a.get("class") and p.get("class") and a.get("class") != p.get("class"):
         if role_of(a) != role_of(p):
-            add("class_changed", field="class", acos=a.get("class"),
-                phone=p.get("class"), acos_role=role_of(a),
+            add("class_changed", field="class", raydo=a.get("class"),
+                phone=p.get("class"), raydo_role=role_of(a),
                 phone_role=role_of(p))
         elif strict_class:
-            add("class_name_differs", field="class", acos=a.get("class"),
+            add("class_name_differs", field="class", raydo=a.get("class"),
                 phone=p.get("class"))
 
     # bounds in dp
@@ -687,13 +687,13 @@ def diff_pair(a, p, matched_by, tol_dp=1.5, strict_class=False,
         rec = {
             "kind": "bounds_changed",
             "delta_dp": delta,
-            "acos_dp": a["bounds_dp"],
+            "raydo_dp": a["bounds_dp"],
             "phone_dp": p["bounds_dp"],
             "tol_dp": tol_dp,
         }
         # A node that fills the whole display on both sides has a different dp
         # extent whenever the two screens are a different size in dp (the
-        # phone is 1080x2400 @400dpi = 432x960dp, the ACOS reference session
+        # phone is 1080x2400 @400dpi = 432x960dp, the Raydo reference session
         # 1080x2400 @420dpi = 411x914dp). That is a density property, not a
         # layout difference, and the allowlist names it once.
         if display_a and display_p and \
@@ -713,7 +713,7 @@ def diff_pair(a, p, matched_by, tol_dp=1.5, strict_class=False,
                 abs((delta[3] - delta[1]) - 0.0) <= 2 * tol_dp:
             rec["explained_by"] = "decor_shift"
         # A match_parent / right-aligned node follows the display's dp size: it
-        # is 20.6 dp wider on a 432 dp phone than on the 411 dp ACOS session.
+        # is 20.6 dp wider on a 432 dp phone than on the 411 dp Raydo session.
         # The node is still where it belongs when the margin to its anchoring
         # display edge is the same in dp on both sides and the width change is
         # exactly the display's dp width change. Reported separately from a
@@ -753,7 +753,7 @@ def diff_pair(a, p, matched_by, tol_dp=1.5, strict_class=False,
         # Android 15 draws the app window edge-to-edge (its bottom is the
         # display bottom); the API-34 image ends the window above the
         # navigation bar. A full-width node that reaches the phone's display
-        # bottom but not ACOS's is that platform change, not a layout bug.
+        # bottom but not Raydo's is that platform change, not a layout bug.
         if not rec.get("spans_display") and display_a and display_p and \
                 a.get("bounds_px") and p.get("bounds_px") and decor_shift:
             ab, pb = a["bounds_px"], p["bounds_px"]
@@ -786,15 +786,15 @@ def _brief(node):
 
 
 def missing_record(node, side):
-    """A `missing_in_acos` / `extra_in_acos` difference record."""
-    kind = "missing_in_acos" if side == "phone" else "extra_in_acos"
+    """A `missing_in_raydo` / `extra_in_raydo` difference record."""
+    kind = "missing_in_raydo" if side == "phone" else "extra_in_raydo"
     return {
         "kind": kind,
         "key": node_key(node),
         "node": _brief(node),
-        "reason": ("the phone shows this node and ACOS does not"
+        "reason": ("the phone shows this node and Raydo does not"
                    if side == "phone" else
-                   "ACOS shows this node and the phone does not"),
+                   "Raydo shows this node and the phone does not"),
     }
 
 
@@ -811,7 +811,7 @@ FRAME_IDS = (
 
 
 def decor_shift(matched):
-    """Measured window-frame origin shift (phone - ACOS, dp) from the decor.
+    """Measured window-frame origin shift (phone - Raydo, dp) from the decor.
 
     The status/navigation bar insets are the platform's, not the app's. When
     the two sides put the app frame at a different origin, every node in it
@@ -846,7 +846,7 @@ def _glob_match(pattern, value):
 
 def diff_field_value(diff, entry_match):
     """The value an allowlist `node`/`field` match is tested against."""
-    node = diff.get("node") or diff.get("acos") or {}
+    node = diff.get("node") or diff.get("raydo") or {}
     key = diff.get("key") or node.get("key") or ""
     return key
 
@@ -874,11 +874,11 @@ def allowlist_match(entry, diff, scenario_name, phone_source=None):
         delta = diff.get("delta_dp")
         if not delta or max(abs(v) for v in delta) > float(limit):
             return False
-    # `visible: false` restricts an entry to nodes the ACOS side itself marks
+    # `visible: false` restricts an entry to nodes the Raydo side itself marks
     # as not on screen (a zero-width overflow menu, a collapsed context bar).
-    if m.get("acos_visible") is not None:
-        node = diff.get("node") or diff.get("acos") or {}
-        if bool(node.get("visible")) != bool(m.get("acos_visible")):
+    if m.get("raydo_visible") is not None:
+        node = diff.get("node") or diff.get("raydo") or {}
+        if bool(node.get("visible")) != bool(m.get("raydo_visible")):
             return False
     if m.get("spans_display") is not None:
         if bool(diff.get("spans_display")) != bool(m.get("spans_display")):

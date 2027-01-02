@@ -19,7 +19,7 @@
 #     A duplicated job cgroup across runs is a hard measurement defect: M11 is
 #     null and the run is not accepted.
 #   * The sampler (`python3 tools/bench/benchlib.py sample-scope`) samples the job
-#     cgroup AND every guest cgroup `acos-art` creates (a sibling scope, W41 1.1)
+#     cgroup AND every guest cgroup `raydo-art` creates (a sibling scope, W41 1.1)
 #     every 100 ms, with a closing sample after the child exits.
 #   * PRIMARY DENOMINATOR = cgroup `memory.stat` anon+shmem, job+guest, sampler
 #     excluded. It is the ONLY number the bar is evaluated on. NOTE (W52): the
@@ -34,7 +34,7 @@
 #   * The sampler's own anon+shmem x window is subtracted from every denominator.
 #   * W52 --concurrency N: up to N variant runs at once, each in its OWN fresh
 #     guarded scope with its own sampler (the W45 contract is unchanged). The
-#     shared ACOS_ART_DATA evidence tree is filtered by launcher-pid ownership so
+#     shared RAYDO_ART_DATA evidence tree is filtered by launcher-pid ownership so
 #     one run never charges another's guest. Denominator = the sum of the
 #     per-run integrals over the same wall window. In parallel, an independent
 #     host-level monitor discovers every job + guest cgroup of the window from
@@ -54,7 +54,7 @@
 #   legacy-derived bar:
 #     ((206 MiB core / 10) + 112.1 MiB marginal) / 1024 * (19 s / 60)
 #       = 0.0410 GiB*min/task  =>  24.4 tasks/GiB*min (legacy-derived-bound)
-#     ACOS must exceed 24.4 * (1 + noise); noise = max(spread, 5 %).
+#     Raydo must exceed 24.4 * (1 + noise); noise = max(spread, 5 %).
 # This runner executes N=1 by default, so its M11 is labelled gate_eligible=false.
 # --concurrency 10 --rounds 3 makes the row gate eligible (subject to the scope
 # check, false_pass 0 and the host-level cross-check). The CI is a bootstrap over
@@ -63,17 +63,17 @@
 # Usage (mandated form; the whole suite inside one host-wide ART lock):
 #   tools/art-runtime/run-exclusive.sh --task W52 -- \
 #     tools/guard/guarded.sh --mem 16G --time 2400 -- tools/verify/run-suite.sh \
-#       --rounds 3 --concurrency 10 --acos .cache/w52-target/release/acos \
-#       --acos-art .cache/w52-target/release/acos-art --out results/bench/suite-W52.json
+#       --rounds 3 --concurrency 10 --raydo .cache/w52-target/release/raydo \
+#       --raydo-art .cache/w52-target/release/raydo-art --out results/bench/suite-W52.json
 #
 # Standalone sequential use (the script then wraps every variant in
 # run-exclusive.sh itself, still one ART job at a time):
 #   tools/verify/run-suite.sh [--rounds N] [--concurrency N] [--only T01,T02]
-#                      [--acos PATH] [--acos-art PATH] [--out FILE]
+#                      [--raydo PATH] [--raydo-art PATH] [--out FILE]
 #                      [--timeout S] [--mem 8G] [--no-host-gate]
 #                      [--keep-artifacts]
 # Concurrency > 1 must run inside one run-exclusive.sh acquisition (set
-# ACOS_ART_DATA); the lock is per suite, not per run.
+# RAYDO_ART_DATA); the lock is per suite, not per run.
 #
 # Exit: 0 = all expressible variants behaved as declared (UNSUPPORTED recorded);
 #       1 = false pass, wrong-variant mismatch, a correct variant failed, or the
@@ -82,7 +82,7 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-export ACOS_SUITE_ROOT="$ROOT"
+export RAYDO_SUITE_ROOT="$ROOT"
 export PATH="$ROOT/target/debug:$PATH"
 
 exec python3 -I - "$@" <<'PY'
@@ -99,7 +99,7 @@ from pathlib import Path
 
 import yaml
 
-ROOT = Path(os.environ["ACOS_SUITE_ROOT"])
+ROOT = Path(os.environ["RAYDO_SUITE_ROOT"])
 sys.path.insert(0, str(ROOT / "tools/bench"))
 import benchlib  # noqa: E402  (stats, host gate, provenance, scope denominators)
 
@@ -122,7 +122,7 @@ def die(message, code=2):
     raise SystemExit(code)
 
 def parse_args(argv):
-    opts = {"rounds": 1, "only": None, "acos": None, "acos_art": None,
+    opts = {"rounds": 1, "only": None, "raydo": None, "raydo_art": None,
             "out": None, "host_gate": True, "timeout": 180, "mem": "8G",
             "keep_artifacts": False, "artifacts": str(DEFAULT_ARTIFACT_DIR),
             "sampler": str(ROOT / "tools/bench/benchlib.py"), "concurrency": 1,
@@ -136,10 +136,10 @@ def parse_args(argv):
             i += 1; opts["concurrency"] = int(argv[i])
         elif a == "--only":
             i += 1; opts["only"] = {t.strip() for t in argv[i].split(",") if t.strip()}
-        elif a == "--acos":
-            i += 1; opts["acos"] = argv[i]
-        elif a == "--acos-art":
-            i += 1; opts["acos_art"] = argv[i]
+        elif a == "--raydo":
+            i += 1; opts["raydo"] = argv[i]
+        elif a == "--raydo-art":
+            i += 1; opts["raydo_art"] = argv[i]
         elif a in ("--inputs", "--freeze-inputs"):
             i += 1
             opts[a] = Path(argv[i])
@@ -163,7 +163,7 @@ def parse_args(argv):
             opts["keep_artifacts"] = True
         elif a in ("-h", "--help"):
             print("run-suite.sh [--rounds N] [--concurrency N] [--only T01,T02] "
-                  "[--acos PATH] [--acos-art PATH] [--out FILE] [--timeout S] "
+                  "[--raydo PATH] [--raydo-art PATH] [--out FILE] [--timeout S] "
                   "[--mem 8G] [--artifacts DIR] [--sampler PATH] [--interval S] "
                   "[--no-host-gate] [--keep-artifacts] "
                   "[--inputs FILE | --freeze-inputs FILE | --frozen]")
@@ -199,8 +199,8 @@ def run_measured(cmd, env, mem_json, opts, label, inside_lock, register_dir=None
     """
     mem_json.parent.mkdir(parents=True, exist_ok=True)
     info_dirs = [str(mem_json.parent)]
-    if os.environ.get("ACOS_ART_DATA"):
-        info_dirs.append(os.environ["ACOS_ART_DATA"])
+    if os.environ.get("RAYDO_ART_DATA"):
+        info_dirs.append(os.environ["RAYDO_ART_DATA"])
     sampler_cmd = ([sys.executable, "-I", str(opts["sampler"]), "sample-scope",
                     "--out", str(mem_json), "--interval", str(opts["interval"]),
                     "--label", label]
@@ -211,7 +211,7 @@ def run_measured(cmd, env, mem_json, opts, label, inside_lock, register_dir=None
                str(opts["timeout"]), "--"] + sampler_cmd
     if not inside_lock:
         # Standalone: one ART job at a time. Task names stay short (<=16 chars):
-        # the launcher derives a unix socket path from ACOS_ART_DATA (W41 §7.2).
+        # the launcher derives a unix socket path from RAYDO_ART_DATA (W41 §7.2).
         short = ("W45-" + label)[:16]
         wrapped = [str(ROOT / "tools/art-runtime/run-exclusive.sh"),
                    "--task", short, "--"] + wrapped
@@ -296,11 +296,11 @@ def verdict_error(verdict_obj, envelope):
                 "message": err.get("message"), "step": None, "step_index": None}
     return None
 
-def run_round(task, kind, spec, opts, env, stamp_s, inside_lock, acos_bin, rnd):
+def run_round(task, kind, spec, opts, env, stamp_s, inside_lock, raydo_bin, rnd):
     """One measured variant run (one round) in its own fresh guarded scope.
 
     Safe to call concurrently: every call owns a unique artifact dir, its own
-    sampler, and its own guarded scope. The only shared state is `ACOS_ART_DATA`
+    sampler, and its own guarded scope. The only shared state is `RAYDO_ART_DATA`
     (the run lock's scratch dir), which the sampler filters by launcher-pid
     ownership so another concurrent run's cgroup evidence is never charged here.
     """
@@ -310,13 +310,13 @@ def run_round(task, kind, spec, opts, env, stamp_s, inside_lock, acos_bin, rnd):
         die(f"{task['id']}-{kind}: missing scenario {scenario}")
     artifacts = Path(opts["artifacts"]) / stamp_s / f"{task['id']}-{kind}"
     artifacts.mkdir(parents=True, exist_ok=True)
-    acos_art = opts["acos_art"] or env.get("ACOS_ART_BIN") or str(ROOT / "target/debug/acos-art")
+    raydo_art = opts["raydo_art"] or env.get("RAYDO_ART_BIN") or str(ROOT / "target/debug/raydo-art")
     env = dict(env)
-    env["ACOS_ART_BIN"] = acos_art
+    env["RAYDO_ART_BIN"] = raydo_art
     run_dir = artifacts / f"r{rnd}"
     run_dir.mkdir(parents=True, exist_ok=True)
     mem_json = run_dir / "mem.json"
-    cmd = [acos_bin, "verify", str(scenario), "--engine", "art", "--json",
+    cmd = [raydo_bin, "verify", str(scenario), "--engine", "art", "--json",
            "--artifacts", str(run_dir)]
     label = f"{task['id']}-{kind}"
     register_dir = None
@@ -420,9 +420,9 @@ def variant_record(task, kind, spec, runs):
     }
 
 
-def run_variant(task, kind, spec, opts, env, stamp_s, inside_lock, acos_bin):
+def run_variant(task, kind, spec, opts, env, stamp_s, inside_lock, raydo_bin):
     """Sequential path (--concurrency 1): every round of one variant in turn."""
-    runs = [run_round(task, kind, spec, opts, env, stamp_s, inside_lock, acos_bin, rnd)
+    runs = [run_round(task, kind, spec, opts, env, stamp_s, inside_lock, raydo_bin, rnd)
             for rnd in range(1, opts["rounds"] + 1)]
     return variant_record(task, kind, spec, runs)
 
@@ -581,14 +581,14 @@ def main():
     elif any(inputs[t["apk"]] != t["apk_sha256"] for t in tasks):
         print("run-suite: historical APKs differ; diagnostic only, freeze a new workload for A/B", file=sys.stderr)
     workload = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
-    acos_bin = opts["acos"] or os.environ.get("ACOS_SUITE_ACOS") or str(ROOT / "target/debug/acos")
-    if not Path(acos_bin).exists():
-        die(f"acos binary not found: {acos_bin} (build target/debug/acos; use "
+    raydo_bin = opts["raydo"] or os.environ.get("RAYDO_SUITE_RAYDO") or str(ROOT / "target/debug/raydo")
+    if not Path(raydo_bin).exists():
+        die(f"raydo binary not found: {raydo_bin} (build target/debug/raydo; use "
             "tools/art-runtime/bench-release.sh for a release build)")
-    inside_lock = bool(os.environ.get("ACOS_ART_DATA"))
+    inside_lock = bool(os.environ.get("RAYDO_ART_DATA"))
     if opts["concurrency"] > 1 and not inside_lock:
         die("--concurrency > 1 requires one suite-level ART lock: run under "
-            "tools/art-runtime/run-exclusive.sh (it sets ACOS_ART_DATA)")
+            "tools/art-runtime/run-exclusive.sh (it sets RAYDO_ART_DATA)")
     gate = benchlib.host_gate(ROOT, check_lock=not inside_lock) if opts["host_gate"] else None
     contaminated = bool(gate and not gate["ok"])
     if contaminated:
@@ -596,10 +596,10 @@ def main():
               file=sys.stderr)
 
     env = dict(os.environ)
-    acos_art = opts["acos_art"] or env.get("ACOS_ART_BIN") or str(ROOT / "target/debug/acos-art")
-    if not Path(acos_art).exists():
-        die(f"acos-art binary not found: {acos_art}")
-    env["ACOS_ART_BIN"] = acos_art
+    raydo_art = opts["raydo_art"] or env.get("RAYDO_ART_BIN") or str(ROOT / "target/debug/raydo-art")
+    if not Path(raydo_art).exists():
+        die(f"raydo-art binary not found: {raydo_art}")
+    env["RAYDO_ART_BIN"] = raydo_art
 
     stamp_s = stamp()
     started = utc_now()
@@ -667,9 +667,9 @@ def main():
     if opts["concurrency"] == 1:
         for task in active_tasks:
             good = run_variant(task, "good", good_spec(task), opts, env, stamp_s,
-                               inside_lock, acos_bin)
+                               inside_lock, raydo_bin)
             wrong = run_variant(task, "wrong", task["wrong"], opts, env, stamp_s,
-                                inside_lock, acos_bin)
+                                inside_lock, raydo_bin)
             finish_task(task, good, wrong)
     else:
         runs_by = {(t["id"], k): [] for t in active_tasks for k in ("good", "wrong")}
@@ -688,7 +688,7 @@ def main():
             outcomes = []
             with ThreadPoolExecutor(max_workers=opts["concurrency"]) as pool:
                 futures = {pool.submit(run_round, task, kind, spec, opts, env, stamp_s,
-                                       inside_lock, acos_bin, rnd): (task, kind)
+                                       inside_lock, raydo_bin, rnd): (task, kind)
                            for task, kind, spec in jobs}
                 for fut in as_completed(futures):
                     task, kind = futures[fut]
@@ -809,7 +809,7 @@ def main():
                  or primary["round_spread_pct"] <= 15.0)
     agreement_ok = agreement_overall is None or bool(agreement_overall["ok"])
     provenance = benchlib.provenance(
-        ROOT, binaries=[acos_bin, acos_art], profile=None, gate=gate, engine="art",
+        ROOT, binaries=[raydo_bin, raydo_art], profile=None, gate=gate, engine="art",
         extra={"suite": index.get("suite"), "stamp": stamp_s,
                "n_concurrent": opts["concurrency"]})
     gate_reasons = []
@@ -904,7 +904,7 @@ def main():
                 "resident/job_all/scope_runner_formula are reported with gate_uses=false.",
     }
     result = {
-        "schema": "acos-suite/2",
+        "schema": "raydo-suite/2",
         "workload_sha256": workload,
         "suite": index.get("suite"),
         "stamp": stamp_s,

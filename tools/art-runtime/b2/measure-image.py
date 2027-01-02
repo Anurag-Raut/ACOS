@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""B2: N concurrent `acos-art run` sessions of the heap/maps probe, with the
+"""B2: N concurrent `raydo-art run` sessions of the heap/maps probe, with the
 boot image either ART's default (LZ4-compressed, decompressed into private anon
 memory) or the uncompressed image built by `build-uncompressed.sh` and passed
-through the product's own `-Ximage` seam (`acos-art run --image DIR`).
+through the product's own `-Ximage` seam (`raydo-art run --image DIR`).
 
 Measures, per session, from /proc/PID/smaps:
   * the boot image mappings (file-backed `.art` for an uncompressed image, or
@@ -12,7 +12,7 @@ Measures, per session, from /proc/PID/smaps:
 and records each guest's reported image base addresses (relocation/ASLR) and
 the spawn->READY wall time.
 
-No product code is changed: `acos-art run --image` is the documented seam.
+No product code is changed: `raydo-art run --image` is the documented seam.
 Every run goes through run-exclusive.sh + guarded.sh (the caller wraps this).
 """
 import argparse
@@ -29,7 +29,7 @@ MAIN_ROOT = Path(subprocess.check_output(
     ["bash", str(Path(__file__).resolve().parents[3] / "tools/dev/main-root.sh")], text=True).strip())
 
 ROOT = MAIN_ROOT
-ART = ROOT / "target/release/acos-art"
+ART = ROOT / "target/release/raydo-art"
 OUT = ROOT / ".cache/b2/probe"
 SDK = Path(os.environ.get("ANDROID_SDK_ROOT", os.path.expanduser("~/Android/Sdk")))
 ANDROID_JAR = SDK / "platforms/android-34/android.jar"
@@ -144,7 +144,7 @@ def launch(index, n, image, hold_ms, pids):
         argv += ["--image", "none"]
     argv += ["--", "--hold-ms", str(hold_ms), "--maps"]
     env = dict(os.environ)
-    env["ACOS_ART_DATA"] = str(ROOT / (".cache/b2/run-%d-%d" % (os.getpid(), index)))
+    env["RAYDO_ART_DATA"] = str(ROOT / (".cache/b2/run-%d-%d" % (os.getpid(), index)))
     t0 = time.time()
     p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                          env=env, text=True, bufsize=1)
@@ -183,7 +183,7 @@ def run(args):
     for i in range(args.n):
         p, t0 = launch(i, args.n, args.image, args.hold_ms, pids)
         procs.append({"p": p, "t0": t0, "i": i, "ready_s": None, "gpid": None})
-    # Readiness is a host-side fact, not a stdout line: `acos-art run` buffers
+    # Readiness is a host-side fact, not a stdout line: `raydo-art run` buffers
     # guest stdout until exit, so waiting for a printed marker would deadlock.
     # Ready = the guest process exists, the boot image is mapped, and the CC
     # region space has been touched.
@@ -240,7 +240,7 @@ def run(args):
         return sum(x["groups"][group][key] for x in samples)
 
     doc = {
-        "schema": "acos-b2-image-measure/1",
+        "schema": "raydo-b2-image-measure/1",
         "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "image": args.image,
         "n": args.n,

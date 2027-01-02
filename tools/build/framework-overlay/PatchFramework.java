@@ -146,7 +146,7 @@ public final class PatchFramework {
     }
 
     /**
-     * ACOS draws into software window surfaces, so there is no hwui context to
+     * Raydo draws into software window surfaces, so there is no hwui context to
      * render into. Delegate to {@code lockCanvas(null)} so a hardware canvas
      * request gets a real software canvas on this surface.
      */

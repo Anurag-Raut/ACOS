@@ -5,19 +5,19 @@
 #
 # The Media3 jars are never committed: on first use each pinned 1.9.0 module is
 # staged into `.cache/media3-oracle/libs` from the host Gradle cache
-# (`~/.gradle/caches`, override with ACOS_MEDIA3_GRADLE_CACHE). The script takes
+# (`~/.gradle/caches`, override with RAYDO_MEDIA3_GRADLE_CACHE). The script takes
 # `jars/classes.jar` from a transformed-artifact entry when one exists, and
 # otherwise extracts `classes.jar` from the pinned
 # `media3-<module>-1.9.0.aar` found under `modules-2` (populate the cache once
 # with any Gradle build that resolves androidx.media3 1.9.0, or point
-# ACOS_MEDIA3_GRADLE_CACHE at a directory holding those AARs).
+# RAYDO_MEDIA3_GRADLE_CACHE at a directory holding those AARs).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
-if [ -z "${ACOS_GUARDED:-}" ]; then
+if [ -z "${RAYDO_GUARDED:-}" ]; then
     exec "$ROOT/tools/guard/guarded.sh" --mem 6G --time 1800 -- \
-        env ACOS_GUARDED=1 "$0" "$@"
+        env RAYDO_GUARDED=1 "$0" "$@"
 fi
 
 SDK="${ANDROID_HOME:-$HOME/Android/Sdk}"
@@ -34,7 +34,7 @@ BUILD_DIR="$ROOT/fixtures/build/apps"
 WORK="$BUILD_DIR/media3-probe"
 OUT="$BUILD_DIR/media3-probe.apk"
 LIBS="$ROOT/.cache/media3-oracle/libs"
-GRADLE_CACHE="${ACOS_MEDIA3_GRADLE_CACHE:-$HOME/.gradle/caches}"
+GRADLE_CACHE="${RAYDO_MEDIA3_GRADLE_CACHE:-$HOME/.gradle/caches}"
 KEYSTORE="$BUILD_DIR/debug.keystore"
 KEY_ALIAS="androiddebugkey"
 KEY_PASS="android"

@@ -9,7 +9,7 @@ so:
 * REL3C (rel-030): tree-bearing replies are compact by default.  `result.tree` is
   a page of visible text nodes (`compact:true`, `cursor`, `next_cursor`) and the
   **full tree is written per session** and named by `result.tree_path`.  Both the
-  CLI daemon and MCP use it (`crates/acos-protocol/src/reply.rs`).  A bench that
+  CLI daemon and MCP use it (`crates/raydo-protocol/src/reply.rs`).  A bench that
   walks `result.tree` then sees a page, not the screen.
 * FB2c (v0.2.2): `screenshot` is either `true` (write under the session's
   artifacts, report `result.screenshot.path`) or a path *inside* that artifacts
@@ -28,7 +28,7 @@ What the bench needs and where it comes from:
                    the file named by `result.tree_path` (rel-030 compact replies)
   count text       the full tree's node whose `resource_id` ends `:id/count`
   frame identity   `result.frame.md5` on a launch/reset/observe capture that asked
-                   for pixels (`pixels:true`, or a frame-only `acos_observe`)
+                   for pixels (`pixels:true`, or a frame-only `raydo_observe`)
   screenshot       `result.screenshot.path` (a PNG the daemon wrote under the
                    session's artifacts), never a caller-invented path
   settle           `result.settle` (`mode`, `settled`, `bound`, and the tap phase
@@ -229,7 +229,7 @@ def frame_md5(result, where):
         raise ReplyShapeError(
             "%s: result.frame.md5 is %r (frame keys %s). A frame the bench "
             "compares must be a pixel capture: ask `pixels:true` on a launch or "
-            "use a frame-only `acos_observe`." % (where, md5, _keys(value)))
+            "use a frame-only `raydo_observe`." % (where, md5, _keys(value)))
     return md5
 
 
@@ -260,7 +260,7 @@ def tap_settle(result, where):
 
     The *verdict* is `result.state_changed` (a bool): in strict mode the engine's
     host-side pixel+tree comparison decides it, so `settle.state_changed` is
-    deliberately `null` there (`SettleTiming` in acos-art).  The M8 gate used to
+    deliberately `null` there (`SettleTiming` in raydo-art).  The M8 gate used to
     read `settle.get("state_changed") is not False`, which is true for `None` —
     i.e. it never checked anything, and a renamed field would not have changed
     that.  Read the top-level field and require it to be a bool: a `False`
@@ -328,7 +328,7 @@ def require_tap(envelope, where):
 
 
 def require_capture(envelope, where):
-    """A frame-only `acos_observe` reply: a fresh host capture with its md5."""
+    """A frame-only `raydo_observe` reply: a fresh host capture with its md5."""
     res = result_of(envelope, where)
     md5 = frame_md5(res, where)
     typed(res, "frame.frame_seq", int, where)

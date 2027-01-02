@@ -2,8 +2,8 @@
 #
 # guarded.sh -- run a command under a hard memory + wall-clock bound.
 #
-# Every ACOS process that can execute guest code or build it (cargo test, the
-# `tools/*.sh` runners, `acos run-dex`, benchmarks) must be started through this
+# Every Raydo process that can execute guest code or build it (cargo test, the
+# `tools/*.sh` runners, `raydo run-dex`, benchmarks) must be started through this
 # wrapper (ADR-0018). It enforces, in order of preference:
 #
 #   1. a systemd user scope with MemoryMax + swap disabled (hard, cgroup-level),
@@ -20,25 +20,25 @@
 #   --vmem KB     `ulimit -v` fallback in KiB (default 8000000 = ~8 GiB)
 #   --time SECS   wall-clock timeout (default 60)
 #
-# Env overrides: ACOS_GUARD_MEM, ACOS_GUARD_VMEM_KB, ACOS_GUARD_TIME,
-# ACOS_GUARD_TASKS_MAX (default 8192; the S3b limit was 512).
+# Env overrides: RAYDO_GUARD_MEM, RAYDO_GUARD_VMEM_KB, RAYDO_GUARD_TIME,
+# RAYDO_GUARD_TASKS_MAX (default 8192; the S3b limit was 512).
 #
 # Examples:
-#   tools/guard/guarded.sh --time 600 -- cargo test -p acos-vm
-#   tools/guard/guarded.sh --mem 2G --time 30 -- ./target/release/acos run-dex x.dex
+#   tools/guard/guarded.sh --time 600 -- cargo test -p raydo-vm
+#   tools/guard/guarded.sh --mem 2G --time 30 -- ./target/release/raydo run-dex x.dex
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-MEM="${ACOS_GUARD_MEM:-4G}"
-VMEM_KB="${ACOS_GUARD_VMEM_KB:-8000000}"
-TIME="${ACOS_GUARD_TIME:-60}"
+MEM="${RAYDO_GUARD_MEM:-4G}"
+VMEM_KB="${RAYDO_GUARD_VMEM_KB:-8000000}"
+TIME="${RAYDO_GUARD_TIME:-60}"
 # S3b: 512 was too small for a 20-session cohort. Each session needs a
 # launcher plus an ART guest (main, GC, JIT, binder, probe and one hosted vsync
 # thread), i.e. ~25 tasks; 512 leaves no headroom and a `pthread_create`
 # EAGAIN inside the cohort reaches the guest as a Chrooted Choreographer
 # failure (exit 1). The pids controller still bounds a fork bomb here.
-TASKS_MAX="${ACOS_GUARD_TASKS_MAX:-8192}"
-LOG="${ACOS_GUARD_LOG:-$ROOT/results/tmp/guarded.log}"
+TASKS_MAX="${RAYDO_GUARD_TASKS_MAX:-8192}"
+LOG="${RAYDO_GUARD_LOG:-$ROOT/results/tmp/guarded.log}"
 
 usage() {
     sed -n '2,32p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
@@ -66,8 +66,8 @@ SCRATCH="$(mktemp -d "$ROOT/target/tmp/guarded.XXXXXX")"
 
 # Match the product-side ceilings to the wrapper so a guest that ignores the
 # host limit still aborts with HOST_MEMORY_LIMIT / TIMEOUT.
-export ACOS_WALL_MAX_SECS="${ACOS_WALL_MAX_SECS:-$TIME}"
-export ACOS_HOST_RSS_MAX="${ACOS_HOST_RSS_MAX:-2G}"
+export RAYDO_WALL_MAX_SECS="${RAYDO_WALL_MAX_SECS:-$TIME}"
+export RAYDO_HOST_RSS_MAX="${RAYDO_HOST_RSS_MAX:-2G}"
 
 PGID=""
 cleanup() {

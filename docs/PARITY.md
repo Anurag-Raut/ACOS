@@ -1,8 +1,8 @@
-# UI-tree parity: ACOS vs the phone, per scenario step
+# UI-tree parity: Raydo vs the phone, per scenario step
 
 Status: **implemented** (PARITY1, v0.5.0 parity harness). Owner direction:
 `docs/OWNER_DIRECTION_2026-11-18.md` (~100 % compatibility) and
-`docs/OPERATING_DIRECTIVES.md` §1 ("a parity check for every app (ACOS tree and
+`docs/OPERATING_DIRECTIVES.md` §1 ("a parity check for every app (Raydo tree and
 frame vs phone: matches / list of differences)").
 
 ```bash
@@ -13,9 +13,9 @@ tools/parity/run-parity.sh scenarios/private/refapp-backstack.yaml --out results
 One command runs **the same scenario** twice and diffs the UI tree after every
 step:
 
-1. **ACOS ART** — `acos verify <scenario> --engine art` under the shared ART
+1. **Raydo ART** — `raydo verify <scenario> --engine art` under the shared ART
    lock (`tools/art-runtime/run-exclusive.sh` + `tools/guard/guarded.sh`). The run's
-   own artifacts are the ACOS side: `verdict.json` lists each step and the frame
+   own artifacts are the Raydo side: `verdict.json` lists each step and the frame
    it bound, `tree/<frame_seq>.json` is the tree at that frame.
 2. **phone** — `tools/phone/replay_scenario.py` replays the same steps on the
    device through agent-device + `uiautomator dump`, writing
@@ -66,10 +66,10 @@ For every pair:
   Default tolerance `--tolerance-dp 1.5`. A difference is reported with its dp
   delta per edge.
 
-ACOS's tree is also checked against itself: `visible_bounds` must be the node's
+Raydo's tree is also checked against itself: `visible_bounds` must be the node's
 `bounds` clipped to the session display **of that tree** (the application
 window's bounds in the same capture). That is how PARITY1 found the rotation
-bug (`acos_tree_inconsistent`); PARITYFIX fixed it in the guest
+bug (`raydo_tree_inconsistent`); PARITYFIX fixed it in the guest
 (`LaunchMain.displayBounds` reads the live session display, no longer a value
 cached at the first capture) and pinned it with
 `tools/tests/test-tree-display-clip.py <rot1-rotate artifacts> --need-landscape`.
@@ -81,18 +81,18 @@ expected to produce, each with its cause and evidence:
 
 | id | what it covers |
 |---|---|
-| `display-dp-size` | the phone is 1080x2400 @400 dpi (432x960 dp), the ACOS reference session 1080x2400 @420 dpi (411x914 dp); a full-display node cannot have the same dp extent |
+| `display-dp-size` | the phone is 1080x2400 @400 dpi (432x960 dp), the Raydo reference session 1080x2400 @420 dpi (411x914 dp); a full-display node cannot have the same dp extent |
 | `api35-edge-to-edge` | Android 15 draws the app window under the navigation bar; the API-34 image ends it above it |
 | `window-frame-origin-shift` | the status-bar band is 128 px (48.8 dp) on the API-34 image and 108 px (43.2 dp) on the phone, so the whole frame is translated ~5.6 dp (measured per step from `android:id/content`'s top-left edge) |
 | `display-width-follows-screen` | match_parent / right-aligned nodes follow the display's dp width (up to 20.6 dp) while keeping their dp margin to the anchored edge |
 | `display-height-follows-screen` | the same on the vertical axis |
-| `recorded-capture-tool-scope` | **recorded sources only**: the agent-device snapshot does not expose framework decor chrome (action bar, status/navigation bar backgrounds, in-dialog panels) that a live `uiautomator dump` and ACOS both expose |
-| `acos-invisible-node` | nodes ACOS itself marks `visible: false` (zero-area overflow menu, collapsed context bar); neither phone tool reports them |
+| `recorded-capture-tool-scope` | **recorded sources only**: the agent-device snapshot does not expose framework decor chrome (action bar, status/navigation bar backgrounds, in-dialog panels) that a live `uiautomator dump` and Raydo both expose |
+| `raydo-invisible-node` | nodes Raydo itself marks `visible: false` (zero-area overflow menu, collapsed context bar); neither phone tool reports them |
 
 Anything not matched by an entry is a **finding**, and findings are classified:
 `compatibility-bug/text|content-desc|accessibility-name|accessibility-name-attribute|state|visibility|widget`,
-`layout/bounds`, `structure/missing-in-acos|extra-in-acos|target-missing-in-acos`,
-`labels/only-in-acos|only-on-phone`, `acos-evidence/tree-consistency`.
+`layout/bounds`, `structure/missing-in-raydo|extra-in-raydo|target-missing-in-raydo`,
+`labels/only-in-raydo|only-on-phone`, `raydo-evidence/tree-consistency`.
 
 Two classes are about **evidence validity**, not compatibility:
 
@@ -136,7 +136,7 @@ node fields (`results/handoff/TREE1.md` §1) - none of their steps has a single
 
 * `accessibility_name_attribute` and a target's `text_vs_desc` / `text_changed` /
   `desc_changed` are reported as **`attribute_placement_unverified`**
-  (`evidence-validity/attribute-placement-unverified`), never as an ACOS
+  (`evidence-validity/attribute-placement-unverified`), never as an Raydo
   compatibility bug and never as a pass; the only thing that settles them is a
   live replay;
 * a failed `wait_for` / `assert_*` / `capture` observation does not invalidate
@@ -148,7 +148,7 @@ node fields (`results/handoff/TREE1.md` §1) - none of their steps has a single
 A `verified` capture keeps every attribute-level finding and the conservative
 invalidation rule.
 
-ACOS's own side of the question is pinned by `scenarios/a11y-names.yaml` +
+Raydo's own side of the question is pinned by `scenarios/a11y-names.yaml` +
 `tools/tests/test-a11y-names-tree.py` (fixture `a11y-names-probe`, one view per
 React Native accessibility shape): the tree publishes
 `AccessibilityNodeInfo.getText()/getHintText()/getContentDescription()` of the
@@ -178,10 +178,10 @@ selects a placeholder as content-desc and must fail.
 
 | flag | meaning |
 |---|---|
-| `--serial` | device serial (default `$ACOS_DEVICE`; without one the phone side is skipped) |
+| `--serial` | device serial (default `$RAYDO_DEVICE`; without one the phone side is skipped) |
 | `--out DIR` | report directory (default `results/parity/<scenario>`) |
-| `--acos-artifacts DIR` | where the ACOS run writes / is read from |
-| `--reuse-acos` | do not run ACOS; diff the artifacts already there |
+| `--raydo-artifacts DIR` | where the Raydo run writes / is read from |
+| `--reuse-raydo` | do not run Raydo; diff the artifacts already there |
 | `--phone-source` | `auto`, `live`, `recorded-snapshot`, `recorded-observations` |
 | `--phone-dir DIR` | recorded capture directory (implied by the source) |
 | `--phone-apk PATH` | APK to install instead of the scenario's |
@@ -193,12 +193,12 @@ selects a placeholder as content-desc and must fail.
 
 ## Environment
 
-The ACOS phase needs the worktree test environment from
+The Raydo phase needs the worktree test environment from
 `.cache/standby/BRIEF_COMMON_0316.md` (`.cache/boot/android-34`, `.cache/art`,
-`fixtures/build`, `ACOS_FONT_DIR`) and a release `acos` + `acos-art`. The script
-defaults to `.cache/parity1-target/release/{acos,acos-art}` and honours
-`ACOS_BIN` / `ACOS_ART_BIN`. It sets a **private** `ACOS_RUNTIME_DIR`,
-`ACOS_SESSION_SOCKET` and `ACOS_VIEW_TEST_DIR` under `.cache/parity/` — never the
+`fixtures/build`, `RAYDO_FONT_DIR`) and a release `raydo` + `raydo-art`. The script
+defaults to `.cache/parity1-target/release/{raydo,raydo-art}` and honours
+`RAYDO_BIN` / `RAYDO_ART_BIN`. It sets a **private** `RAYDO_RUNTIME_DIR`,
+`RAYDO_SESSION_SOCKET` and `RAYDO_VIEW_TEST_DIR` under `.cache/parity/` — never the
 owner's.
 
 ## Reading a report
@@ -219,21 +219,21 @@ python3 tools/tests/test-parity-harness.py     # 32 checks, no device needed
 
 Covers dp normalisation, container pairing, `text_vs_desc`, state/visibility,
 allowlist scoping (including "a recorded-only entry must not leak into a live
-run"), the frame-shift and edge-to-edge explanations, the ACOS
+run"), the frame-shift and edge-to-edge explanations, the Raydo
 `visible_bounds` consistency check, uiautomator XML parsing, package filtering,
 the real recorded capture, and the "step without a bound frame borrows the next
 tree of its epoch" rule.
 
 ## Known limits
 
-* The harness compares the **trees**, not the pixels. `acos parity --device`
+* The harness compares the **trees**, not the pixels. `raydo parity --device`
   (frame parity, `tools/parity/live.sh`) still covers the screenshot side.
 * `recorded-observations` only has the label set + resolved target, so it
   cannot report node structure or state for RefApp scenarios.
 * A recorded capture is a point in time: it says nothing about a *fresh* build.
 * The `settle: fast` steps of the RefApp onboarding are inherently unstable;
   they are classified as timing, not as compatibility.
-* Scenario steps ACOS records without a frame (`launch`, `assert_log`,
+* Scenario steps Raydo records without a frame (`launch`, `assert_log`,
   `assert_no_crash`) borrow the next tree of the same epoch (no action in
   between); the report marks them `tree_source: next_step`.
 * Log assertions are not part of the tree diff (the phone's logcat is global).

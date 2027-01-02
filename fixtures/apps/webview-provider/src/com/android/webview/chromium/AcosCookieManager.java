@@ -41,7 +41,7 @@ public final class AcosCookieManager extends CookieManager {
             return mProvider.transport(null).call(op, params).result();
         } catch (Exception e) {
             throw new IllegalStateException(
-                    "ACOS WebView provider: CookieManager." + op + " failed: " + e, e);
+                    "Raydo WebView provider: CookieManager." + op + " failed: " + e, e);
         }
     }
 
@@ -76,7 +76,7 @@ public final class AcosCookieManager extends CookieManager {
         WebViewChromiumCore core = WebViewChromiumCore.forWebView(webview);
         if (core == null) {
             throw new IllegalArgumentException(
-                    "ACOS WebView provider: setAcceptThirdPartyCookies on a WebView without a provider");
+                    "Raydo WebView provider: setAcceptThirdPartyCookies on a WebView without a provider");
         }
         core.setAcceptThirdPartyCookies(accept);
     }

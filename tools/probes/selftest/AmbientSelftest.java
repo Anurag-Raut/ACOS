@@ -1,4 +1,4 @@
-package dev.acos.probes.selftest;
+package dev.raydo.probes.selftest;
 
 import android.content.Context;
 import android.content.pm.PackageManager;

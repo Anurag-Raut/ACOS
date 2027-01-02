@@ -9,7 +9,7 @@
 #      evidence), and out/ is not tracked; see results/README.md and the bottom
 #      of .gitignore.
 #   5. Every `docs|tools|research/...` path named in tools/README.md exists.
-#   6. New files (added since the merge base with $ACOS_LAYOUT_BASE, default
+#   6. New files (added since the merge base with $RAYDO_LAYOUT_BASE, default
 #      origin/main) obey the commit policy in AGENTS.md "What may be committed":
 #      no binaries/images anywhere, no run output (repro.sh, artifacts/,
 #      verdict/logs/captures), and under results/ only `.md` reports. A path
@@ -62,7 +62,7 @@ for idx in tools/README.md; do
 done
 
 # 6. commit policy for NEW files (see AGENTS.md "What may be committed")
-base_ref="${ACOS_LAYOUT_BASE:-origin/main}"
+base_ref="${RAYDO_LAYOUT_BASE:-origin/main}"
 if base=$(git merge-base HEAD "$base_ref" 2>/dev/null); then
     allow_file=tools/verify/layout-allow.txt
     allowed() {

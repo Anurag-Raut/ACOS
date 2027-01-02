@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  ADR-0031: the ACOS WebView provider package. The framework loads a provider
+  ADR-0031: the Raydo WebView provider package. The framework loads a provider
   from an *installed system package* (`WebViewFactory.getWebViewContextAndSetProvider`
   -> `PackageManager.getPackageInfo` -> `Application.createApplicationContext`
   -> `Class.forName("com.android.webview.chromium.WebViewChromiumFactoryProviderForT")`),

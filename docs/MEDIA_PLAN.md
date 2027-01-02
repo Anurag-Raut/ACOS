@@ -1,29 +1,29 @@
 # Media / Video & Audio Playback Plan (`ExoPlayer` / `MediaCodec` / `MediaPlayer` / `AudioTrack`)
 
-Status: M1-M8 are implemented (see `results/handoff/MEDIA-E2E/REPORT.md`); sections 1-2 keep the original recon measured on `main` (`6ff3aabea`), real ART (`acos verify --engine art`, API 34 `x86_64`). Roadmap item: Tier 2 #7 (`docs/ROADMAP.md`).
-Probe sources (`media-probe`) stayed local in `/tmp/acos-media-spec/` (not committed); slice `M2` commits the framework-only fixture under `fixtures/apps/media-playback-probe/`.
+Status: M1-M8 are implemented (see `results/handoff/MEDIA-E2E/REPORT.md`); sections 1-2 keep the original recon measured on `main` (`6ff3aabea`), real ART (`raydo verify --engine art`, API 34 `x86_64`). Roadmap item: Tier 2 #7 (`docs/ROADMAP.md`).
+Probe sources (`media-probe`) stayed local in `/tmp/raydo-media-spec/` (not committed); slice `M2` commits the framework-only fixture under `fixtures/apps/media-playback-probe/`.
 
 ---
 
 ## 1. Current State & Empirical Measurements
 
-### 1.1 What ACOS has today
+### 1.1 What Raydo has today
 
-- **`core` `audio` (`crates/acos-services/src/misc.rs:1980-2041`, `registry.rs:64,479,636`)**: registers `audio` (`android.media.IAudioService`), but implements only four methods: `areNavigationRepeatSoundEffectsEnabled` (`false`), `playSoundEffect` (records `(effect, user)` in `AudioState::effects`), `playSoundEffectVolume` (no-op), and `isMasterMute` / `isStreamMute` (`false`). Every other `IAudioService` transaction returns structured `UNSUPPORTED_ANDROID_API`.
-- **`media.session` (`crates/acos-services/src/modules/media_session.rs`)**: attachable module (`off`/`stub`/`scripted`, hot attach, 1 MiB / 5 ms budget) serving `media_session` (`ISessionManager`, `ISession`, `ISessionController`). It covers `MediaSession` metadata, `PlaybackState`, agent transport callbacks (`play`, `pause`, `next`, `seek`), the play queue (`setQueue`, kept as the app wrote it), artwork in shared memory (kept as its file descriptor), and `ISessionManager` volume-key/suggested-stream dispatch (codes 7/8/9, including the off tombstone) against the shared `IAudioService` state, **not** audio output, audio focus, codecs, extractors, or video rendering.
-- **`media_router` (`MediaRouterService` in `crates/acos-services/src/misc.rs`)**: a `core` service. It gives the answers of a device whose only output is the built-in speaker. An app can register, set a discovery request and select its own route. `getState` returns null, because AOSP gives the global route state only to a client with `CONFIGURE_WIFI_DISPLAY`. The app builds the speaker route itself from `IAudioService`. `isPlaybackActive` reads the shared audio state. `getSystemRoutes` returns the speaker route. `getSystemSessionInfo` and `getSystemSessionInfoForPackage` return the system session that selects that route. An app can register a `MediaRouter2` router and set its discovery or listing preference; no remote provider exists, so `getRemoteSessions` is empty and no callback fires. A2DP and the volume of a global route are refused by name. This replaces the old decision to refuse the whole service, because a real device never fails there (VLC closed on `MediaRouter.getInstance`).
-- **Guest `Surface` / C1 compositor (`crates/acos-services/src/surface_client.rs`, `crates/acos-art/shim/gralloc_shim.c`, `render_shim.c`)**:
+- **`core` `audio` (`crates/raydo-services/src/misc.rs:1980-2041`, `registry.rs:64,479,636`)**: registers `audio` (`android.media.IAudioService`), but implements only four methods: `areNavigationRepeatSoundEffectsEnabled` (`false`), `playSoundEffect` (records `(effect, user)` in `AudioState::effects`), `playSoundEffectVolume` (no-op), and `isMasterMute` / `isStreamMute` (`false`). Every other `IAudioService` transaction returns structured `UNSUPPORTED_ANDROID_API`.
+- **`media.session` (`crates/raydo-services/src/modules/media_session.rs`)**: attachable module (`off`/`stub`/`scripted`, hot attach, 1 MiB / 5 ms budget) serving `media_session` (`ISessionManager`, `ISession`, `ISessionController`). It covers `MediaSession` metadata, `PlaybackState`, agent transport callbacks (`play`, `pause`, `next`, `seek`), the play queue (`setQueue`, kept as the app wrote it), artwork in shared memory (kept as its file descriptor), and `ISessionManager` volume-key/suggested-stream dispatch (codes 7/8/9, including the off tombstone) against the shared `IAudioService` state, **not** audio output, audio focus, codecs, extractors, or video rendering.
+- **`media_router` (`MediaRouterService` in `crates/raydo-services/src/misc.rs`)**: a `core` service. It gives the answers of a device whose only output is the built-in speaker. An app can register, set a discovery request and select its own route. `getState` returns null, because AOSP gives the global route state only to a client with `CONFIGURE_WIFI_DISPLAY`. The app builds the speaker route itself from `IAudioService`. `isPlaybackActive` reads the shared audio state. `getSystemRoutes` returns the speaker route. `getSystemSessionInfo` and `getSystemSessionInfoForPackage` return the system session that selects that route. An app can register a `MediaRouter2` router and set its discovery or listing preference; no remote provider exists, so `getRemoteSessions` is empty and no callback fires. A2DP and the volume of a global route are refused by name. This replaces the old decision to refuse the whole service, because a real device never fails there (VLC closed on `MediaRouter.getInstance`).
+- **Guest `Surface` / C1 compositor (`crates/raydo-services/src/surface_client.rs`, `crates/raydo-art/shim/gralloc_shim.c`, `render_shim.c`)**:
   - `SurfaceView` (`SurfaceControl` + `BLASTBufferQueue` + `Surface`) JNI natives are registered in `LaunchMain.java:5275-5286`, and `gralloc_shim.c` already supports `HAL_PIXEL_FORMAT_RGBA_8888` (`1`), `HAL_PIXEL_FORMAT_BLOB` (`0x21`), and `HAL_PIXEL_FORMAT_YCBCR_420_888` (`0x23`, planar I420 layout + `lockYCbCr`).
   - **Gap for video**: `surface_client.rs:415,1311` (`capture_composite` / `capture_layer`) rejects any layer buffer where `buffer.format != 1` (`CompositeError::UnsupportedFormat`). Video decoders (`CCodec` / `libcodec2_soft_*`) emit `YCbCr_420_888` (`0x23`) or `YV12` (`0x32315659`), so `SurfaceView` layers from a stock decoder fail capture unless converted. (Camera2 preview worked around this in `render_shim.c:630-635` by forcing `RGBA_8888`.)
-  - **`TextureView`**: closed by the framework overlay (section 2.3). `SurfaceTexture` GL texture sampling requires software GLES (`ACOS_GUEST_GLES`, property `acos.guest.gles`).
-- **Missing JNI registrations (`crates/acos-art/guest/java/dev/acos/art/LaunchMain.java:5232-5459`)**:
+  - **`TextureView`**: closed by the framework overlay (section 2.3). `SurfaceTexture` GL texture sampling requires software GLES (`RAYDO_GUEST_GLES`, property `raydo.guest.gles`).
+- **Missing JNI registrations (`crates/raydo-art/guest/java/dev/acos/art/LaunchMain.java:5232-5459`)**:
   - None of the `libandroid_runtime.so` media registrations (`register_android_media_AudioSystem`, `AudioTrack`, `AudioRecord`, `AudioAttributes`, `AudioDeviceAttributes`, `AudioEffectDescriptor`, `AudioProductStrategies`, `AudioVolumeGroups`, `AudioVolumeGroupChangeHandler`, `MicrophoneInfo`, `ToneGenerator`, `audio_common_AidlConversion`, `midi`) are called in `LaunchMain.registerNatives()`, even though `libandroid_runtime.so` exports all of them.
-- **Missing media Binder services (`crates/acos-services/src/module.rs:988-1190`, `registry.rs`)**:
+- **Missing media Binder services (`crates/raydo-services/src/module.rs:988-1190`, `registry.rs`)**:
   - None of `media.player`, `media.extractor`, `media.audio_flinger`, `media.audio_policy`, `media.metrics`, `media.aaudio`, or `media.resource_manager` are registered or listed in `TOMBSTONES`.
 
 ### 1.2 What exists in the API-34 sysroot (`.cache/art/sysroot`)
 
-All 33 APEX directories under `<sysroot>/system/apex/` are bind-mounted read-only at `/apex/<mount>` inside `bwrap` (`crates/acos-art/src/lib.rs:1762`), and `ld.config.txt` sets `namespace.default.isolated = false` (`visible = true`).
+All 33 APEX directories under `<sysroot>/system/apex/` are bind-mounted read-only at `/apex/<mount>` inside `bwrap` (`crates/raydo-art/src/lib.rs:1762`), and `ld.config.txt` sets `namespace.default.isolated = false` (`visible = true`).
 
 | Asset in `.cache/art/sysroot` | Present? | Details verified on disk |
 |---|---|---|
@@ -32,13 +32,13 @@ All 33 APEX directories under `<sysroot>/system/apex/` are bind-mounted read-onl
 | `/system/bin/` media daemons | **Yes** | `mediaserver`, `mediaextractor`, `audioserver`, `mediametrics` |
 | `/system/lib64/` native libs | **Yes** | `libmedia_jni.so`, `libmediandk.so`, `libmedia.so`, `libstagefright.so`, `libsfplugin_ccodec.so`, `libmedia_codeclist.so`, `libcodec2_client.so`, `libcodec2_vndk.so`, `libmediaplayerservice.so`, `libmediaextractorservice.so`, `libaudioclient.so`, `libaudioflinger.so`, `libaudiopolicyservice.so`, `libaaudioservice.so`, `libhidlbase.so` |
 | `/vendor` media/audio configs | **No** | `/vendor` contains only `.no-fonts` (no `media_codecs_performance*.xml`, no `audio_policy_configuration.xml`, no vendor Audio/OMX HAL) |
-| `/dev/hwbinder` (`hwservicemanager`) | **No** | `crates/acos-binder-peer/native/binder_driver.c:2067` intercepts `/dev/binder`, `/dev/hwbinder`, and `/dev/vndbinder` onto the single `/dev/binder` `ServiceHost` socket, which does not serve `android.hidl.manager@1.0..1.2::IServiceManager`; `HidlServiceManagement::defaultServiceManager()` returns `null` |
+| `/dev/hwbinder` (`hwservicemanager`) | **No** | `crates/raydo-binder-peer/native/binder_driver.c:2067` intercepts `/dev/binder`, `/dev/hwbinder`, and `/dev/vndbinder` onto the single `/dev/binder` `ServiceHost` socket, which does not serve `android.hidl.manager@1.0..1.2::IServiceManager`; `HidlServiceManagement::defaultServiceManager()` returns `null` |
 
 ### 1.3 Empirical measurements (`media-probe` on real ART, `6ff3aabea`)
 
-Measured with a framework-only APK (`dev.acos.probe.media`, targetSdk 34) exercising `AudioManager`, `AudioTrack`, `MediaCodecList`, `MediaCodec`, `MediaExtractor` (WAV & H.264/AAC MP4), `MediaMetadataRetriever`, and `MediaPlayer` with no modules attached:
+Measured with a framework-only APK (`dev.raydo.probe.media`, targetSdk 34) exercising `AudioManager`, `AudioTrack`, `MediaCodecList`, `MediaCodec`, `MediaExtractor` (WAV & H.264/AAC MP4), `MediaMetadataRetriever`, and `MediaPlayer` with no modules attached:
 
-| API probed | Measured ACOS behaviour today | Root cause |
+| API probed | Measured Raydo behaviour today | Root cause |
 |---|---|---|
 | `AudioManager.getMode()` / `isMusicActive()` / `isVolumeFixed()` / `getStreamVolume()` / `getStreamMaxVolume()` / `requestAudioFocus()` | Throws `UnsupportedOperationException` (`IAudioService` codes `50`, `161`, `211`, `21`, `23`, `70`) | `AudioService` in `misc.rs` only handles 4 methods |
 | `AudioManager.isStreamMute(STREAM_MUSIC)` | Returns `false` | Implemented in `misc.rs:2027` |
@@ -63,27 +63,27 @@ Following `docs/ENGINEERING_POLICY.md` (reuse ladder: unchanged AOSP -> AOSP wit
 
 | Option | Rung | Mechanism | Pros | Cons / Verdict |
 |---|---|---|---|---|
-| **A. Full stock daemons (`mediaswcodec` + `mediaextractor` + `mediaserver` + `audioserver`) per Session** | Rung 1 | Boot the 4 stock native binaries inside each `bwrap`, add `hwservicemanager` (`/dev/hwbinder` + `BufferPool`) + dummy vendor audio HAL + vendor XMLs | 100% stock AOSP C++ stack | **Rejected as default**: 4 extra processes/Session (~60–120 MiB RAM), requires full HIDL `/dev/hwbinder` + FMQ in `acos-binder-peer`, `minijail` seccomp conflicts inside ACOS seccomp, missing `/vendor` Audio HAL, and no deterministic capture/fault-injection hooks |
+| **A. Full stock daemons (`mediaswcodec` + `mediaextractor` + `mediaserver` + `audioserver`) per Session** | Rung 1 | Boot the 4 stock native binaries inside each `bwrap`, add `hwservicemanager` (`/dev/hwbinder` + `BufferPool`) + dummy vendor audio HAL + vendor XMLs | 100% stock AOSP C++ stack | **Rejected as default**: 4 extra processes/Session (~60–120 MiB RAM), requires full HIDL `/dev/hwbinder` + FMQ in `raydo-binder-peer`, `minijail` seccomp conflicts inside Raydo seccomp, missing `/vendor` Audio HAL, and no deterministic capture/fault-injection hooks |
 | **B. Host-shared `mediaswcodec` daemon** | Rung 2 | 1 `mediaswcodec` process on Host shared across Sessions | Amortizes static `.so` pages | **Rejected**: `.so` pages (`libcodec2_soft_*.so`) are already host-shared RO via Linux page cache when `dlopen`ed in-process; sharing a C++ video decoder across Sessions adds CVE blast radius and HIDL `BufferPool` cross-session IPC complexity for negligible RAM gain |
-| **C. In-process stock APEX Codec2 + Extractor adapter (`libacos_media.so`, `real` profile) + lightweight Rust `stub`/`scripted` controls (Recommended)** | Rung 3 | A small native adapter in `acos-art/shim` (loaded lazily **only** when `media.playback` is attached) wraps `/apex/com.android.media.swcodec/lib64/libcodec2_soft_*.so` (`CreateCodec2Factory` + `media_codecs.xml`) and `/apex/com.android.media/lib64/extractors/*.so` (`GETEXTRACTORDEF`) in-process, feeding `libstagefright` (`SetPreferredCodec2ComponentStore` / `Codec2Client` local `ComponentStore` + `IMediaExtractorService::setDefaultImpl` + `IMediaPlayerService::setDefaultImpl`) | **Zero extra daemons**, **zero `/dev/hwbinder` transport work**, real Google software decoders (AVC/HEVC/VP8/VP9/AV1/AAC/MP3/Opus/Vorbis/FLAC) & stock extractors, RO `.so` pages shared by Linux page cache across N=20 Sessions, **0 MiB / 0 ms when `off`** | Needs a focused C++ bring-up spike (`M3a`) to verify `libcodec2_hidl@1.2.so::ComponentStore` / `SetPreferredCodec2ComponentStore` symbol visibility and ABI against the image's `libstagefright.so` / `libcodec2_vndk.so` |
+| **C. In-process stock APEX Codec2 + Extractor adapter (`libacos_media.so`, `real` profile) + lightweight Rust `stub`/`scripted` controls (Recommended)** | Rung 3 | A small native adapter in `raydo-art/shim` (loaded lazily **only** when `media.playback` is attached) wraps `/apex/com.android.media.swcodec/lib64/libcodec2_soft_*.so` (`CreateCodec2Factory` + `media_codecs.xml`) and `/apex/com.android.media/lib64/extractors/*.so` (`GETEXTRACTORDEF`) in-process, feeding `libstagefright` (`SetPreferredCodec2ComponentStore` / `Codec2Client` local `ComponentStore` + `IMediaExtractorService::setDefaultImpl` + `IMediaPlayerService::setDefaultImpl`) | **Zero extra daemons**, **zero `/dev/hwbinder` transport work**, real Google software decoders (AVC/HEVC/VP8/VP9/AV1/AAC/MP3/Opus/Vorbis/FLAC) & stock extractors, RO `.so` pages shared by Linux page cache across N=20 Sessions, **0 MiB / 0 ms when `off`** | Needs a focused C++ bring-up spike (`M3a`) to verify `libcodec2_hidl@1.2.so::ComponentStore` / `SetPreferredCodec2ComponentStore` symbol visibility and ABI against the image's `libstagefright.so` / `libcodec2_vndk.so` |
 | **D. Pure Rust/stub metadata-only playback (no `libcodec2_soft_*`)** | Rung 5 | Static `MediaCodecList`, timer-driven `MediaPlayer`, synthetic colorbars `Surface` | Smallest code, zero C++ | **Only suitable for `stub` / `scripted` profiles**: fails real `ExoPlayer`/`Media3` verification where apps pass real AAC/H.264 packets to `MediaCodec` and inspect decoded `MediaFormat`, timestamps, and pixels |
 
 ### 2.2 Audio Sink (`AudioManager` / `AudioSystem` / `AudioTrack`)
 
-ACOS runs headless with no ALSA/PulseAudio/PipeWire hardware. The clean AOSP-first design:
+Raydo runs headless with no ALSA/PulseAudio/PipeWire hardware. The clean AOSP-first design:
 1. Register `LaunchMain` audio JNI methods (`register_android_media_{AudioSystem,AudioTrack,AudioAttributes,AudioDeviceAttributes,AudioEffectDescriptor,AudioProductStrategies,AudioVolumeGroups,AudioVolumeGroupChangeHandler,MicrophoneInfo,ToneGenerator,audio_common_AidlConversion}`) gated cleanly or always safe once `media.audio_flinger`/`media.audio_policy` handle tombstones without hanging.
-2. Serve `audio` (`android.media.IAudioService`), `media.audio_policy` (`android.media.IAudioPolicyService`), and `media.audio_flinger` (`android.media.IAudioFlingerService`) in **Rust `acos-services`** over ACOS's existing `/dev/binder` AIDL bridge (`libaudioclient.so` speaks standard AIDL on `IAudioFlingerService` via `AudioFlingerClientAdapter::createTrack`).
+2. Serve `audio` (`android.media.IAudioService`), `media.audio_policy` (`android.media.IAudioPolicyService`), and `media.audio_flinger` (`android.media.IAudioFlingerService`) in **Rust `raydo-services`** over Raydo's existing `/dev/binder` AIDL bridge (`libaudioclient.so` speaks standard AIDL on `IAudioFlingerService` via `AudioFlingerClientAdapter::createTrack`).
 3. **`IAudioTrack` memfd FIFO + deterministic null/capture sink**: `createTrack` allocates a `memfd` containing `audio_track_cblk_t` + circular PCM buffer; a pacing task (or host tick) advances `mServer` at the stream's exact sample rate (`44100`/`48000` Hz), tracks `frames_written`, `underruns`, peak amplitude & non-silence RMS (proving real decoded PCM vs all-zero silence), and optionally writes WAV output to an artifact via `capture_audio`.
 
 ### 2.3 Video Frame Delivery (`SurfaceView` / `TextureView` / `ImageReader` / C1 Settle)
 
 - **`SurfaceView` (ExoPlayer `PlayerView` default, `VideoView`, `MediaPlayer.setDisplay`)**:
-  - Uses existing `SurfaceControl` + `BLASTBufferQueue` -> `surface_client.rs` + C1 (`acos-wm`).
-  - **Fix required (`M4`)**: `crates/acos-services/src/surface_client.rs` (`capture_layer` / `capture_composite`) must decode `HAL_PIXEL_FORMAT_YCBCR_420_888` (`0x23`) and `HAL_PIXEL_FORMAT_YV12` (`0x32315659`) memfd buffers to RGBA for screenshots/compositing, rather than failing with `CompositeError::UnsupportedFormat`. `YCbCr_420_888` keeps the planar I420 layout (Y, then Cb, then Cr) that `gralloc_shim.c` already owns.
-  - **Fix required (`M4`)**: `crates/acos-art/shim/gralloc_shim.c` today allocates and `lockYCbCr`s only `YCbCr_420_888` (`do_lock_ycbcr` rejects any other format). `M4` adds `YV12` allocation sizing and a `lockYCbCr` path with the AOSP `YV12` plane order (Y, then **Cr**, then Cb; 16-byte-aligned strides), and `surface_client.rs` decodes each format with its own plane order. The existing I420 layout for `YCbCr_420_888` stays unchanged.
+  - Uses existing `SurfaceControl` + `BLASTBufferQueue` -> `surface_client.rs` + C1 (`raydo-wm`).
+  - **Fix required (`M4`)**: `crates/raydo-services/src/surface_client.rs` (`capture_layer` / `capture_composite`) must decode `HAL_PIXEL_FORMAT_YCBCR_420_888` (`0x23`) and `HAL_PIXEL_FORMAT_YV12` (`0x32315659`) memfd buffers to RGBA for screenshots/compositing, rather than failing with `CompositeError::UnsupportedFormat`. `YCbCr_420_888` keeps the planar I420 layout (Y, then Cb, then Cr) that `gralloc_shim.c` already owns.
+  - **Fix required (`M4`)**: `crates/raydo-art/shim/gralloc_shim.c` today allocates and `lockYCbCr`s only `YCbCr_420_888` (`do_lock_ycbcr` rejects any other format). `M4` adds `YV12` allocation sizing and a `lockYCbCr` path with the AOSP `YV12` plane order (Y, then **Cr**, then Cb; 16-byte-aligned strides), and `surface_client.rs` decodes each format with its own plane order. The existing I420 layout for `YCbCr_420_888` stays unchanged.
 - **`ImageReader` (`MediaCodec` offscreen decode)**: works out-of-the-box with `gralloc_shim.c` (`YUV_420_888` and `RGBA_8888`) + `libmedia_jni.so`.
 - **`TextureView`**: `TextureViewOverlay` (framework overlay, since v3) takes the newest buffer from the `SurfaceTexture` with the CPU and draws it on the software window canvas. It works without GLES. **`Surface.lockHardwareCanvas()`** (framework overlay v4) returns a software canvas through `lockCanvas(null)`, so a live wallpaper `WallpaperService.Engine` renders its frames on the Session compositor without hwui. See [`internals/decisions.md`](internals/decisions.md).
-- **`SurfaceTexture` with a GL consumer**: needs `ACOS_GUEST_GLES` (`angle-swiftshader`) (`M6`).
+- **`SurfaceTexture` with a GL consumer**: needs `RAYDO_GUEST_GLES` (`angle-swiftshader`) (`M6`).
 - **Settle semantics (ADR-0032)**: continuous video frames keep `BLASTBufferQueue` changing at 24–60 fps, so `strict` tap/wait settle would time out during playback. Scenarios either pause/seek to a target frame before `strict` `assert_region` checks, or use `settle: content` for player UI assertions while verifying rendered frames via `service_ctl media.playback status` (`has_video_frames: true`) and frame hashes.
 
 ### 2.4 Zero-Cost & Honesty Invariants
@@ -130,7 +130,7 @@ Supported recording inputs:
   sound records H.264 video with AAC audio.
 
 Open limits: `MediaRecorder.VideoSource.CAMERA` answers
-`UNSUPPORTED_ANDROID_API` because ACOS has no API-1 `ICameraService.connect`;
+`UNSUPPORTED_ANDROID_API` because Raydo has no API-1 `ICameraService.connect`;
 `prepare()` succeeds, then `start()` fails with `RuntimeException: start
 failed.` and logcat shows `Status(-7, EX_UNSUPPORTED_OPERATION)` naming
 `hw.camera: connect (API-1 camera)`
@@ -154,9 +154,9 @@ failed.` and logcat shows `Status(-7, EX_UNSUPPORTED_OPERATION)` naming
 - **Declared budgets**: `off`: `0 MiB / 0 ms`; `stub`/`scripted`: `2 MiB / 5 ms`; `real`: `4 MiB / 15 ms` controller budget (+ lazy in-guest `libcodec2_soft_*.so` mmap/decode buffers ~12–28 MiB only when an app opens a decoder).
 - **Services provided**: `audio` (replaces `core` handler on attach), `media.audio_flinger`, `media.audio_policy`, `media.player`, `media.extractor`, `media.metrics`, `media.resource_manager`, `media.aaudio`, plus `MediaCodec` / `MediaCodecList` bridge.
 
-Example attach via `acos_launch`:
+Example attach via `raydo_launch`:
 ```json
-acos_launch {
+raydo_launch {
   "apk": "/path/to/app.apk",
   "services": [
     {"id": "media.playback", "profile": "real"},
@@ -165,7 +165,7 @@ acos_launch {
 }
 ```
 
-Control ops via `acos_service_ctl` (`module: "media.playback"`):
+Control ops via `raydo_service_ctl` (`module: "media.playback"`):
 
 | `op` | `args` | Result / Behaviour |
 |---|---|---|
@@ -182,7 +182,7 @@ Control ops via `acos_service_ctl` (`module: "media.playback"`):
 
 Closed-schema enforcement applies (`ModuleRejected` on unknown `op` or `args`). Example control call:
 ```json
-acos_service_ctl {"module": "media.playback", "op": "status", "args": {}}
+raydo_service_ctl {"module": "media.playback", "op": "status", "args": {}}
 ```
 
 ---
@@ -201,7 +201,7 @@ New framework-only fixture `fixtures/apps/media-playback-probe/` (with `res/raw/
 | `media-codec-video-surface-real` (`M4`) | `media.playback: real` | App feeds raw Annex-B H.264 access units (from `res/raw/`, no `MediaExtractor`) directly into `MediaCodec` (`c2.android.avc.decoder`) decodes onto `SurfaceView` `Surface`; pause at frame 3, `assert_region` checks non-black decoded testsrc pixels (`YCbCr_420_888`/`YV12` composited in C1), `status` reports `has_video_frames: true` (raw `video_frames_rendered >= 3` recorded for diagnostics). |
 | `media-player-av-real` (`M5`) | `media.playback: real` | `MediaExtractor` demuxes `sample.mp4` audio + video tracks; `MediaPlayer` + `VideoView` plays `sample.mp4` to completion; `OnPreparedListener`, `getVideoWidth/Height == 64`, `OnCompletionListener` fire; `MediaMetadataRetriever` returns `dur`, `w=64`, `h=64`, and non-null `getFrameAtTime(0)` `Bitmap`. |
 | `media-playback-scripted` | `media.playback: scripted` | Synthetic `MediaPlayer` + `AudioTrack` + `focus {action: "duck"}` + `inject_error {target: "start"}`; verifies deterministic UI reaction and `media.playback:scripted` verdict label. |
-| `media-surfacetexture-gles` (`M6`) | `media.playback: real` + `ACOS_GUEST_GLES=angle-swiftshader` | `MediaPlayer` renders onto a `SurfaceTexture` consumed by a GLES context; the probe imports frames with `updateTexImage` and reports frame metrics with `glErr=0`. |
+| `media-surfacetexture-gles` (`M6`) | `media.playback: real` + `RAYDO_GUEST_GLES=angle-swiftshader` | `MediaPlayer` renders onto a `SurfaceTexture` consumed by a GLES context; the probe imports frames with `updateTexImage` and reports frame metrics with `glErr=0`. |
 | `media-textureview-real` | `media.playback: real` | `MediaPlayer` renders onto a `TextureView`: listener calls, window pixels, `getBitmap`, a new transform, and a second view on the same `SurfaceTexture`. Negatives: `media-textureview-pixels-wrong`, `media-textureview-wrong`. |
 
 ### Local-only Oracle (`results/handoff/<TASK>/REPORT.md`, never committed)
@@ -221,17 +221,17 @@ New framework-only fixture `fixtures/apps/media-playback-probe/` (with `res/raw/
 
 ## 5. Slice Plan (`M1..M8`, each <= 60 minutes)
 
-Common verification per slice: `source tools/dev/agent-env.sh; export CARGO_TARGET_DIR=$PWD/.cache/target`; run builds/tests under `tools/guard/guarded.sh`; run `cargo test -p acos-mcp --test docs --test guide --test documentation_args` and `cargo test -p acos-services --test modules_doc` after doc/module changes.
+Common verification per slice: `source tools/dev/agent-env.sh; export CARGO_TARGET_DIR=$PWD/.cache/target`; run builds/tests under `tools/guard/guarded.sh`; run `cargo test -p raydo-mcp --test docs --test guide --test documentation_args` and `cargo test -p raydo-services --test modules_doc` after doc/module changes.
 
 | Slice | Content | Files | Done when |
 |---|---|---|---|
-| **M1** | **Core honesty fixes (zero open decisions, 0 MiB / 0 ms):** non-hanging tombstones for `media.{player,extractor,audio_flinger,audio_policy,metrics,aaudio,resource_manager}` (verified against `libmedia`/`libaudioclient` C++ retry loops), read-only `IAudioService` queries (`getMode`, `isMusicActive`, `isVolumeFixed`, `getStream*Volume`, `abandonAudioFocusRequest`), and `MediaCodecList` `SIGABRT` guard when `off`. | `crates/acos-services/src/{module.rs,misc.rs}`, `crates/acos-art/` | `MediaCodecList` returns `[]` without `SIGABRT`, `MediaMetadataRetriever`/`MediaPlayer` fail in `< 1 s` instead of hanging forever; unit tests + `media-off-honest` logic verified. |
+| **M1** | **Core honesty fixes (zero open decisions, 0 MiB / 0 ms):** non-hanging tombstones for `media.{player,extractor,audio_flinger,audio_policy,metrics,aaudio,resource_manager}` (verified against `libmedia`/`libaudioclient` C++ retry loops), read-only `IAudioService` queries (`getMode`, `isMusicActive`, `isVolumeFixed`, `getStream*Volume`, `abandonAudioFocusRequest`), and `MediaCodecList` `SIGABRT` guard when `off`. | `crates/raydo-services/src/{module.rs,misc.rs}`, `crates/raydo-art/` | `MediaCodecList` returns `[]` without `SIGABRT`, `MediaMetadataRetriever`/`MediaPlayer` fail in `< 1 s` instead of hanging forever; unit tests + `media-off-honest` logic verified. |
 | **M2** | **Fixture `media-playback-probe` + `media-off-honest` & `media-off-wrong` scenarios.** Framework-only APK with generated tiny WAV/MP4 raw assets. | `fixtures/apps/media-playback-probe/`, `tools/build/build-apps.sh`, `scenarios/` | APK builds; `media-off-honest` passes and `media-off-wrong` fails on ART. |
 | **M3a** | **Feasibility spike: In-process Codec2 & Extractor bridge (`libacos_media.so`).** Verify `SetPreferredCodec2ComponentStore` / `libcodec2_hidl@1.2.so::ComponentStore` + `CreateCodec2Factory` (`libcodec2_soft_{aacdec,avcdec}.so`) + `GETEXTRACTORDEF` (`libmp4extractor.so`) on real ART. | `results/handoff/MEDIA-M3A/REPORT.md` (notes/spike only) | `MediaCodecList` lists `c2.android.*` codecs and `c2.android.aac.decoder` decodes 1 AAC frame in-process without `/dev/hwbinder`. |
-| **M3b** | **Audio stack & `media.playback` module skeleton (`off`/`stub`/`scripted`/`real`).** The `real` profile here covers the audio sink only (`AudioTrack` -> `IAudioTrack` memfd FIFO + null/capture sink); `MediaCodec` / `MediaExtractor` / `MediaPlayer` stay honestly `UNSUPPORTED_ANDROID_API` (or empty `MediaCodecList`) under `real` until `M4`/`M5`. Register `AudioSystem`/`AudioTrack`/`AudioAttributes` JNI in `LaunchMain`, implement `IAudioService` focus/volume + `IAudioPolicyService` + `IAudioFlingerService` (`IAudioTrack` memfd FIFO + PCM RMS accounting) in Rust, wire module manifest & `service_ctl` (`status`, `audio`, `focus`, `set_volume`, `events`, `reset`, and `inject_error` for the `scripted` profile). | `crates/acos-art/guest/java/.../LaunchMain.java`, `crates/acos-services/src/modules/media_playback.rs`, `crates/acos-services/src/{registry.rs,module.rs,parcelable.rs}` | `media-audio-track-real` & `media-playback-scripted` pass; `modules_doc` green; `off` byte-identical to `M1`. |
-| **M4** | **C1 YUV compositing (`YCbCr_420_888` / `YV12` -> `RGBA_8888`) + `MediaCodec` `real` integration (no `MediaExtractor`).** Add `YV12` allocation + `lockYCbCr` (Cr-before-Cb plane order) in `gralloc_shim.c` while keeping the I420 layout for `YCbCr_420_888`; add per-format YUV420 planar conversion in `surface_client.rs`; promote `libacos_media.so` Codec2 bridge under `media.playback: real`, wire `codecs` / `capture_audio` ops. | `crates/acos-services/src/surface_client.rs`, `crates/acos-art/shim/gralloc_shim.c`, `crates/acos-art/shim/`, `crates/acos-services/src/modules/media_playback.rs` | `media-codec-audio-real` & `media-codec-video-surface-real` (raw elementary AAC / Annex-B H.264 fed straight into `MediaCodec`) pass with decoded non-black pixels in C1 screenshot. |
-| **M5** | **`MediaExtractor`, `MediaMetadataRetriever`, and `MediaPlayer` / `VideoView` (`real` profile, MP4 demuxing).** Wire stock `lib*extractor.so` + `MediaPlayerService` / `NuPlayer` (or in-process `MediaExtractor` + `MediaCodec` + `AudioTrack` player bridge) to `Surface` & `AudioTrack`. | `crates/acos-art/shim/`, `crates/acos-services/src/modules/media_playback.rs` | `media-player-av-real` & `media-corrupt-bitstream-wrong` & `media-drm-unsupported-wrong` pass/fail as specified. |
-| **M6** | **`SurfaceTexture` support (GLES-gated).** Register `register_android_graphics_SurfaceTexture` when `acos.guest.gles` is active; verify `MediaPlayer` output on a `SurfaceTexture` consumed through GLES. `TextureView` came later with the framework overlay. | `crates/acos-art/guest/java/.../LaunchMain.java`, `scenarios/media-surfacetexture-gles.yaml` | `media-surfacetexture-gles` passes with `angle-swiftshader`; `media-textureview-wrong` fails honestly. |
+| **M3b** | **Audio stack & `media.playback` module skeleton (`off`/`stub`/`scripted`/`real`).** The `real` profile here covers the audio sink only (`AudioTrack` -> `IAudioTrack` memfd FIFO + null/capture sink); `MediaCodec` / `MediaExtractor` / `MediaPlayer` stay honestly `UNSUPPORTED_ANDROID_API` (or empty `MediaCodecList`) under `real` until `M4`/`M5`. Register `AudioSystem`/`AudioTrack`/`AudioAttributes` JNI in `LaunchMain`, implement `IAudioService` focus/volume + `IAudioPolicyService` + `IAudioFlingerService` (`IAudioTrack` memfd FIFO + PCM RMS accounting) in Rust, wire module manifest & `service_ctl` (`status`, `audio`, `focus`, `set_volume`, `events`, `reset`, and `inject_error` for the `scripted` profile). | `crates/raydo-art/guest/java/.../LaunchMain.java`, `crates/raydo-services/src/modules/media_playback.rs`, `crates/raydo-services/src/{registry.rs,module.rs,parcelable.rs}` | `media-audio-track-real` & `media-playback-scripted` pass; `modules_doc` green; `off` byte-identical to `M1`. |
+| **M4** | **C1 YUV compositing (`YCbCr_420_888` / `YV12` -> `RGBA_8888`) + `MediaCodec` `real` integration (no `MediaExtractor`).** Add `YV12` allocation + `lockYCbCr` (Cr-before-Cb plane order) in `gralloc_shim.c` while keeping the I420 layout for `YCbCr_420_888`; add per-format YUV420 planar conversion in `surface_client.rs`; promote `libacos_media.so` Codec2 bridge under `media.playback: real`, wire `codecs` / `capture_audio` ops. | `crates/raydo-services/src/surface_client.rs`, `crates/raydo-art/shim/gralloc_shim.c`, `crates/raydo-art/shim/`, `crates/raydo-services/src/modules/media_playback.rs` | `media-codec-audio-real` & `media-codec-video-surface-real` (raw elementary AAC / Annex-B H.264 fed straight into `MediaCodec`) pass with decoded non-black pixels in C1 screenshot. |
+| **M5** | **`MediaExtractor`, `MediaMetadataRetriever`, and `MediaPlayer` / `VideoView` (`real` profile, MP4 demuxing).** Wire stock `lib*extractor.so` + `MediaPlayerService` / `NuPlayer` (or in-process `MediaExtractor` + `MediaCodec` + `AudioTrack` player bridge) to `Surface` & `AudioTrack`. | `crates/raydo-art/shim/`, `crates/raydo-services/src/modules/media_playback.rs` | `media-player-av-real` & `media-corrupt-bitstream-wrong` & `media-drm-unsupported-wrong` pass/fail as specified. |
+| **M6** | **`SurfaceTexture` support (GLES-gated).** Register `register_android_graphics_SurfaceTexture` when `raydo.guest.gles` is active; verify `MediaPlayer` output on a `SurfaceTexture` consumed through GLES. `TextureView` came later with the framework overlay. | `crates/raydo-art/guest/java/.../LaunchMain.java`, `scenarios/media-surfacetexture-gles.yaml` | `media-surfacetexture-gles` passes with `angle-swiftshader`; `media-textureview-wrong` fails honestly. |
 | **M7** | **ExoPlayer / AndroidX Media3 local oracle (`media3-probe`) + `N=10` RAM/latency benchmark.** Run real Media3 `1.9.0` local MP4 + HLS playback (`network: real`), measure per-session RSS/PSS and startup delta. | `results/handoff/MEDIA-M7/REPORT.md` | ExoPlayer `STATE_READY` -> `STATE_ENDED`, video pixels & non-silent PCM verified; RSS/PSS recorded. |
 | **M8** | **Docs & explorer sync.** Update `docs/MODULES.md` (generated), `docs/AGENT_GUIDE.md`, `docs/internals/decisions.md`, `docs/explorer/explorer.html`, run `check-layout.sh`. | `docs/` | All doc/contract tests and `check-layout.sh` green. |
 
@@ -248,7 +248,7 @@ Foundation slice **`M1`** (and `M2`, `M3a`) require **no open decisions** and ca
    - **B**: Two modules (`media.audio` and `media.codec`).
 2. **D2 — `real` decoder & extractor execution path**:
    - **A (Recommended)**: In-process guest adapter (`libacos_media.so`, loaded only when `media.playback` is attached) wrapping stock APEX `libcodec2_soft_*.so` + `lib*extractor.so` + Rust `IAudioFlinger`/`IAudioPolicyService` over `/dev/binder` (`M3a` validates the `C2ComponentStore` seam in < 60 min).
-   - **B**: Boot stock `mediaswcodec` + `mediaextractor` + `mediaserver` + `audioserver` daemons + implement `/dev/hwbinder` in `acos-binder-peer`.
+   - **B**: Boot stock `mediaswcodec` + `mediaextractor` + `mediaserver` + `audioserver` daemons + implement `/dev/hwbinder` in `raydo-binder-peer`.
 
 Only `D1` and `D2` are open. Safe read-only `IAudioService` answers in `core` are part of the `M1` baseline (§3.1 item 2), not an open decision.
 
@@ -256,18 +256,18 @@ Only `D1` and `D2` are open. Safe read-only `IAudioService` answers in `core` ar
 
 ## 7. Local Repro Summary
 
-All measurements taken on `main` (`6ff3aabea`) with `.cache/target/debug/acos` + `.cache/target/debug/acos-art` against `/tmp/acos-media-spec/media-probe.apk` (`dev.acos.probe.media`):
+All measurements taken on `main` (`6ff3aabea`) with `.cache/target/debug/raydo` + `.cache/target/debug/raydo-art` against `/tmp/raydo-media-spec/media-probe.apk` (`dev.raydo.probe.media`):
 
 ```text
-1796537121343  I AcosMediaProbe: am.getMode ERR UnsupportedOperationException: unsupported Android API: android.media.IAudioService code 50 (getMode)
-1796537121344  I AcosMediaProbe: am.isMusicActive ERR UnsupportedOperationException: unsupported Android API: android.media.IAudioService code 161 (isMusicActive)
-1796537121344  I AcosMediaProbe: am.isVolumeFixed ERR UnsupportedOperationException: unsupported Android API: android.media.IAudioService code 211 (isVolumeFixed)
-1796537121344  I AcosMediaProbe: am.getStreamVolume ERR UnsupportedOperationException: unsupported Android API: android.media.IAudioService code 21 (getStreamVolume)
-1796537121344  I AcosMediaProbe: am.getStreamMaxVolume ERR UnsupportedOperationException: unsupported Android API: android.media.IAudioService code 23 (getStreamMaxVolume)
-1796537121344  I AcosMediaProbe: am.isStreamMute=false
-1796537121347  I AcosMediaProbe: am.propSampleRate ERR UnsatisfiedLinkError: No implementation found for int android.media.AudioSystem.native_getMaxChannelCount()
-1796537121347  I AcosMediaProbe: am.getDevices ERR UnsatisfiedLinkError: No implementation found for void android.media.AudioPortEventHandler.native_setup(java.lang.Object)
-1796537121349  I AcosMediaProbe: am.audioFocus ERR UnsupportedOperationException: unsupported Android API: android.media.IAudioService code 70 (requestAudioFocus)
+1796537121343  I RaydoMediaProbe: am.getMode ERR UnsupportedOperationException: unsupported Android API: android.media.IAudioService code 50 (getMode)
+1796537121344  I RaydoMediaProbe: am.isMusicActive ERR UnsupportedOperationException: unsupported Android API: android.media.IAudioService code 161 (isMusicActive)
+1796537121344  I RaydoMediaProbe: am.isVolumeFixed ERR UnsupportedOperationException: unsupported Android API: android.media.IAudioService code 211 (isVolumeFixed)
+1796537121344  I RaydoMediaProbe: am.getStreamVolume ERR UnsupportedOperationException: unsupported Android API: android.media.IAudioService code 21 (getStreamVolume)
+1796537121344  I RaydoMediaProbe: am.getStreamMaxVolume ERR UnsupportedOperationException: unsupported Android API: android.media.IAudioService code 23 (getStreamMaxVolume)
+1796537121344  I RaydoMediaProbe: am.isStreamMute=false
+1796537121347  I RaydoMediaProbe: am.propSampleRate ERR UnsatisfiedLinkError: No implementation found for int android.media.AudioSystem.native_getMaxChannelCount()
+1796537121347  I RaydoMediaProbe: am.getDevices ERR UnsatisfiedLinkError: No implementation found for void android.media.AudioPortEventHandler.native_setup(java.lang.Object)
+1796537121349  I RaydoMediaProbe: am.audioFocus ERR UnsupportedOperationException: unsupported Android API: android.media.IAudioService code 70 (requestAudioFocus)
 1796537121375  I ServiceManagerCppClient: Waiting for service 'media.player' on '/dev/binder'...
 1796537126394  W ServiceManagerCppClient: Service media.player didn't start. Returning NULL
 1796537126394  E HidlServiceManagement: getService: defaultServiceManager() is null
@@ -278,7 +278,7 @@ Fatal signal 6 (SIGABRT), code -6 (SI_TKILL) in /data/shim/libartshim.so (__andr
 1796537268887  I ServiceManagerCppClient: Waiting for service 'media.extractor' on '/dev/binder'...
 1796537273980  W ServiceManagerCppClient: Service media.extractor didn't start. Returning NULL
 1796537273980  E MediaExtractorFactory: extractor service not running
-1796537273980  I AcosMediaProbe: ex(sample.wav) ERR IOException: Failed to instantiate extractor.
+1796537273980  I RaydoMediaProbe: ex(sample.wav) ERR IOException: Failed to instantiate extractor.
 1796537279001  W MediaMetadataRetriever: MediaPlayerService not published, waiting...  (repeats every 5.5 s indefinitely)
 
 1796537351504  I ServiceManagerCppClient: Waiting for service 'media.audio_flinger' on '/dev/binder'...

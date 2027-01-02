@@ -22,7 +22,7 @@
 #   framework-res.apk                   /system/framework/framework-res.apk
 #   overlays/<name>.apk                 static RROs over `android` (product/,
 #                                       system_ext/ `overlay/` partitions)
-#   system-apps/com.android.webview.apk the ACOS WebView provider (ADR-0031),
+#   system-apps/com.android.webview.apk the Raydo WebView provider (ADR-0031),
 #                                       built by tools/build/build-webview-provider.sh
 #                                       so the image **ships** it: a fresh install
 #                                       needs no separate APK build step and
@@ -44,7 +44,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
 IMAGE_REL="${ANDROID_IMAGE_REL:-system-images/android-34/google_apis/x86_64}"
 IMG_DIR="$SDK/$IMAGE_REL"
-CACHE="${ACOS_CACHE:-$ROOT/.cache}"
+CACHE="${RAYDO_CACHE:-$ROOT/.cache}"
 OUT="$CACHE/boot/android-34"
 WORK="$OUT/.work"
 FORCE=0
@@ -89,7 +89,7 @@ SYSTEM_APPS_DIR="$OUT/system-apps"
 PROVIDER_APK="$SYSTEM_APPS_DIR/com.android.webview.apk"
 BUILD_PROVIDER="$ROOT/tools/build/build-webview-provider.sh"
 
-# The ACOS WebView provider package (ADR-0031). The image is what a fresh
+# The Raydo WebView provider package (ADR-0031). The image is what a fresh
 # install copies, so the provider ships **in** the image: one build
 # implementation (`tools/build/build-webview-provider.sh`, the same one
 # tools/build/build-apps.sh uses for the fixture), staged here and listed in
@@ -317,7 +317,7 @@ fi
 #
 # Overlays live on the `product` and `system_ext` dynamic partitions, not on
 # `system`, so those are unpacked too. Only static overlays are extracted: a
-# dynamic RRO is off unless `OverlayManager` enables it, and ACOS has no
+# dynamic RRO is off unless `OverlayManager` enables it, and Raydo has no
 # overlay service to ask.
 log "unpacking product + system_ext for static overlays"
 mkdir -p "$OUT/overlays"
@@ -564,7 +564,7 @@ for dirpath, dirnames, filenames in os.walk(out):
                 h.update(chunk)
         files.append({"path": rel, "size": os.path.getsize(full), "sha256": h.hexdigest()})
 files.sort(key=lambda e: e["path"])
-# The system apps the image ships (`system-apps/*`): the ACOS WebView provider
+# The system apps the image ships (`system-apps/*`): the Raydo WebView provider
 # (ADR-0031) is one, so a fresh install needs no separate APK build step.
 SYSTEM_APPS = [("com.android.webview", "system-apps/com.android.webview.apk")]
 system_apps = []

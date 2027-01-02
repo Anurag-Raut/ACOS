@@ -27,9 +27,9 @@ APKSIGNER="$BT/apksigner"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
-if [ -z "${ACOS_GUARDED:-}" ]; then
+if [ -z "${RAYDO_GUARDED:-}" ]; then
     exec "$ROOT/tools/guard/guarded.sh" --mem 6G --time 1800 -- \
-        env ACOS_GUARDED=1 "$0" "$@"
+        env RAYDO_GUARDED=1 "$0" "$@"
 fi
 
 APPS_DIR="$ROOT/fixtures/apps"
@@ -60,7 +60,7 @@ Apps: $(available_apps)
 Outputs: fixtures/build/apps/<name>.apk (gitignored)
 
 Env: ANDROID_HOME (default $SDK), BUILD_TOOLS_VERSION (default $BUILD_TOOLS_VERSION).
-If a tool is missing, run \`acos doctor\` for a preflight report.
+If a tool is missing, run \`raydo doctor\` for a preflight report.
 EOF
 }
 
@@ -69,12 +69,12 @@ case "${1:-}" in
     --list) printf '%s\n' "${ALL_APPS[@]}"; exit 0 ;;
 esac
 
-command -v javac >/dev/null 2>&1 || die "javac not found on PATH; install a JDK 11+ or run \`acos doctor\`"
+command -v javac >/dev/null 2>&1 || die "javac not found on PATH; install a JDK 11+ or run \`raydo doctor\`"
 command -v python3 >/dev/null 2>&1 || die "python3 not found on PATH"
 for t in "$AAPT2" "$D8" "$ZIPALIGN" "$APKSIGNER"; do
-    [ -x "$t" ] || die "missing tool: $t (set ANDROID_HOME / BUILD_TOOLS_VERSION, or run \`acos doctor\`)"
+    [ -x "$t" ] || die "missing tool: $t (set ANDROID_HOME / BUILD_TOOLS_VERSION, or run \`raydo doctor\`)"
 done
-[ -f "$ANDROID_JAR" ] || die "android.jar not found: $ANDROID_JAR (install platforms;android-34, or run \`acos doctor\`)"
+[ -f "$ANDROID_JAR" ] || die "android.jar not found: $ANDROID_JAR (install platforms;android-34, or run \`raydo doctor\`)"
 [ -f "$APPEND_PY" ] || die "helper not found: $APPEND_PY (restore tools/build/apk_append.py)"
 
 mkdir -p "$BUILD_DIR"

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """ab-compare.py -- lattice-aware A/B comparison of two sets of bench baselines.
 
-PERF-REL3. The old compare (`acos_bench.py --compare`) gates on the median of
+PERF-REL3. The old compare (`raydo_bench.py --compare`) gates on the median of
 per-rep p50s. For the fast-settle metrics (M4 launch fast, M6 reset fast, M8 tap
 fast) a p50 is whichever frame slot holds the middle sample, so that gate flips
 by a whole frame between reps (results/bench/REL3-AB.md). This tool prints the
@@ -46,7 +46,7 @@ sys.path.insert(0, str(HERE))
 
 import bench_lattice as L  # noqa: E402
 
-# Mirror of acos_bench.METRICS order/labels for the metrics this tool needs to
+# Mirror of raydo_bench.METRICS order/labels for the metrics this tool needs to
 # label well; any metric found in the docs is still compared (label = key).
 LABELS = {
     "m4_launch_fast_ms": ("M4", "M4 warm launch (fast)"),
@@ -60,7 +60,7 @@ LABELS = {
     "m5_screenshot_ms": ("M5", "M5 fresh screenshot (PNG)"),
     "m7_tree_strict_ms": ("M7", "M7 UI tree with text (strict)"),
     "m7_tree_fast_ms": ("M7", "M7 UI tree with text (fast)"),
-    "teardown_ms": ("GL1", "acos_destroy teardown_ms"),
+    "teardown_ms": ("GL1", "raydo_destroy teardown_ms"),
     "tap_ack_ms": ("tap ack", "tap acknowledgement"),
     "m3_cold_start_ms": ("M3", "M3 first start on a host (boot image built) -> first correct screen"),
     "m3_cold_start_cached_boot_ms": ("M3", "M3 cold start, cached persistent boot image -> first correct screen"),

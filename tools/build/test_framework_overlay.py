@@ -8,7 +8,7 @@ import zipfile
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().with_name("build-framework-overlay.sh")
-MARKER = b"acos-framework-overlay/v7"
+MARKER = b"raydo-framework-overlay/v7"
 KINDS = (
     "bitmap viewroot textureview surface canvas rendernode rendereffect view surfaceview insets "
     "animatedvector animatedvector-rt animatedvector-ui edgeeffect"
@@ -191,14 +191,14 @@ class FrameworkOverlayTest(unittest.TestCase):
         repo = Path(__file__).resolve().parents[2]
         stock = Path(
             os.environ.get(
-                "ACOS_STOCK_FRAMEWORK_JAR",
+                "RAYDO_STOCK_FRAMEWORK_JAR",
                 str(repo / ".cache/v090/framework.jar.pre-w6-backup"),
             )
         )
         if not stock.is_file():
             reason = (
                 f"real stock framework.jar not found at {stock} "
-                "(set ACOS_STOCK_FRAMEWORK_JAR); skipping real-jar overlay test"
+                "(set RAYDO_STOCK_FRAMEWORK_JAR); skipping real-jar overlay test"
             )
             print("SKIPPED: " + reason, file=sys.stderr, flush=True)
             self.skipTest(reason)

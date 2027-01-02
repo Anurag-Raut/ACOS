@@ -5,12 +5,12 @@ Reads the F-Droid `index-v2.json`, picks one APK per curated package, downloads
 it, verifies the sha256 the index advertises, and writes `manifest.json`.
 
 The corpus is deliberately *data*: it lives outside the repository
-(`$ACOS_K1_CACHE/corpus/k1`), is never committed, and nothing from it is
-executed except by ACOS itself inside its sandbox.
+(`$RAYDO_K1_CACHE/corpus/k1`), is never committed, and nothing from it is
+executed except by Raydo itself inside its sandbox.
 
 Selection rules (deterministic, recorded in the manifest):
 
-  * prefer a version whose `targetSdkVersion` is <= the ACOS framework API (34),
+  * prefer a version whose `targetSdkVersion` is <= the Raydo framework API (34),
     so a failure is not confounded by "app targets a newer framework";
   * among those prefer the newest versionCode;
   * require the APK to have no native code, or to ship an `x86_64` ABI;
@@ -39,7 +39,7 @@ MAIN_ROOT = Path(subprocess.check_output(
 
 REPO = "https://f-droid.org/repo"
 INDEX_URL = REPO + "/index-v2.json"
-UA = "acos-compat-harness/1.0 (+https://github.com/acos-project/acos)"
+UA = "raydo-compat-harness/1.0 (+https://github.com/raydo-project/raydo)"
 FRAMEWORK_API = 34
 
 # package -> (toolkit/category tag, why it is in the corpus)
@@ -98,13 +98,13 @@ CORPUS = {
 
 def cache_root():
     return os.environ.get(
-        "ACOS_K1_CACHE", str(MAIN_ROOT / ".cache/k1")
+        "RAYDO_K1_CACHE", str(MAIN_ROOT / ".cache/k1")
     )
 
 
 def corpus_dir():
     return os.environ.get(
-        "ACOS_K1_CORPUS", str(MAIN_ROOT / ".cache/corpus/k1")
+        "RAYDO_K1_CORPUS", str(MAIN_ROOT / ".cache/corpus/k1")
     )
 
 

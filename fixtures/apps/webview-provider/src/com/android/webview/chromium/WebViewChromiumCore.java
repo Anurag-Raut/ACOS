@@ -537,7 +537,7 @@ public final class WebViewChromiumCore {
         String engineUa = info == null ? null : info.optString("userAgent", null);
         if (engineUa == null || engineUa.isEmpty()) {
             throw new IllegalStateException(
-                    "ACOS WebView provider: engine user agent unavailable");
+                    "Raydo WebView provider: engine user agent unavailable");
         }
         String chrome = "157.0.0.0";
         int chromeAt = engineUa.indexOf("Chrome/");
@@ -873,7 +873,7 @@ public final class WebViewChromiumCore {
     void init(Map<String, Object> javaScriptInterfaces, boolean privateBrowsing) {
         if (privateBrowsing) {
             throw new UnsupportedOperationException(
-                    "ACOS WebView provider: unsupported feature privateBrowsing "
+                    "Raydo WebView provider: unsupported feature privateBrowsing "
                             + "(WebViewProvider.init(Ljava/util/Map;Z)V with privateBrowsing=true; "
                             + "WIRE v1 has no per-view profile, see results/handoff/WV5a/WIRE-ADDITIONS.md)");
         }
@@ -972,7 +972,7 @@ public final class WebViewChromiumCore {
             // Never silent: a WebView whose parent cannot see its layout params
             // is broken, and the app must hear about it.
             throw new IllegalStateException(
-                    "ACOS WebView provider: no WebView.PrivateAccess for setLayoutParams");
+                    "Raydo WebView provider: no WebView.PrivateAccess for setLayoutParams");
         }
         access.super_setLayoutParams(params);
         view.requestLayout();
@@ -2074,7 +2074,7 @@ public final class WebViewChromiumCore {
                         setter = "setUserAgentString";
                     }
                     throw new UnsupportedOperationException(
-                            "ACOS WebView provider: WebSettings." + setter + "(" + value
+                            "Raydo WebView provider: WebSettings." + setter + "(" + value
                                     + ") is not implemented by the engine (view.settings rejected it)");
                 }
             }
@@ -7090,7 +7090,7 @@ public final class WebViewChromiumCore {
     private static RuntimeException failure(String op, Exception e) {
         return e instanceof RuntimeException
                 ? (RuntimeException) e
-                : new RuntimeException("ACOS WebView provider: " + op + " failed: " + e, e);
+                : new RuntimeException("Raydo WebView provider: " + op + " failed: " + e, e);
     }
 
     /** The view id the broker knows this View by (diagnostics only). */

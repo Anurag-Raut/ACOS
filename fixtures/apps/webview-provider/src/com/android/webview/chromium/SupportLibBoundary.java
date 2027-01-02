@@ -137,7 +137,7 @@ public final class SupportLibBoundary {
 
         protected UnsupportedOperationException unsupported(String name) {
             return new UnsupportedOperationException(
-                    "ACOS WebView support library boundary: unsupported method " + name);
+                    "Raydo WebView support library boundary: unsupported method " + name);
         }
     }
 

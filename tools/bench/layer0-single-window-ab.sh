@@ -8,20 +8,20 @@
 # results/handoff/LAYER1/RUNBOOK.md).
 #
 # What it measures:
-#   * `acos_bench.sh --phases latency,cold` on both arms, with the same bundles
+#   * `raydo_bench.sh --phases latency,cold` on both arms, with the same bundles
 #     and reps as BENCHFIX-AB (3 reps, 20 latency reps, 40 fast samples per rep
 #     by default), so the numbers are directly comparable with the stored
 #     BENCHFIX baseline;
 #   * `ab-compare.py` over the two arms' merged JSONs (old gate + lattice view);
-#   * the C1 composite micro-check: `cargo test -p acos-services --test
+#   * the C1 composite micro-check: `cargo test -p raydo-services --test
 #     w35_composite` on each arm. It asserts the one-layer composite is the
 #     byte-identical pass-through (`a_single_full_window_layer_passes_through_with_its_own_stride`),
 #     i.e. the stack did not put a two-layer path under a single-window app.
 #
 # Usage:
 #   tools/bench/layer0-single-window-ab.sh \
-#       --a-bin /path/to/main/target/release/acos \
-#       --b-bin /path/to/layer1/.cache/layer1-target/release/acos \
+#       --a-bin /path/to/main/target/release/raydo \
+#       --b-bin /path/to/layer1/.cache/layer1-target/release/raydo \
 #       [--a-test-dir /path/to/main] [--b-test-dir /path/to/layer1] \
 #       [--reps 3] [--latency-reps 20] [--fast-reps 40] \
 #       [--out-dir results/bench/layer0-ab-<UTC>] [--task LAYER1]
@@ -37,7 +37,7 @@ cd "$ROOT"
 
 UTC="$(date -u +%Y%m%dT%H%M%SZ)"
 OUT_DIR="$ROOT/results/bench/layer0-ab-$UTC"
-TASK="${ACOS_BENCH_TASK:-LAYER1}"
+TASK="${RAYDO_BENCH_TASK:-LAYER1}"
 REPS=3
 LATENCY_REPS=20
 FAST_REPS=40
@@ -68,7 +68,7 @@ die() { echo "layer0-single-window-ab: error: $*" >&2; exit 2; }
 [ -n "$A_BIN" ] || die "--a-bin (arm A, e.g. main) is required"
 [ -n "$B_BIN" ] || die "--b-bin (arm B, e.g. layer1) is required"
 for b in "$A_BIN" "$B_BIN"; do
-    [ -x "$b" ] || die "not an executable acos binary: $b"
+    [ -x "$b" ] || die "not an executable raydo binary: $b"
     case "$b" in */release/*) ;; *) die "$b is not a release build (the A/B must not compare debug binaries)";; esac
 done
 [ "$A_BIN" != "$B_BIN" ] || die "arms A and B are the same binary; nothing to compare"
@@ -85,7 +85,7 @@ echo "layer0-single-window-ab: out=$OUT_DIR reps=$REPS latency_reps=$LATENCY_REP
 run_arm() {
     local label="$1" bin="$2"
     echo "layer0-single-window-ab: arm $label: latency,cold"
-    "$ROOT/tools/bench/acos-bench.sh" \
+    "$ROOT/tools/bench/raydo-bench.sh" \
         --phases latency,cold \
         --reps "$REPS" \
         --latency-reps "$LATENCY_REPS" \
@@ -99,9 +99,9 @@ run_arm() {
         || return $?
 }
 
-# The bench's own driver installs ACOS_FONT_DIR and never ACOS_BOOT_DIR; keep
-# the environment exactly as `acos-bench.sh` expects.
-export ACOS_ART_BIN="${ACOS_ART_BIN:-$(dirname "$B_BIN")/acos-art}"
+# The bench's own driver installs RAYDO_FONT_DIR and never RAYDO_BOOT_DIR; keep
+# the environment exactly as `raydo-bench.sh` expects.
+export RAYDO_ART_BIN="${RAYDO_ART_BIN:-$(dirname "$B_BIN")/raydo-art}"
 
 RC=0
 run_arm a "$A_BIN" || RC=$?
@@ -128,7 +128,7 @@ microcheck() {
     ( cd "$dir" && CARGO_TARGET_DIR="$dir/.cache/layer1-ab-target" \
         CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
         "$ROOT/tools/guard/guarded.sh" --mem 8G --time 600 -- \
-        cargo test --release --offline -p acos-services --test w35_composite \
+        cargo test --release --offline -p raydo-services --test w35_composite \
             a_single_full_window_layer_passes_through_with_its_own_stride \
             -- --exact ) | tee "$OUT_DIR/microcheck-$label.txt"
 }

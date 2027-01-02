@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run one Android CTS module on ACOS or an API 34 emulator and write a result JSON."""
+"""Run one Android CTS module on Raydo or an API 34 emulator and write a result JSON."""
 import argparse
 import json
 import os
@@ -68,12 +68,12 @@ def summarize(module, tests, expected, outcome, seconds, extra=None):
     return result
 
 
-def run_acos(args):
+def run_raydo(args):
     artifacts = Path(args.artifacts or (REPO / ".cache/cts/runs" / args.module))
     artifacts.mkdir(parents=True, exist_ok=True)
     cmd = [
         str(REPO / "tools/guard/guarded.sh"), "--mem", args.memory, "--time", str(args.timeout + 50), "--",
-        args.acos, "test", "--json", "--test", args.apk,
+        args.raydo, "test", "--json", "--test", args.apk,
         "--timeout", str(args.timeout),
         "--artifacts", str(artifacts),
     ]
@@ -92,9 +92,9 @@ def run_acos(args):
     cmd += ["--animations", args.animations]
     env = dict(os.environ)
     if args.sysroot:
-        env["ACOS_ART_SYSROOT"] = args.sysroot
+        env["RAYDO_ART_SYSROOT"] = args.sysroot
     if args.runtime_dir:
-        env["ACOS_RUNTIME_DIR"] = args.runtime_dir
+        env["RAYDO_RUNTIME_DIR"] = args.runtime_dir
     started = time.time()
     try:
         proc = subprocess.run(cmd, env=env, capture_output=True, timeout=args.timeout + 70)
@@ -111,7 +111,7 @@ def run_acos(args):
     try:
         envelope = json.loads(stdout)
     except json.JSONDecodeError:
-        result = summarize(args.module, [], None, "no_json", elapsed, {"error": "acos test produced no JSON", "stderr_tail": stderr[-500:]})
+        result = summarize(args.module, [], None, "no_json", elapsed, {"error": "raydo test produced no JSON", "stderr_tail": stderr[-500:]})
         write_result(artifacts, result, stdout, stderr)
         return result
     report = envelope.get("result") or {}
@@ -134,8 +134,8 @@ def run_acos(args):
 def write_result(artifacts, result, stdout, stderr):
     artifacts.mkdir(parents=True, exist_ok=True)
     (artifacts / "result.json").write_text(json.dumps(result, indent=2) + "\n")
-    (artifacts / "acos-test.json").write_text(stdout)
-    (artifacts / "acos-test.err").write_text(stderr)
+    (artifacts / "raydo-test.json").write_text(stdout)
+    (artifacts / "raydo-test.err").write_text(stderr)
 
 
 def adb(args, port, serial, timeout):
@@ -186,7 +186,7 @@ def run_emulator(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=["acos", "emulator"], default="acos")
+    parser.add_argument("--mode", choices=["raydo", "emulator"], default="raydo")
     parser.add_argument("--module", required=True)
     parser.add_argument("--apk", required=True)
     parser.add_argument("--app")
@@ -198,14 +198,14 @@ def main():
     parser.add_argument("--animations", choices=["on", "off"], default="on")
     parser.add_argument("--timeout", type=int, default=570)
     parser.add_argument("--artifacts")
-    parser.add_argument("--acos", default=str(REPO / "target/debug/acos"))
+    parser.add_argument("--raydo", default=str(REPO / "target/debug/raydo"))
     parser.add_argument("--memory", default="4G")
-    parser.add_argument("--sysroot", default=os.environ.get("ACOS_ART_SYSROOT"))
-    parser.add_argument("--runtime-dir", default=os.environ.get("ACOS_RUNTIME_DIR"))
+    parser.add_argument("--sysroot", default=os.environ.get("RAYDO_ART_SYSROOT"))
+    parser.add_argument("--runtime-dir", default=os.environ.get("RAYDO_RUNTIME_DIR"))
     parser.add_argument("--adb-port", type=int, default=int(os.environ.get("ANDROID_ADB_SERVER_PORT", "5037")))
     parser.add_argument("--serial", default=os.environ.get("ANDROID_SERIAL", "emulator-5554"))
     args = parser.parse_args()
-    result = run_acos(args) if args.mode == "acos" else run_emulator(args)
+    result = run_raydo(args) if args.mode == "raydo" else run_emulator(args)
     print(json.dumps(result))
     return 0
 

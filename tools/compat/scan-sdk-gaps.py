@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Scan local APKs for public Android SDK manager calls that reach unsupported ACOS Binder APIs."""
+"""Scan local APKs for public Android SDK manager calls that reach unsupported Raydo Binder APIs."""
 
 import argparse
 import glob
@@ -141,8 +141,8 @@ def scan_apk(apk_path, target_descriptors):
 
 
 def load_aidl_tables(repo_root):
-    """Parse crates/acos-aidl/src/generated/tables.rs into interface -> set(method_names)."""
-    tables_path = repo_root / "crates" / "acos-aidl" / "src" / "generated" / "tables.rs"
+    """Parse crates/raydo-aidl/src/generated/tables.rs into interface -> set(method_names)."""
+    tables_path = repo_root / "crates" / "raydo-aidl" / "src" / "generated" / "tables.rs"
     aidl = defaultdict(set)
     cur_iface = None
     iface_re = re.compile(r'descriptor:\s*"([^"]+)"')
@@ -159,9 +159,9 @@ def load_aidl_tables(repo_root):
     return aidl
 
 
-def collect_acos_implemented(repo_root):
-    """Collect handled method names in core acos-services and registered/tombstoned interfaces."""
-    src_dir = repo_root / "crates" / "acos-services" / "src"
+def collect_raydo_implemented(repo_root):
+    """Collect handled method names in core raydo-services and registered/tombstoned interfaces."""
+    src_dir = repo_root / "crates" / "raydo-services" / "src"
     handled_methods = set()
     arm_re = re.compile(r'"([a-z][A-Za-z0-9_]{2,})"')
     for path in src_dir.rglob("*.rs"):
@@ -231,7 +231,7 @@ def extract_manager_to_aidl_map(aosp_base, aidl_tables):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--repo", default=".", help="Path to ACOS repo root")
+    parser.add_argument("--repo", default=".", help="Path to Raydo repo root")
     parser.add_argument("--aosp", default=".cache/aosp/base", help="Path to AOSP frameworks/base")
     parser.add_argument("--apk-dirs", nargs="+", required=True, help="Directories with APKs")
     parser.add_argument("--min-apks", type=int, default=2, help="Minimum APK count to display")
@@ -254,7 +254,7 @@ def main():
             counts[(desc_to_cls[desc], method)] += 1
 
     aidl_tables = load_aidl_tables(repo_root)
-    handled_methods, published_ifaces, tombstone_ifaces = collect_acos_implemented(repo_root)
+    handled_methods, published_ifaces, tombstone_ifaces = collect_raydo_implemented(repo_root)
     mgr_aidl_map = extract_manager_to_aidl_map(aosp_base, aidl_tables) if aosp_base.is_dir() else {}
 
     rows = []

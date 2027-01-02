@@ -1,0 +1,31 @@
+[package]
+name = "raydo-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Raydo runtime: owns the VM + in-process ServiceHost wiring and the Binder transport (T-19/T-21)."
+
+[dependencies]
+raydo-aidl = { path = "../raydo-aidl" }
+raydo-apk = { path = "../raydo-apk" }
+raydo-dex = { path = "../raydo-dex" }
+raydo-jni = { path = "../raydo-jni" }
+raydo-render = { path = "../raydo-render" }
+raydo-parcel = { path = "../raydo-parcel" }
+raydo-services = { path = "../raydo-services" }
+raydo-vm = { path = "../raydo-vm" }
+raydo-wm = { path = "../raydo-wm" }
+thiserror = { workspace = true }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+# LAUNCHEXTRAS: the launch-Intent differential builds the same protocol value
+# the host receives from a scenario.
+raydo-protocol = { path = "../raydo-protocol" }
+raydo-gles = { path = "../raydo-gles" }
+raydo-native-loader = { path = "../raydo-native-loader" }
+raydo-sandbox = { path = "../raydo-sandbox" }
+raydo-test-support = { path = "../raydo-test-support" }
+zip = { version = "2", default-features = false, features = ["deflate"] }

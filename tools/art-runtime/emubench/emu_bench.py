@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""EMUBENCH -- the stock Android emulator baseline for the ACOS release gate.
+"""EMUBENCH -- the stock Android emulator baseline for the Raydo release gate.
 
-Owner direction 2026-11-18: ACOS must beat the *normal Android emulator* on every
+Owner direction 2026-11-18: Raydo must beat the *normal Android emulator* on every
 tracked metric, so the emulator is a tracked baseline.  This harness measures the
 emulator with the SAME apps (fixtures/build/apps/{counter,form-validation}.apk),
 the SAME screen/density (1080x2400 @ 420 dpi) and the SAME metric definitions
-ACOS uses (BENCHMARKS.md section 1):
+Raydo uses (BENCHMARKS.md section 1):
 
   cold      process start -> sys.boot_completed, -> first correct app frame
   warm      boot from a snapshot, app launch -> correct frame
@@ -213,13 +213,13 @@ def proc_is_owned_qemu(pid, run_id=None, proc_root="/proc", expected_exes=SDK_QE
         return False
     if run_id:
         env = proc_env(pid, proc_root=proc_root)
-        if env is None or env.get("ACOS_EMUBENCH_RUN_ID") != run_id:
+        if env is None or env.get("RAYDO_EMUBENCH_RUN_ID") != run_id:
             return False
     return True
 
 
 def qemu_pids(proc_root="/proc", expected_exes=SDK_QEMU_EXES):
-    run_id = os.environ.get("ACOS_EMUBENCH_RUN_ID")
+    run_id = os.environ.get("RAYDO_EMUBENCH_RUN_ID")
     out = []
     for e in Path(proc_root).iterdir():
         if e.name.isdigit():
@@ -549,7 +549,7 @@ def settled_tree(prev, nodes, expect):
     A tree is *settled* when it can be read, it says what the caller expects, and
     it is identical to the previous read (content stable, not mid-animation). One
     read alone never settles: that is the rule that makes the boundary the same
-    one ACOS's strict settle uses.
+    one Raydo's strict settle uses.
     """
     return prev is not None and nodes == prev and bool(expect(nodes))
 
@@ -558,7 +558,7 @@ def launch_to_tree(inst, act, pre, expect, timeout=90.0):
     """am start (async) -> first frame change -> a readable, **settled** UI tree.
 
     This is the observation boundary MERGE040D(b)/BENCHMARKS §13 defines for BOTH
-    sides, so the warm-launch row compares like with like instead of ACOS's
+    sides, so the warm-launch row compares like with like instead of Raydo's
     strict settle against a bare launcher-frame change:
 
     * the launch is issued once, asynchronously, and `t0` is taken before it;
@@ -566,7 +566,7 @@ def launch_to_tree(inst, act, pre, expect, timeout=90.0):
       idle launcher frame) — the same number the old row reported;
     * then `uiautomator dump` is polled until two **consecutive** dumps agree and
       `expect(nodes)` is True: a tree that can be read and has stopped changing,
-      which is what ACOS's strict settle means (`m4_launch_strict_ms`).
+      which is what Raydo's strict settle means (`m4_launch_strict_ms`).
 
     Returns frame_ms, settle_ms (frame change -> settled tree) and tree_ms (the
     whole boundary, `t0` -> settled tree).
@@ -605,8 +605,8 @@ def launch_to_tree(inst, act, pre, expect, timeout=90.0):
 class Bench:
     def __init__(self, args):
         os.environ.pop("ANDROID_SERIAL", None)
-        if not os.environ.get("ACOS_EMUBENCH_RUN_ID"):
-            os.environ["ACOS_EMUBENCH_RUN_ID"] = "emubench-py-%d-%d" % (
+        if not os.environ.get("RAYDO_EMUBENCH_RUN_ID"):
+            os.environ["RAYDO_EMUBENCH_RUN_ID"] = "emubench-py-%d-%d" % (
                 os.getpid(), int(time.time() * 1000))
         self.args = args
         self.out = Path(args.out)
@@ -782,10 +782,10 @@ class Bench:
             raise RuntimeError("counter did not start at count 0")
         inst.force_stop(COUNTER_PKG)
 
-        # --- M4 warm launch, at the SAME observation boundary as ACOS --------
-        # ACOS's warm launch is its strict settle: a readable tree that stopped
+        # --- M4 warm launch, at the SAME observation boundary as Raydo --------
+        # Raydo's warm launch is its strict settle: a readable tree that stopped
         # changing. The emulator row used to stop at the launcher-frame change,
-        # so it paid no tree read the ACOS row pays — BENCHMARKS §13.6(2). One
+        # so it paid no tree read the Raydo row pays — BENCHMARKS §13.6(2). One
         # launch now yields both numbers: `warm_launch_ms` (frame change, the old
         # row, kept for the record) and `warm_launch_tree_ms` (am start -> a
         # settled tree with count 0), which is what the gate compares.

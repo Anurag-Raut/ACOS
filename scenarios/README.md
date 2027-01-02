@@ -1,18 +1,18 @@
-# ACOS scenarios
+# Raydo scenarios
 
 YAML scenarios are the agent's reproducible verification unit. The format is
-defined and validated by `acos-protocol` (`cargo test -p acos-protocol` parses
+defined and validated by `raydo-protocol` (`cargo test -p raydo-protocol` parses
 every file here). The runtime contract is in
 [`docs/AGENT_API.md`](../docs/AGENT_API.md).
 
 Run the two fixtures (build the APKs first with `tools/build/build-apps.sh`):
 
 ```bash
-acos verify --apk fixtures/build/apps/hello-views.apk \
+raydo verify --apk fixtures/build/apps/hello-views.apk \
   --scenario scenarios/hello-views.yaml \
   --json --artifacts out/hello-views
 
-acos verify --apk fixtures/build/apps/hello-jni.apk \
+raydo verify --apk fixtures/build/apps/hello-jni.apk \
   --scenario scenarios/hello-jni.yaml \
   --json --artifacts out/hello-jni
 ```
@@ -20,12 +20,12 @@ acos verify --apk fixtures/build/apps/hello-jni.apk \
 The V1 core loop (no rotation yet) is `scenarios/v1-hello-views.yaml` and
 `scenarios/v1-counter.yaml`; the negative fixtures are built with
 `tools/build/build-negative-apps.sh` and exercised by
-`cargo test -p acos-cli --test negative_verify`. Status and blockers:
+`cargo test -p raydo-cli --test negative_verify`. Status and blockers:
 `docs/V1.md` §W180-A.
 
 Both runs must produce `verdict.json` with `verdict: pass` **and** a complete
 artifacts directory (`steps/`, `frames/`, `tree/`, `events.jsonl`,
-`resources.json`, `repro.*`). `acos-protocol`'s `validate_artifacts_dir` rejects a
+`resources.json`, `repro.*`). `raydo-protocol`'s `validate_artifacts_dir` rejects a
 claimed pass whose evidence is missing.
 
 ## Golden values
@@ -42,7 +42,7 @@ Every expected value below is from the ART reference captures in
 
 | id | initial text | initial bounds |
 |---|---|---|
-| `title` | `Hello ACOS` | `[42,317][231,368]` |
+| `title` | `Hello Raydo` | `[42,317][231,368]` |
 | `input` | `Enter your name` (hint) | `[42,368][1038,486]` |
 | `btn` | `Greet` | `[42,486][273,612]` |
 | `result` | `clicks: 0` | `[42,612][175,663]` |
@@ -55,7 +55,7 @@ After typing `World` and tapping `Greet`:
   `[170,526][303,577]`; `input` still `World`, bounds `[170,282][2358,400]`
 * rotate back to portrait — `result` = `clicks: 2`, bounds `[42,612][175,663]`
 
-Lifecycle (`AcosFixture`): `onCreate → onStart → onResume` on launch;
+Lifecycle (`RaydoFixture`): `onCreate → onStart → onResume` on launch;
 `onPause → onStop → onSaveInstanceState clicks=2 → onDestroy → onCreate →
 onStart → onResume` per recreation; Back produces
 `onPause → onStop → onSaveInstanceState clicks=2 → onDestroy`.
@@ -75,7 +75,7 @@ registeredEcho=echo!
 throwFromJNI caught=thrown from native
 ```
 
-Log (`AcosJniFixture`): `onCreate`, `javaCallback x=21`,
+Log (`RaydoJniFixture`): `onCreate`, `javaCallback x=21`,
 `voidCallback s=from-native`.
 
 ## Negative scenarios

@@ -1,41 +1,41 @@
-# ACOS MCP server
+# Raydo MCP server
 
-`acos-mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) (MCP)
-stdio server that exposes the ACOS agent API to AI coding agents. It turns every
-ACOS command into an MCP tool, so an agent can call `acos_inspect`,
-`acos_verify`, `acos_run`, `acos_observe`, ... directly instead of shelling out
-to the `acos` CLI.
+`raydo-mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) (MCP)
+stdio server that exposes the Raydo agent API to AI coding agents. It turns every
+Raydo command into an MCP tool, so an agent can call `raydo_inspect`,
+`raydo_verify`, `raydo_run`, `raydo_observe`, ... directly instead of shelling out
+to the `raydo` CLI.
 
 The server is deliberately thin: it does not re-implement the runtime. It
-adapts the typed contract in [`crates/acos-protocol`](../crates/acos-protocol)
-and dispatches to the `acos` binary.
+adapts the typed contract in [`crates/raydo-protocol`](../crates/raydo-protocol)
+and dispatches to the `raydo` binary.
 
 `tools/list` advertises **only what this build can run**. The protocol still
-reserves every command name (the descriptors in `acos_protocol::mcp_tools()` are
+reserves every command name (the descriptors in `raydo_protocol::mcp_tools()` are
 unchanged, and the table below lists them all), but a command with no
-implementation on any route — `acos_capture`, `acos_assert`, `acos_events`,
-`acos_profile`, `acos_capability_report` — is hidden: calling one still returns
+implementation on any route — `raydo_capture`, `raydo_assert`, `raydo_events`,
+`raydo_profile`, `raydo_capability_report` — is hidden: calling one still returns
 the same structured `unsupported` envelope with
 `error.details.available = false`, it is simply not advertised to an agent that
-would otherwise try it. (`acos_run`, `acos_observe`, `acos_action`, `acos_reset`
-and `acos_destroy` **are** advertised: the in-process session backend implements
-them even though the `acos` CLI has no such subcommand.)
+would otherwise try it. (`raydo_run`, `raydo_observe`, `raydo_action`, `raydo_reset`
+and `raydo_destroy` **are** advertised: the in-process session backend implements
+them even though the `raydo` CLI has no such subcommand.)
 
 | | |
 |---|---|
-| Binary | `target/release/acos-mcp` (`cargo build --release -p acos-mcp`) |
+| Binary | `target/release/raydo-mcp` (`cargo build --release -p raydo-mcp`) |
 | Transport | MCP stdio: newline-delimited JSON-RPC 2.0 on stdin/stdout |
 | Protocol revision | `2025-03-26` by default; also accepts `2025-06-18` |
 | stdout | protocol frames only |
-| stderr | logs (`ACOS_MCP_QUIET=1` silences them) |
-| Source | `crates/acos-mcp/` |
-| Tests | `crates/acos-mcp/tests/`, `cargo test -p acos-mcp` |
+| stderr | logs (`RAYDO_MCP_QUIET=1` silences them) |
+| Source | `crates/raydo-mcp/` |
+| Tests | `crates/raydo-mcp/tests/`, `cargo test -p raydo-mcp` |
 
 ---
 
 ## 1. Register the server
 
-The server needs to know where the `acos` binary and the workspace are. Pass
+The server needs to know where the `raydo` binary and the workspace are. Pass
 them as environment variables in the client config.
 
 ### One command
@@ -47,39 +47,39 @@ tools/release/register-mcp.sh --dry-run           # prints the exact claude comm
 ```
 
 The script registers the server with Claude Code (`claude mcp add --scope user
--e ACOS_BIN=… -e ACOS_ALLOWED_ROOTS=… -- <acos-mcp>`), resolves both binaries to
+-e RAYDO_BIN=… -e RAYDO_ALLOWED_ROOTS=… -- <raydo-mcp>`), resolves both binaries to
 absolute paths, prints the equivalent `mcpServers` JSON for every other client,
 and registers nothing when `--dry-run` is given. It is idempotent: an existing
-`acos` entry at that scope is removed before the new one is added, so a re-run
+`raydo` entry at that scope is removed before the new one is added, so a re-run
 repairs stale paths instead of duplicating them.
 
-**Installed ACOS wins.** When `<prefix>/bin/acos` and `<prefix>/bin/acos-mcp`
-exist (default prefix: `$ACOS_PREFIX`, else `~/.local`; `--prefix` to point
+**Installed Raydo wins.** When `<prefix>/bin/raydo` and `<prefix>/bin/raydo-mcp`
+exist (default prefix: `$RAYDO_PREFIX`, else `~/.local`; `--prefix` to point
 elsewhere) the script registers those **wrappers**, not a checkout build. The
-wrappers export `ACOS_HOME` pinned to the versioned install root, so the server
-and every `acos` it spawns read the installed tree from any directory and never
+wrappers export `RAYDO_HOME` pinned to the versioned install root, so the server
+and every `raydo` it spawns read the installed tree from any directory and never
 touch a checkout. Only when no install is present does it fall back to
-`<checkout>/target/release/{acos,acos-mcp}` (then `PATH`). `tools/release/
+`<checkout>/target/release/{raydo,raydo-mcp}` (then `PATH`). `tools/release/
 install.sh --register-mcp` calls it for you after installing.
 
-It defaults `ACOS_ALLOWED_ROOTS` to `$HOME` — see below for why.
+It defaults `RAYDO_ALLOWED_ROOTS` to `$HOME` — see below for why.
 
 ### Claude Code, by hand
 
 ```bash
-claude mcp add --scope user acos \
-  --env ACOS_BIN="$PWD/target/release/acos" \
-  --env ACOS_ALLOWED_ROOTS="$HOME" \
-  -- "$PWD/target/release/acos-mcp"
+claude mcp add --scope user raydo \
+  --env RAYDO_BIN="$PWD/target/release/raydo" \
+  --env RAYDO_ALLOWED_ROOTS="$HOME" \
+  -- "$PWD/target/release/raydo-mcp"
 ```
 
-Use `claude mcp list` to confirm it is connected and `claude mcp remove acos` to
+Use `claude mcp list` to confirm it is connected and `claude mcp remove raydo` to
 remove it.
 
-### `ACOS_ALLOWED_ROOTS`: what value an agent in another repo needs
+### `RAYDO_ALLOWED_ROOTS`: what value an agent in another repo needs
 
 Every path argument (`apk`, `scenario`, `artifacts`, `path`, …) must live under
-one of the roots in `ACOS_ALLOWED_ROOTS` (a `:`-separated list):
+one of the roots in `RAYDO_ALLOWED_ROOTS` (a `:`-separated list):
 
 * the path is resolved **and** canonicalised, so a **symlink that escapes the
   roots is rejected**, even when the link itself is inside one;
@@ -96,22 +96,22 @@ one of the roots in `ACOS_ALLOWED_ROOTS` (a `:`-separated list):
 `register-mcp.sh` defaults the value to **`$HOME`** so an agent working in
 another repository (for example `~/Projects/refapp`) can pass that repo's APK and
 its own `scenarios/*.yaml` while still being unable to reach outside the home
-directory. The artifacts directory (`ACOS_ARTIFACTS_DIR`) is always allowed in
+directory. The artifacts directory (`RAYDO_ARTIFACTS_DIR`) is always allowed in
 addition. On a shared or multi-user host, list the specific repositories
-instead (`ACOS_ALLOWED_ROOTS=/srv/agent-a:/srv/agent-b`).
+instead (`RAYDO_ALLOWED_ROOTS=/srv/agent-a:/srv/agent-b`).
 
 **If you get `UNSAFE_PATH`,** pick one:
 
 1. move (or copy) the APK/scenario under an allowed root — the usual fix, since
    build outputs often live under the repo you are already allowed to read;
-2. or add that repository to `ACOS_ALLOWED_ROOTS` in the client's server config
+2. or add that repository to `RAYDO_ALLOWED_ROOTS` in the client's server config
    (colon-separated) and restart the server: with Claude Code,
-   `claude mcp remove --scope user acos` and re-run `register-mcp.sh
+   `claude mcp remove --scope user raydo` and re-run `register-mcp.sh
    --allowed-roots <roots>`;
 3. keep produced evidence under the artifacts directory instead of the repo.
 
 A symlinked *root* is fine: the roots themselves are canonicalised at startup, so
-`ACOS_ALLOWED_ROOTS=$HOME` accepts a path under a repository reached through a
+`RAYDO_ALLOWED_ROOTS=$HOME` accepts a path under a repository reached through a
 link inside `$HOME`.
 
 ### Generic JSON config
@@ -122,13 +122,13 @@ Continue, ...). Point `command` at the built binary:
 ```json
 {
   "mcpServers": {
-    "acos": {
-      "command": "/home/you/Projects/acos/target/release/acos-mcp",
+    "raydo": {
+      "command": "/home/you/Projects/acos/target/release/raydo-mcp",
       "args": [],
       "env": {
-        "ACOS_BIN": "/home/you/Projects/acos/target/release/acos",
-        "ACOS_ALLOWED_ROOTS": "/home/you/Projects/acos",
-        "ACOS_ARTIFACTS_DIR": "/home/you/Projects/acos/out"
+        "RAYDO_BIN": "/home/you/Projects/acos/target/release/raydo",
+        "RAYDO_ALLOWED_ROOTS": "/home/you/Projects/acos",
+        "RAYDO_ARTIFACTS_DIR": "/home/you/Projects/acos/out"
       }
     }
   }
@@ -141,47 +141,47 @@ Backend selection:
 
 | variable | meaning |
 |---|---|
-| `ACOS_BIN` | path to the `acos` binary (default: `acos` on `PATH`, else `target/{release,debug}/acos` walking up from the cwd) |
-| `ACOS_ALLOWED_ROOTS` | `:`-separated path roots that path arguments may live under (default: the process cwd, plus the artifacts dir) |
-| `ACOS_ARTIFACTS_DIR` | directory that holds produced artifacts (default `<cwd>/.acos-mcp-artifacts`). `acos_verify` writes `out/<scenario>/` inside it, bounded by retention (below) |
-| `ACOS_KEEP_ARTIFACTS` | artifact retention for runs started through this server: `all`, `referenced` (default) or `none-on-pass` (see `docs/AGENT_API.md` §10.2). A non-pass run always keeps everything |
+| `RAYDO_BIN` | path to the `raydo` binary (default: `raydo` on `PATH`, else `target/{release,debug}/raydo` walking up from the cwd) |
+| `RAYDO_ALLOWED_ROOTS` | `:`-separated path roots that path arguments may live under (default: the process cwd, plus the artifacts dir) |
+| `RAYDO_ARTIFACTS_DIR` | directory that holds produced artifacts (default `<cwd>/.acos-mcp-artifacts`). `raydo_verify` writes `out/<scenario>/` inside it, bounded by retention (below) |
+| `RAYDO_KEEP_ARTIFACTS` | artifact retention for runs started through this server: `all`, `referenced` (default) or `none-on-pass` (see `docs/AGENT_API.md` §10.2). A non-pass run always keeps everything |
 
 Server limits (all optional):
 
 | variable | default | meaning |
 |---|---|---|
-| `ACOS_MCP_MAX_REQUEST_BYTES` | `4194304` | maximum size of one request frame |
-| `ACOS_MCP_MAX_CONCURRENCY` | `4` | maximum concurrent backend calls |
-| `ACOS_MCP_QUEUE_TIMEOUT_MS` | `5000` | how long a tool call waits for a slot |
-| `ACOS_MCP_CALL_TIMEOUT_MS` | `120000` | default call budget when the request declares none |
-| `ACOS_MCP_MAX_OUTPUT_BYTES` | `16777216` | maximum captured bytes per child stream |
-| `ACOS_MCP_MAX_IMAGE_BYTES` | `524288` | maximum bytes of the image inlined as MCP image content (a preview that would exceed it is downscaled further, then dropped to a link) |
-| `ACOS_MCP_PREVIEW_MAX_SIDE` | `1280` | long edge in pixels of an inlined image preview |
-| `ACOS_MCP_MAX_TEXT` | `4000` | maximum bytes for one string in a tool reply. A longer string (an error message carrying a 200-frame java tail and a 400-line native tail) is head/tail-capped with a marker naming its original size and the artifact path, and an identical repeat is replaced by a back-reference, so the full text appears once. The **whole reply** is also capped at 20 KiB (`acos_protocol::reply::MAX_REPLY_BYTES`, see §1c); a tree is compacted/paged, and the full evidence is named by a path. `0` disables both bounds (the raw CLI behaviour). `acos_help` bounds each guide topic itself (12 KiB) and writes the complete guide to `guide_path` |
-| `ACOS_MCP_SESSION_TTL_MS` | `600000` | idle session TTL in **milliseconds**; the FB5 fallback when `ACOS_SESSION_IDLE_TTL_S` is unset |
-| `ACOS_SESSION_IDLE_TTL_S` | `600` | FB5: idle TTL in **seconds** for the sessions this MCP server launched (any later call renews it). `0` disables. `acos_launch {idle_ttl_s}` overrides it per session |
-| `ACOS_MCP_SHUTDOWN_GRACE_MS` | `2000` | how long in-flight calls may finish after stdin closes |
-| `ACOS_MCP_QUIET` | unset | silence stderr logging |
-| `ACOS_ART_MEM_MAX` | `2G` | per-session guest cgroup memory ceiling (also the budget the host admission check accounts for) |
-| `ACOS_MEMORY_GUARD` | on | `off` disables the `HOST_MEMORY_LOW` admission check (the cgroup ceiling still applies) |
-| `ACOS_SESSION_DAEMON` | unset | `1` forwards session tools to a **running external** `acos serve` at `ACOS_SESSION_SOCKET`. Without it the server spawns its own private `acos serve --engine art` (real ART) on first use |
-| `ACOS_SESSION_SOCKET` | `<runtime dir>/session.sock` | socket of that external daemon |
-| `ACOS_MCP_ENGINE` | unset (`art`) | `legacy` keeps the frozen in-process Rust VM / RN-bridge backend (diagnostics only; no real Android). Never chosen implicitly |
+| `RAYDO_MCP_MAX_REQUEST_BYTES` | `4194304` | maximum size of one request frame |
+| `RAYDO_MCP_MAX_CONCURRENCY` | `4` | maximum concurrent backend calls |
+| `RAYDO_MCP_QUEUE_TIMEOUT_MS` | `5000` | how long a tool call waits for a slot |
+| `RAYDO_MCP_CALL_TIMEOUT_MS` | `120000` | default call budget when the request declares none |
+| `RAYDO_MCP_MAX_OUTPUT_BYTES` | `16777216` | maximum captured bytes per child stream |
+| `RAYDO_MCP_MAX_IMAGE_BYTES` | `524288` | maximum bytes of the image inlined as MCP image content (a preview that would exceed it is downscaled further, then dropped to a link) |
+| `RAYDO_MCP_PREVIEW_MAX_SIDE` | `1280` | long edge in pixels of an inlined image preview |
+| `RAYDO_MCP_MAX_TEXT` | `4000` | maximum bytes for one string in a tool reply. A longer string (an error message carrying a 200-frame java tail and a 400-line native tail) is head/tail-capped with a marker naming its original size and the artifact path, and an identical repeat is replaced by a back-reference, so the full text appears once. The **whole reply** is also capped at 20 KiB (`raydo_protocol::reply::MAX_REPLY_BYTES`, see §1c); a tree is compacted/paged, and the full evidence is named by a path. `0` disables both bounds (the raw CLI behaviour). `raydo_help` bounds each guide topic itself (12 KiB) and writes the complete guide to `guide_path` |
+| `RAYDO_MCP_SESSION_TTL_MS` | `600000` | idle session TTL in **milliseconds**; the FB5 fallback when `RAYDO_SESSION_IDLE_TTL_S` is unset |
+| `RAYDO_SESSION_IDLE_TTL_S` | `600` | FB5: idle TTL in **seconds** for the sessions this MCP server launched (any later call renews it). `0` disables. `raydo_launch {idle_ttl_s}` overrides it per session |
+| `RAYDO_MCP_SHUTDOWN_GRACE_MS` | `2000` | how long in-flight calls may finish after stdin closes |
+| `RAYDO_MCP_QUIET` | unset | silence stderr logging |
+| `RAYDO_ART_MEM_MAX` | `2G` | per-session guest cgroup memory ceiling (also the budget the host admission check accounts for) |
+| `RAYDO_MEMORY_GUARD` | on | `off` disables the `HOST_MEMORY_LOW` admission check (the cgroup ceiling still applies) |
+| `RAYDO_SESSION_DAEMON` | unset | `1` forwards session tools to a **running external** `raydo serve` at `RAYDO_SESSION_SOCKET`. Without it the server spawns its own private `raydo serve --engine art` (real ART) on first use |
+| `RAYDO_SESSION_SOCKET` | `<runtime dir>/session.sock` | socket of that external daemon |
+| `RAYDO_MCP_ENGINE` | unset (`art`) | `legacy` keeps the frozen in-process Rust VM / RN-bridge backend (diagnostics only; no real Android). Never chosen implicitly |
 
 ---
 
 ## 1b. Which engine do the tools run?
 
-**Real ART, by default.** The MCP session tools (`acos_launch`, `acos_observe`,
-`acos_observe_tree`, `acos_tap`, `acos_text`, `acos_key`, `acos_logs`,
-`acos_files`, `acos_status`, `acos_reset`, `acos_destroy`, and the network module's
-`acos_net` — same name and arguments as the session API's verb) do not run on the
+**Real ART, by default.** The MCP session tools (`raydo_launch`, `raydo_observe`,
+`raydo_observe_tree`, `raydo_tap`, `raydo_text`, `raydo_key`, `raydo_logs`,
+`raydo_files`, `raydo_status`, `raydo_reset`, `raydo_destroy`, and the network module's
+`raydo_net` — same name and arguments as the session API's verb) do not run on the
 frozen in-process
 Rust VM any more. On the first session tool call the server lazily spawns **its
-own private** `acos serve --engine art` daemon on a socket under
-`$XDG_RUNTIME_DIR/acos/mcp-<pid>-<rand>/session.sock` and forwards every session
+own private** `raydo serve --engine art` daemon on a socket under
+`$XDG_RUNTIME_DIR/raydo/mcp-<pid>-<rand>/session.sock` and forwards every session
 call to it, so the reply carries `engine: "art"`, `fidelity: "art-reference"`
-and the real launch ladder to `first_frame`; `acos_reset` honours its scope
+and the real launch ladder to `first_frame`; `raydo_reset` honours its scope
 (`task` restarts the guest and preserves app data with `data_cleared:false`;
 `app`/`data`/`all` clear it with `data_cleared:true`). MCP requires an explicit
 scope; the raw daemon treats an omitted scope as `all` (0.7 compatibility) but
@@ -191,15 +191,15 @@ automation must use `--scope all` / `scope:"all"`.
 That daemon is a child of the server: `PR_SET_PDEATHSIG(SIGTERM)` is set when it
 is spawned, and on MCP stdin EOF/exit the server destroys its sessions, sends
 `SIGTERM` (the daemon closes every ART guest), reaps the child and removes the
-socket directory. Nothing outlives `acos-mcp`. **The same teardown runs on
+socket directory. Nothing outlives `raydo-mcp`. **The same teardown runs on
 `SIGTERM`/`SIGINT`** (FB5): a client that is killed never closes stdin, and a
 supervisor stops the server with `SIGTERM` — both destroy exactly the sessions
-this server launched, and no foreign `acos serve` is signalled.
+this server launched, and no foreign `raydo serve` is signalled.
 
 ### The daemon must be the same build as the server (REL3D)
 
 A daemon speaking an older build's protocol is a wrong-answer risk (MODA11Y: an
-older `acos serve` answered a newer client `code 5 unsupported` for a service the
+older `raydo serve` answered a newer client `code 5 unsupported` for a service the
 new build implements), so the server never forwards to one:
 
 * every daemon reports its identity in `hello`/`ping` — crate version plus a
@@ -207,46 +207,46 @@ new build implements), so the server never forwards to one:
   binary, computed once at start) — and `DaemonClient` sends its own and
   compares **before any request**;
 * the private daemon is checked the same way right after it is spawned. It is
-  the `acos` binary (`ACOS_BIN`, the sibling of `acos-mcp`, or `PATH`), which
+  the `raydo` binary (`RAYDO_BIN`, the sibling of `raydo-mcp`, or `PATH`), which
   can be a different build than the server; the server then refuses it and the
   tool call fails with `DAEMON_VERSION_MISMATCH` naming both identities instead
   of answering from the other build;
-* with `ACOS_SESSION_DAEMON=1` an **external** daemon of another build is not
+* with `RAYDO_SESSION_DAEMON=1` an **external** daemon of another build is not
   attached: one stderr line carries the structured warning
   `{"code":"DAEMON_VERSION_MISMATCH","client":{…},"daemon":{…},"action":"private ART daemon (this server's own)"}`
   and the server uses its own private ART daemon instead.
 
 The warning/error carries `client` and `daemon` identities (`version`, `git_sha`,
 `build_id`, `exe`/`exe_hash`, `pid`, `auto_started`), so a report can name both
-builds. `acos doctor` prints the CLI's identity next to a running daemon's.
+builds. `raydo doctor` prints the CLI's identity next to a running daemon's.
 
 ### Session hygiene (FB5)
 
-Sessions cost memory (up to `ACOS_ART_MEM_MAX` each), so the server reclaims the
+Sessions cost memory (up to `RAYDO_ART_MEM_MAX` each), so the server reclaims the
 ones it owns:
 
-* **Idle TTL.** A session untouched for `ACOS_SESSION_IDLE_TTL_S` (default 600 s;
+* **Idle TTL.** A session untouched for `RAYDO_SESSION_IDLE_TTL_S` (default 600 s;
   `0` disables) is destroyed by the server — one stderr line, the guest is gone.
-  `acos_launch {"idle_ttl_s": N}` overrides it per session; every later MCP call
+  `raydo_launch {"idle_ttl_s": N}` overrides it per session; every later MCP call
   on the session renews the clock. The launch reply reports `idle_ttl_s` (and
   `label`), so the deadline is visible.
 * **An expired session says so.** The next call on it returns
   `SESSION_NOT_FOUND` with `details.reason: "idle_ttl_expired"`, the
   `idle_ttl_s` it missed, and a hint to relaunch — never a generic "unknown id".
-  `acos_launch` on that id starts a fresh session.
-* **`acos_status` lists this server's sessions** under `sessions[]`:
+  `raydo_launch` on that id starts a fresh session.
+* **`raydo_status` lists this server's sessions** under `sessions[]`:
   `session_id`, `label`, `package`, `activity`, `age_s`, `idle_s`,
   `idle_ttl_s`, `guest_pid`, `guest_rss_kb` (the guest's own `VmRSS`) and
-  `live`. Use `acos_launch {"label": "..."}` to give a parked session a name you
+  `live`. Use `raydo_launch {"label": "..."}` to give a parked session a name you
   can recognise.
 * **Per-rung `ms`.** The launch ladder reports `ms` on every rung (and
   `total_ms`/`ms_basis`), so "how long did each stage take" is answerable
   without a separate timing call.
 
 The in-process backend still exists but is **frozen and opt-in only**:
-`ACOS_MCP_ENGINE=legacy` selects it; it is for diagnostics and cannot run a real
-APK. `ACOS_SESSION_DAEMON=1` is unchanged: it connects to an **external**
-`acos serve` (any `--engine`) at `ACOS_SESSION_SOCKET` when one is listening. If
+`RAYDO_MCP_ENGINE=legacy` selects it; it is for diagnostics and cannot run a real
+APK. `RAYDO_SESSION_DAEMON=1` is unchanged: it connects to an **external**
+`raydo serve` (any `--engine`) at `RAYDO_SESSION_SOCKET` when one is listening. If
 that daemon is not listening the server falls back to its own private ART
 daemon.
 
@@ -259,7 +259,7 @@ listing the live ids, and with none it returns `SESSION_NOT_FOUND`
 
 ### The `engine` argument
 
-`acos_verify` advertises an `engine` argument, an enum of `art` (default, real
+`raydo_verify` advertises an `engine` argument, an enum of `art` (default, real
 ART) and `rust-vm` (the frozen Rust VM). Omitted means `art`; the reply's
 `fidelity` says which engine actually ran (`art-reference` or `native-runtime`),
 and `required_fidelity: "art-reference"` on a non-ART run is refused
@@ -273,7 +273,7 @@ parse and produce a scenario warning naming the current word.
 
 ### Provenance: every reply names its inputs
 
-`acos_verify` and `acos_launch` results carry a `provenance` block (also written
+`raydo_verify` and `raydo_launch` results carry a `provenance` block (also written
 into `verdict.json` and printed in the CLI's summary line):
 
 ```json
@@ -295,7 +295,7 @@ about.
 Every tool's `inputSchema` is a closed object (`additionalProperties: false`)
 and the server enforces the same rule: an argument the tool does not have is
 `INVALID_ARGUMENT`, naming the argument, the valid ones and a near-miss
-suggestion. A silently ignored argument (for example `acos_observe_tree
+suggestion. A silently ignored argument (for example `raydo_observe_tree
 {"screenshot": true}` on a build without it) reads as a success for work that
 never happened, so it is refused instead.
 
@@ -303,7 +303,7 @@ never happened, so it is refused instead.
 
 ## 1c. `changes`: what an action did
 
-`acos_tap`, `acos_text`, `acos_key` and `acos_swipe` return `result.changes`
+`raydo_tap`, `raydo_text`, `raydo_key` and `raydo_swipe` return `result.changes`
 **as a bounded summary by default** (`diff: false` omits it): true `counts`,
 `screen_replaced`, and at most 20 entries per list, so the ordinary step is one
 call instead of tap-then-observe. `diff: "full"` (or `diff: true`) returns the
@@ -363,15 +363,15 @@ Rules (they are part of the contract, not implementation detail):
   explicitly.
 * **`diff: false`** returns the reply with **no `changes` key**, byte for byte
   otherwise. A non-boolean/non-`"full"`/non-`"summary"` `diff` is
-  `INVALID_ARGUMENT`. The same reply is what a CLI `acos tap`/`acos key`/
-  `acos text` prints through the session daemon (`acos serve`), since both share
+  `INVALID_ARGUMENT`. The same reply is what a CLI `raydo tap`/`raydo key`/
+  `raydo text` prints through the session daemon (`raydo serve`), since both share
   one engine.
 
 ## 1d. `handled` and `target`: did the app consume it, and what was there
 
 `state_changed: false` used to be ambiguous: it could mean *"nothing tappable
 there / no handler consumed the press"* or *"the app handled it and nothing
-changed"*. Every `acos_tap`/`acos_key`/`acos_text`/`acos_swipe` reply now
+changed"*. Every `raydo_tap`/`raydo_key`/`raydo_text`/`raydo_swipe` reply now
 separates the two:
 
 ```json
@@ -437,12 +437,12 @@ separates the two:
   and `expect_change` — which is `"auto"` for a tap (its own state-change rule
   always runs) or the scenario's explicit `true`/`false`.
 
-## 1d-bis. `acos_swipe`: a real gesture, and `scroll_until`
+## 1d-bis. `raydo_swipe`: a real gesture, and `scroll_until`
 
-On the ART engine `acos_swipe` publishes a real interpolated `MotionEvent`
+On the ART engine `raydo_swipe` publishes a real interpolated `MotionEvent`
 stream on the live input channel: `DOWN`, one `MOVE` every display refresh
 interval (~16 ms) with real `eventTime` values, then `UP` — the same
-`IWindowSession` channel `acos_tap` uses. The app's `VelocityTracker` and
+`IWindowSession` channel `raydo_tap` uses. The app's `VelocityTracker` and
 `OverScroller` see a genuine finger, so `ListView`/`RecyclerView`/RN `FlatList`
 fling with their own physics instead of jumping.
 
@@ -474,38 +474,38 @@ fling with their own physics instead of jumping.
   `strict` (default) and `content` both settle and prove the found observation.
 * `fling`/`direction`/`distance`/`until`/`max_attempts` on the frozen Rust VM are
   refused (`until` explicitly: only ART has settled-observation proof).
-* `acos_swipe` accepts `settle` (`strict` default, `content`, `fast`),
-  `settle_timeout_ms` and `expect_change` like `acos_tap`; `acos_text` and
-  `acos_key` accept the same settle pair. A swipe that changes nothing reports
+* `raydo_swipe` accepts `settle` (`strict` default, `content`, `fast`),
+  `settle_timeout_ms` and `expect_change` like `raydo_tap`; `raydo_text` and
+  `raydo_key` accept the same settle pair. A swipe that changes nothing reports
   `state_changed: false`: strict compares pixel md5 + full tree signature,
   content compares only the content signature (animated bounds/pixels are not a
   change), fast uses the guest's tree-change verdict.
-* `acos_text` also accepts `clear: true` (select the focused field's whole text
+* `raydo_text` also accepts `clear: true` (select the focused field's whole text
   and delete it through the InputConnection before typing; `text` is optional
-  then) and `from_file` (UTF-8 under `ACOS_ALLOWED_ROOTS`). The from-file text
+  then) and `from_file` (UTF-8 under `RAYDO_ALLOWED_ROOTS`). The from-file text
   never appears in the reply, the logs or the artifacts: its target carries only
   `masked: true` and `chars`, and no `changes` block is returned.
-* `acos_tap` accepts `index` (the Nth match of the other selector fields) and
+* `raydo_tap` accepts `index` (the Nth match of the other selector fields) and
   `bounds` (`"[left,top][right,bottom]"`), the same two ways the CLI's
-  `acos session tap --index/--bounds` names one node among duplicates.
+  `raydo session tap --index/--bounds` names one node among duplicates.
 
 ## 1d-ter. `long_press`
 
-`acos_action {"action": {"kind": "long_press", "x": .., "y": .., "duration_ms": ..}}`
+`raydo_action {"action": {"kind": "long_press", "x": .., "y": .., "duration_ms": ..}}`
 (or a `selector`) publishes a real touch stream on the live input channel:
 `DOWN` at the target, a hold for `duration_ms` (default 600 ms), then `UP` at
 the same point. `OnLongClickListener`s and `GestureDetector.onLongPress` fire
 while the pointer is still down. The reply carries the same `accepted`,
 `state_changed`, `handled`, `acked`/`acks`, `target` and `changes` evidence as
-other inputs; scenario `long_press` steps and CLI `acos session long-press`
+other inputs; scenario `long_press` steps and CLI `raydo session long-press`
 reach the same path. Top-level `settle`, `settle_timeout_ms`, `diff`,
-`expect_change` and `session_id` are accepted on `acos_action` like the
+`expect_change` and `session_id` are accepted on `raydo_action` like the
 one-purpose input tools.
 
 ## 1e. Watching and interacting with a session (live view)
 
 Every live ART session publishes one small file
-(`$XDG_RUNTIME_DIR/acos/live/<session_id>-<daemon_pid>.json`: `device_name`,
+(`$XDG_RUNTIME_DIR/raydo/live/<session_id>-<daemon_pid>.json`: `device_name`,
 client, project dir, APK, package, activity, display, `watch_only`, and
 `stream_socket`) and streams its screen and an action/event feed to any local
 viewer that connects to that socket. With nobody watching, the session costs
@@ -513,13 +513,13 @@ what it cost before (one atomic load, zero encoding; ADR-0027). The wire
 protocol — subscribe line, framing, `H`/`F`/`E` messages, cost rules, registry
 fields, stale handling — is `docs/LIVE_VIEW.md`; `tools/view/stream_probe.py`
 is a stdlib reference consumer. The MCP session tools remain unchanged except
-`acos_launch` accepts an optional `device_name` displayed by `acos view`.
+`raydo_launch` accepts an optional `device_name` displayed by `raydo view`.
 
 To watch or drive a live session interactively, start the browser hub in a terminal:
 
 ```
-$ acos view
-acos view: http://127.0.0.1:54321/?t=<token>
+$ raydo view
+raydo view: http://127.0.0.1:54321/?t=<token>
 ```
 
 It binds `127.0.0.1` only, checks the `Host` header (`127.0.0.1:<port>`) and
@@ -535,76 +535,76 @@ upgrades the session's stream from `0.5` PNG @ `15` fps to `1.0` PNG @ `30` fps
 while interacting, and dispatches touch streams, wheel scrolls, keys, text, and
 rotations through the same `InputDispatch` as agent tools, tagged
 `source: "panel"` alongside `source: "agent"` in `/api/events`. Sessions owned by
-`acos verify` set `watch_only: true` and refuse input (`VERIFY_WATCH_ONLY`).
+`raydo verify` set `watch_only: true` and refuse input (`VERIFY_WATCH_ONLY`).
 When the last input socket or tab closes, the hub reverts/closes the upstream
-subscription so an unwatched session still costs nothing. `acos view --once
+subscription so an unwatched session still costs nothing. `raydo view --once
 --json` prints the session list and exits. Details: `docs/LIVE_VIEW.md` §8.
 
 ---
 
 ## 2. Tools
 
-The protocol defines 13 commands (`acos_<command>` in
-`acos_protocol::mcp_tools()`); the server adds two meta tools
-(`acos_capabilities`, `acos_help`) and the server-local tools (the in-process
-session tools plus `acos_doctor` and `acos_test`). The number *advertised* in `tools/list`
-depends on what the installed `acos` binary implements — see above; the table
+The protocol defines 13 commands (`raydo_<command>` in
+`raydo_protocol::mcp_tools()`); the server adds two meta tools
+(`raydo_capabilities`, `raydo_help`) and the server-local tools (the in-process
+session tools plus `raydo_doctor` and `raydo_test`). The number *advertised* in `tools/list`
+depends on what the installed `raydo` binary implements — see above; the table
 below is the full structural list.
 
 Whether a protocol command can run **today** is derived at runtime by probing
-`acos --help`, never hard-coded, so new commands appear as available as soon as
+`raydo --help`, never hard-coded, so new commands appear as available as soon as
 the CLI implements them. Each `tools/list` entry carries the live `available`
-and `fidelity` annotations: run `acos_capabilities` (or `tools/list`) for the
+and `fidelity` annotations: run `raydo_capabilities` (or `tools/list`) for the
 current set. The structural list below is generated from the descriptors, and
 the `docs_tool_table_matches_descriptors` test fails if the docs drift from the
 server.
 
-<!-- ACOS_TOOLS_BEGIN -->
+<!-- RAYDO_TOOLS_BEGIN -->
 | tool | kind | command | fidelity | required args |
 |---|---|---|---|---|
-| `acos_inspect` | protocol | `inspect` | `static-analysis` | `apk`, `base` |
-| `acos_run_dex` | protocol | `run-dex` | `native-runtime` | `base`, `path` |
-| `acos_run` | protocol | `run` | `native-runtime` | `apk` |
-| `acos_observe` | protocol | `observe` | `native-runtime` | - |
-| `acos_capture` | protocol | `capture` | `native-runtime` | `base` |
-| `acos_action` | protocol | `action` | `native-runtime` | `action` |
-| `acos_assert` | protocol | `assert` | `native-runtime` | `assertion`, `base` |
-| `acos_events` | protocol | `events` | `native-runtime` | `base` |
-| `acos_reset` | protocol | `reset` | `native-runtime` | `scope` |
-| `acos_profile` | protocol | `profile` | `native-runtime` | `base` |
-| `acos_destroy` | protocol | `destroy` | `native-runtime` | - |
-| `acos_verify` | protocol | `verify` | `native-runtime` | `artifacts`, `base`, `scenario` |
-| `acos_capability_report` | protocol | `capability-report` | `static-analysis` | `apk`, `base` |
-| `acos_capabilities` | server | - | `n/a` | - |
-| `acos_help` | server | - | `n/a` | - |
-| `acos_net` | server | - | `native-runtime` | - |
-| `acos_launch` | server | - | `native-runtime` | - |
-| `acos_observe_tree` | server | - | `native-runtime` | - |
-| `acos_tap` | server | - | `native-runtime` | - |
-| `acos_key` | server | - | `native-runtime` | - |
-| `acos_text` | server | - | `native-runtime` | - |
-| `acos_swipe` | server | - | `native-runtime` | - |
-| `acos_logs` | server | - | `native-runtime` | - |
-| `acos_files` | server | - | `native-runtime` | `op`, `path` |
-| `acos_status` | server | - | `native-runtime` | - |
-| `acos_doctor` | server | - | `n/a` | - |
-| `acos_test` | server | - | `native-runtime` | `test_apk` |
-| `acos_services` | server | - | `native-runtime` | `op` |
-| `acos_service_ctl` | server | - | `native-runtime` | `module`, `op` |
-| `acos_annotations` | server | - | `native-runtime` | - |
-| `acos_record` | server | - | `native-runtime` | - |
-<!-- ACOS_TOOLS_END -->
+| `raydo_inspect` | protocol | `inspect` | `static-analysis` | `apk`, `base` |
+| `raydo_run_dex` | protocol | `run-dex` | `native-runtime` | `base`, `path` |
+| `raydo_run` | protocol | `run` | `native-runtime` | `apk` |
+| `raydo_observe` | protocol | `observe` | `native-runtime` | - |
+| `raydo_capture` | protocol | `capture` | `native-runtime` | `base` |
+| `raydo_action` | protocol | `action` | `native-runtime` | `action` |
+| `raydo_assert` | protocol | `assert` | `native-runtime` | `assertion`, `base` |
+| `raydo_events` | protocol | `events` | `native-runtime` | `base` |
+| `raydo_reset` | protocol | `reset` | `native-runtime` | `scope` |
+| `raydo_profile` | protocol | `profile` | `native-runtime` | `base` |
+| `raydo_destroy` | protocol | `destroy` | `native-runtime` | - |
+| `raydo_verify` | protocol | `verify` | `native-runtime` | `artifacts`, `base`, `scenario` |
+| `raydo_capability_report` | protocol | `capability-report` | `static-analysis` | `apk`, `base` |
+| `raydo_capabilities` | server | - | `n/a` | - |
+| `raydo_help` | server | - | `n/a` | - |
+| `raydo_net` | server | - | `native-runtime` | - |
+| `raydo_launch` | server | - | `native-runtime` | - |
+| `raydo_observe_tree` | server | - | `native-runtime` | - |
+| `raydo_tap` | server | - | `native-runtime` | - |
+| `raydo_key` | server | - | `native-runtime` | - |
+| `raydo_text` | server | - | `native-runtime` | - |
+| `raydo_swipe` | server | - | `native-runtime` | - |
+| `raydo_logs` | server | - | `native-runtime` | - |
+| `raydo_files` | server | - | `native-runtime` | `op`, `path` |
+| `raydo_status` | server | - | `native-runtime` | - |
+| `raydo_doctor` | server | - | `n/a` | - |
+| `raydo_test` | server | - | `native-runtime` | `test_apk` |
+| `raydo_services` | server | - | `native-runtime` | `op` |
+| `raydo_service_ctl` | server | - | `native-runtime` | `module`, `op` |
+| `raydo_annotations` | server | - | `native-runtime` | - |
+| `raydo_record` | server | - | `native-runtime` | - |
+<!-- RAYDO_TOOLS_END -->
 
-Regenerate the block with `cargo run -p acos-mcp --example gen-tools-docs`.
+Regenerate the block with `cargo run -p raydo-mcp --example gen-tools-docs`.
 
-`acos_verify` also accepts `engine: "art"` (mapped to the CLI's `--engine`).
-`art` is the default in the tool, in the schema and in `acos verify` itself
-(one constant: `acos_protocol::commands::DEFAULT_VERIFY_ENGINE`), so the CLI and
+`raydo_verify` also accepts `engine: "art"` (mapped to the CLI's `--engine`).
+`art` is the default in the tool, in the schema and in `raydo verify` itself
+(one constant: `raydo_protocol::commands::DEFAULT_VERIFY_ENGINE`), so the CLI and
 the tool never disagree about which engine a run used. Pass `engine: "rust-vm"`
 only for the frozen VM.
 
-`acos_verify` accepts `animations: "on"|"off"` and `native: true` (REL3A), the
-same options `acos verify --animations/--native` have. Before that the tool
+`raydo_verify` accepts `animations: "on"|"off"` and `native: true` (REL3A), the
+same options `raydo verify --animations/--native` have. Before that the tool
 schema lacked both while the engine's own hints told agents to use
 `animations: off`, so a run that hit a settle timeout had to leave MCP for a
 shell. `animations: off` zeroes Android's three framework animation scales for
@@ -617,8 +617,8 @@ assertions (`assert_text`, `assert_visible`, `assert_not_visible`,
 `assert_state`) default to *auto* — strict, then the content-stable rule when
 strict never settles — and honour `timeout_ms`. A step whose settle timed out is
 never a pass: in a scenario it is `status: timeout` with error class
-`infra_timeout`; the live channel answers `acos_tap`/`acos_text`/`acos_key`/
-`acos_swipe` with `status: timeout`, `details.reason: "settle_timeout"`, the
+`infra_timeout`; the live channel answers `raydo_tap`/`raydo_text`/`raydo_key`/
+`raydo_swipe` with `status: timeout`, `details.reason: "settle_timeout"`, the
 delivered facts in `details.delivery` and `handled`/`state_changed`/
 `first_change_ms`/`acks` at the top level of `details`; the hint says the input
 landed and suggests re-observing or `settle: "content"`. The scenario `capture`
@@ -642,17 +642,17 @@ instead of calling tools:
 
 | uri | content |
 |---|---|
-| `acos://guide` | the complete agent guide (markdown) |
-| `acos://guide/workflow`, `/mcp`, `/cli`, `/scenarios`, `/errors`, `/limits` | one section |
-| `acos://errors` | the error-code playbook (alias of `/errors`) |
+| `raydo://guide` | the complete agent guide (markdown) |
+| `raydo://guide/workflow`, `/mcp`, `/cli`, `/scenarios`, `/errors`, `/limits` | one section |
+| `raydo://errors` | the error-code playbook (alias of `/errors`) |
 
 `resources/list` advertises all of them with `mimeType: text/markdown`,
-`resources/templates/list` advertises `acos://guide/{topic}`, and
+`resources/templates/list` advertises `raydo://guide/{topic}`, and
 `resources/read` returns `contents[0].text`. An unknown URI is JSON-RPC
 `-32602` (never an empty read).
 
 One prompt, `verify_android_flow`, takes `apk` and `goal` and returns the
-instruction for the whole verify loop (write the scenario, run `acos_verify`,
+instruction for the whole verify loop (write the scenario, run `raydo_verify`,
 branch on `error.code`, report what the evidence proves). `prompts/get` without
 its arguments is `-32602`.
 
@@ -661,36 +661,36 @@ alongside `capabilities.tools`; both are supported on `2025-03-26` and
 `2025-06-18`.
 
 The server-local tools are served in-process (they never shell out):
-`acos_launch` boots an APK into a session that persists across calls and returns
+`raydo_launch` boots an APK into a session that persists across calls and returns
 the stage ladder plus the **compact screen** by default (counts and visible texts;
 `{"theme": "light"|"dark"}` sets the launch-time Android UI theme before the first
-frame, changeable live with `acos_service_ctl {module: "ui", op: "set_theme"}`;
+frame, changeable live with `raydo_service_ctl {module: "ui", op: "set_theme"}`;
 `{"full": true}` returns the previous inline tree, and `tree_path` always names
 the full tree file); launching the same live session id with the same APK is
 idempotent (`reused_live_session:true`, `relaunch:false`) unless `replace:true`
-restarts the task (`relaunch:true`); `acos_status` reports `launched:false` +
+restarts the task (`relaunch:true`); `raydo_status` reports `launched:false` +
 `reason:"task_finished"` once the last activity is gone;
-`acos_observe_tree`/`acos_tap`/`acos_key`/`acos_text`/`acos_swipe`/`acos_logs`/`acos_status`
-drive it; `acos_record` records the live screen (`action: start|stop|status`,
-`format: frames|apng|mp4`, `max_fps`, `scale`, resource limits; see below); and `acos_doctor` runs the `acos doctor --json` host preflight (Android
+`raydo_observe_tree`/`raydo_tap`/`raydo_key`/`raydo_text`/`raydo_swipe`/`raydo_logs`/`raydo_status`
+drive it; `raydo_record` records the live screen (`action: start|stop|status`,
+`format: frames|apng|mp4`, `max_fps`, `scale`, resource limits; see below); and `raydo_doctor` runs the `raydo doctor --json` host preflight (Android
 SDK/build-tools, `android.jar`, JDK, workspace helper, debug keystore,
 boot-classpath cache, host memory) and returns each failing check's `fix`.
-`acos_test` runs `acos test --json` on an app APK and its androidTest APK and
+`raydo_test` runs `raydo test --json` on an app APK and its androidTest APK and
 returns one record per test, the counts, the outcome, and the raw
 `am instrument -w -r` text; a crash, a time limit, zero tests or a missing
 result is never `ok: true`. `-e log true` and `-e listTestsForOrchestrator true`
 only list the tests: each one has the status `listed`, and the reply is not a pass.
 
-`acos_logs` returns an **agent-relevant default view**: records at priority `W`
+`raydo_logs` returns an **agent-relevant default view**: records at priority `W`
 and above plus anything that names the app's own package, with `filter` naming
 the defaults that were applied. The guest buffer is untouched —
 `logs/logcat.txt` in a verify run is still the full log — and `"log_path"` in a
 live session reply names that complete file. `{"all": true}` (or
 `min_priority: "V"`) returns every record, subject to the 20 KiB reply cap.
 
-### Screen recording (`acos_record`)
+### Screen recording (`raydo_record`)
 
-`acos_record {"action": "start", "format": "frames"|"apng"|"mp4", "max_fps": 10,
+`raydo_record {"action": "start", "format": "frames"|"apng"|"mp4", "max_fps": 10,
 "scale": 0.5}` starts recording the live screen off the session's off-path
 live-view stream and returns a `recording_id`; `{"action": "stop"}` finalises
 and returns `frames`, `dropped`, `duration_ms`, actual `fps`,
@@ -713,15 +713,15 @@ limits `max_duration_ms`, `max_frames` and `max_bytes` stop automatically with
 their reason in `stop_reason`; their defaults are also hard maxima (120000 ms,
 3600 frames, 268435456 bytes) and values above them are `INVALID_ARGUMENT`.
 
-### App-data seeding: `acos_files`
+### App-data seeding: `raydo_files`
 
-`acos_files` is the emulator-free replacement for `adb run-as`: it reads and
+`raydo_files` is the emulator-free replacement for `adb run-as`: it reads and
 writes the held app's private data directory (`/data/data/<package>` in the
 sandbox). The private ops are `push`, `pull`, `ls`, `rm` and `read`; `path` is relative to
 that directory and must start with `files/`, `shared_prefs/`, `databases/`,
 `cache/` or `no_backup/`. `..`, absolute paths and symlinks anywhere along the
 path are refused (`UNSAFE_PATH`), and `host_path` is confined to
-`ACOS_ALLOWED_ROOTS`. Replies report `bytes` and `sha256` (push/pull/read) —
+`RAYDO_ALLOWED_ROOTS`. Replies report `bytes` and `sha256` (push/pull/read) —
 never file contents for push/pull. `read` may inline UTF-8 text only when the
 file is at most 16 KiB; otherwise it returns `content_omitted: "too_large"` (or
 `"not_utf8"`).
@@ -738,42 +738,42 @@ A push to `shared_prefs/` or `databases/` while the app is running returns
 `live_cache_warning`: the live `SharedPreferencesImpl` / SQLite connection and
 WAL will not observe the new bytes. Repeat with `restart_task: true` (push, then
 restart the task through the reset `task` path: fresh guest, app data
-preserved) or call `acos_reset {"scope": "task"}`. To seed before the guest
-ever starts, pass `acos_launch {"app_files": [{"path": "...", "host_path":
+preserved) or call `raydo_reset {"scope": "task"}`. To seed before the guest
+ever starts, pass `raydo_launch {"app_files": [{"path": "...", "host_path":
 "/abs/..."}]}`; a live session refuses `app_files` unless `replace: true`
 (seed, then restart the task). Scenarios use the same shape as
-`launch.app_files`. CLI: `acos session files push|pull|ls|rm|shared-put|shared-ls|shared-read|shared-rm`.
+`launch.app_files`. CLI: `raydo session files push|pull|ls|rm|shared-put|shared-ls|shared-read|shared-rm`.
 
 ### Service modules (ADR-0029)
 
-`acos_launch {"services": [{"id": "feedback.vibrator", "profile": "stub"}]}`
+`raydo_launch {"services": [{"id": "feedback.vibrator", "profile": "stub"}]}`
 attaches modules before the guest boots (`core` is always attached first at
 `real`). The launch reply lists only the **attached** `modules` (compact `id` and
 `profile`) plus `modules_off`, `modules_total` and a pointer to
-`acos_services`; `verbose: true` returns the full catalog — `id`, `profile`,
+`raydo_services`; `verbose: true` returns the full catalog — `id`, `profile`,
 `attach` (`hot`/`at-launch`), `state` and `fidelity` — for what was
 **actually attached**, not what was requested. Subsequent step replies
-(`acos_observe_tree`, `acos_tap`, `acos_text`, `acos_key`, `acos_swipe`,
-`acos_logs`, `acos_status`, `acos_reset`, `acos_service_ctl`, `acos_net`) omit
+(`raydo_observe_tree`, `raydo_tap`, `raydo_text`, `raydo_key`, `raydo_swipe`,
+`raydo_logs`, `raydo_status`, `raydo_reset`, `raydo_service_ctl`, `raydo_net`) omit
 the ~20 KB catalog and emit compact `modules_summary: {"attached": [{"id": ...,
-"profile": ...}], "total": N}` instead. `acos_services {"op": "list",
+"profile": ...}], "total": N}` instead. `raydo_services {"op": "list",
 "base": {"session_id": …}}` returns the full `modules[]` rows for a live
 session; `{"op": "attach"|"detach", "id": …}` changes the set and answers with
 the new one. Only `hot` modules can change live: an `at-launch` module (e.g.
 `core`) is refused with a structured error naming the launch call, never
-silently ignored. `acos_capabilities {"session_id": …}` includes
+silently ignored. `raydo_capabilities {"session_id": …}` includes
 `session.attached` and `session.modules` for that session (the catalog alone
 when no session is named).
 
 A module at `stub` or `scripted` is a documented stand-in, not a real
-implementation. Its fidelity is reported in the launch reply, `acos_services`
+implementation. Its fidelity is reported in the launch reply, `raydo_services`
 and every `verdict.json` that used it (plus a `notes` line saying the pass
 relied on it). A scenario step that declares `requires_services` is
 `unsupported` when the module is `off`, never a pass. The generated module
 catalog and the gap table are in `docs/AGENT_GUIDE.md` (`topic: "limits"`) and
-`acos_capabilities.modules`.
+`raydo_capabilities.modules`.
 
-The three **meta** tools (`acos_help`, `acos_capabilities`, `acos_doctor`)
+The three **meta** tools (`raydo_help`, `raydo_capabilities`, `raydo_doctor`)
 report `fidelity: "n/a"`: they say nothing about the app under test, so
 `static-analysis` would imply the reply came from the APK. `n/a` never satisfies
 a fidelity requirement and is never a pass.
@@ -810,31 +810,31 @@ tree-bearing reply is **not** a dump of the hierarchy:
   is absent; a complete empty compact tree is a valid canvas/icon-only screen;
 * the **full untruncated tree** is always written to the session's
   `tree/<frame_seq>.json` (even when `max_nodes` caps the inline reply), and the
-  reply names the absolute `tree_path` (each fresh `acos_launch` gets its own
+  reply names the absolute `tree_path` (each fresh `raydo_launch` gets its own
   unique `artifacts_dir`; verify runs keep `tree/<frame_seq>.json` in
   `--artifacts`). Read that file when you need the hierarchy, ids of non-text
   nodes, or bounds of an invisible node;
-* `acos_launch` defaults to the compact summary/visible texts; `{"full": true}`
+* `raydo_launch` defaults to the compact summary/visible texts; `{"full": true}`
   (or `{"full_tree": true}`) returns the old inline tree when it fits. The full
-  tree is still the file above. `acos_observe_tree`, `acos_observe` and
-  `acos_reset` take the same arguments;
-* the hard reply cap is **20 KiB** (`acos_protocol::reply::MAX_REPLY_BYTES`). If
+  tree is still the file above. `raydo_observe_tree`, `raydo_observe` and
+  `raydo_reset` take the same arguments;
+* the hard reply cap is **20 KiB** (`raydo_protocol::reply::MAX_REPLY_BYTES`). If
   even a requested full tree or a long log list does not fit, the reply keeps
-  the compact/paged view and the path, and `_meta.acos_mcp.reply_capped` says
+  the compact/paged view and the path, and `_meta.raydo_mcp.reply_capped` says
   how many bytes were removed. A reply never silently exceeds the cap.
 
-`acos_logs` uses the same principle: the default view is small (`W` + the app's
+`raydo_logs` uses the same principle: the default view is small (`W` + the app's
 package), while `log_path` names the complete `logs/logcat.txt` in the session
 artifacts. `{"all": true}` returns the whole in-memory view (subject to the
 20 KiB cap and `logs_truncated`), not a different file.
 
 ### Getting a screenshot through the observe verbs
 
-`acos_observe_tree` and `acos_observe` both take `screenshot`:
+`raydo_observe_tree` and `raydo_observe` both take `screenshot`:
 
 ```json
-{"name": "acos_observe_tree", "arguments": {"session_id": "mcp-1234", "screenshot": true}}
-{"name": "acos_observe_tree", "arguments": {"session_id": "mcp-1234", "screenshot": "/abs/out/home.png"}}
+{"name": "raydo_observe_tree", "arguments": {"session_id": "mcp-1234", "screenshot": true}}
+{"name": "raydo_observe_tree", "arguments": {"session_id": "mcp-1234", "screenshot": "/abs/out/home.png"}}
 ```
 
 * `true` (or `"true"`) writes `<session artifacts>/screenshots/<verb>-<frame_seq>.png`,
@@ -842,7 +842,7 @@ artifacts. `{"all": true}` returns the whole in-memory view (subject to the
   the same `frame_seq` (`false` / `"false"` disables capture); a
   **relative** path resolves against the session's artifacts directory (never the
   daemon's cwd) and an **absolute** path must stay inside that directory, an
-  allowed workspace root (`ACOS_ALLOWED_ROOTS`), or the OS temp directory. A path
+  allowed workspace root (`RAYDO_ALLOWED_ROOTS`), or the OS temp directory. A path
   string writes the PNG there and returns no inline image preview; one level of
   surrounding literal quotes is stripped (unbalanced quotes are refused). `..`
   components, a symlink that leaves the allowed roots and a destination that is
@@ -874,7 +874,7 @@ artifacts. `{"all": true}` returns the whole in-memory view (subject to the
 
 ### A launch that never mounts is `blocked`, not `pass`
 
-`acos_launch`,`acos_reset` (and `acos_verify`'s `launch`/`reset` step) report
+`raydo_launch`,`raydo_reset` (and `raydo_verify`'s `launch`/`reset` step) report
 `status: "blocked"` with `error.code = PLACEHOLDER_CONTENT` when the window and
 its decor exist but the app's own content never mounts. The label needs evidence
 beyond the tree: the frame is the bare window skeleton (<= 16 nodes, no app text)
@@ -892,20 +892,20 @@ guest log line that explains it (`UnsatisfiedLinkError`, `SoLoader`, `couldn't
 find`, `FATAL`, else the first `E` line).
 
 Never retry a placeholder launch with a longer timeout: the launch already spent
-its whole `ACOS_ART_FIRST_FRAME_MS` budget (default 10000 ms) and the frame never
+its whole `RAYDO_ART_FIRST_FRAME_MS` budget (default 10000 ms) and the frame never
 changed, so a bigger budget only reproduces the same answer more slowly. The
 budget is for the opposite case — a **slow React Native bundle**: a launch whose
 first paint lands after a second is waited for, and the wait is what makes the
 first frame the app's content instead of the skeleton. Read the log line, then
-`acos_inspect`.
+`raydo_inspect`.
 
 A placeholder label is never sticky: once a later frame carries content, the
-session answers from the current frame (a second `acos_launch`, a `reset` or a
+session answers from the current frame (a second `raydo_launch`, a `reset` or a
 screenshot are judged on what is on screen now).
 
-### `acos_inspect` cross-checks the native libraries
+### `raydo_inspect` cross-checks the native libraries
 
-`acos_inspect` stays static, but it now also answers "does the APK ship the
+`raydo_inspect` stays static, but it now also answers "does the APK ship the
 native libraries it asks for?": `result.native_lib_check` =
 
 ```json
@@ -929,11 +929,11 @@ generated from the request type, and annotations:
 
 ```json
 {
-  "name": "acos_inspect",
+  "name": "raydo_inspect",
   "description": "... [MCP: available=true fidelity=static-analysis command=inspect]",
   "inputSchema": { "...": "..." },
   "annotations": {
-    "title": "acos inspect",
+    "title": "raydo inspect",
     "readOnlyHint": true,
     "destructiveHint": false,
     "idempotentHint": true,
@@ -942,26 +942,26 @@ generated from the request type, and annotations:
     "fidelity": "static-analysis"
   },
   "_meta": {
-    "acos": {
+    "raydo": {
       "available": true,
       "fidelity": "static-analysis",
       "command": "inspect",
-      "tool": "acos_inspect",
+      "tool": "raydo_inspect",
       "reason": null
     }
   }
 }
 ```
 
-`acos_capabilities` re-probes the backend (`{"refresh": true}`) and reports the
-supported/unsupported set, the resolved binary and version. `acos_help {}`
+`raydo_capabilities` re-probes the backend (`{"refresh": true}`) and reports the
+supported/unsupported set, the resolved binary and version. `raydo_help {}`
 returns the **short skeleton** of [`docs/AGENT_GUIDE.md`](AGENT_GUIDE.md) (the
 three status rules, the loop in ten lines, and the topic list with one-line
 descriptions), embedded into the binary at build time (`include_str!`).
 `{"topic": "workflow"|"mcp"|"cli"|"scenarios"|"errors"|"limits"}` returns one
 **bounded** section; a section over 12 KiB is cut at a line boundary and names
 `guide_path` for the complete text. `{"topic": "all"}` writes the complete guide
-to `guide_path` instead of inlining it. The MCP resource `acos://guide` still
+to `guide_path` instead of inlining it. The MCP resource `raydo://guide` still
 returns the full markdown text.
 
 `{"topic": "mcp"}` is special: it is **generated from the tool descriptors on
@@ -977,7 +977,7 @@ guide never teaches a call that answers `unsupported`.
 
 ## 3. Calling conventions
 
-Each tool's `arguments` are exactly the ACOS request object. Identity fields are
+Each tool's `arguments` are exactly the Raydo request object. Identity fields are
 under `base`; only `base.request_id` is required.
 
 ```json
@@ -987,7 +987,7 @@ under `base`; only `base.request_id` is required.
 }
 ```
 
-The tool result contains the ACOS **envelope** as one text item. When the
+The tool result contains the Raydo **envelope** as one text item. When the
 negotiated revision is `2025-06-18`, the same envelope is also returned as
 `structuredContent`:
 
@@ -1008,8 +1008,8 @@ always carries an `error` with a stable `code`, an actionable `hint`,
 Evidence paths under the artifacts directory are returned as MCP
 `resource_link` items (2025-06-18) or text lines. A PNG image (a screenshot, a
 capture) is additionally inlined as an MCP `image` content item — but only as a
-**bounded preview**: at most `ACOS_MCP_PREVIEW_MAX_SIDE` px on the long edge
-(default 1280) and at most `ACOS_MCP_MAX_IMAGE_BYTES` bytes (default 512 KiB).
+**bounded preview**: at most `RAYDO_MCP_PREVIEW_MAX_SIDE` px on the long edge
+(default 1280) and at most `RAYDO_MCP_MAX_IMAGE_BYTES` bytes (default 512 KiB).
 A full 1080x2400 capture is downscaled to 576x1280 before it is inlined; the
 reply also carries a text line naming both sizes and the path of the **lossless**
 file (which is still linked), so an agent reads the exact pixels from disk when
@@ -1019,7 +1019,7 @@ evidence is linked, not inlined (no JPEG/WebP encoder is available offline).
 
 ### Artifacts and retention
 
-`acos_verify` writes one run directory per scenario under `ACOS_ARTIFACTS_DIR`
+`raydo_verify` writes one run directory per scenario under `RAYDO_ARTIFACTS_DIR`
 (§10 of `docs/AGENT_API.md`). Retention applies to MCP runs automatically:
 
 * a **passing** run keeps the verdict, `engine.json`, `retention.json`, the step
@@ -1037,7 +1037,7 @@ The server never prunes the collection itself. To bound old runs (a long agent
 session accumulates them), run the CLI against the same root:
 
 ```bash
-acos artifacts gc --dir "$ACOS_ARTIFACTS_DIR" --older-than 24h --keep-last 2 --dry-run
+raydo artifacts gc --dir "$RAYDO_ARTIFACTS_DIR" --older-than 24h --keep-last 2 --dry-run
 ```
 
 It never touches a non-pass run younger than `--older-than` nor the newest
@@ -1051,8 +1051,8 @@ prune.
 <-- {"jsonrpc":"2.0","id":1,"result":{
       "protocolVersion":"2025-03-26",
       "capabilities":{"tools":{"listChanged":false}},
-      "serverInfo":{"name":"acos-mcp","version":"0.1.0"},
-      "instructions":"ACOS exposes an agent-oriented Android verification API..."}}
+      "serverInfo":{"name":"raydo-mcp","version":"0.1.0"},
+      "instructions":"Raydo exposes an agent-oriented Android verification API..."}}
 
 --> {"jsonrpc":"2.0","method":"notifications/initialized"}
 
@@ -1060,22 +1060,22 @@ prune.
 <-- {"jsonrpc":"2.0","id":2,"result":{"tools":[ /* 23 tool descriptors */ ]}}
 
 --> {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
-      "name":"acos_inspect",
+      "name":"raydo_inspect",
       "arguments":{"base":{"request_id":"r1"},"apk":"fixtures/build/apps/hello-views.apk"}}}
 <-- {"jsonrpc":"2.0","id":3,"result":{
       "content":[{"type":"text","text":"{\"ok\":true,\"status\":\"pass\",\"fidelity\":\"static-analysis\",\"result\":{\"package\":\"dev.acos.fixtures.helloviews\",...}}"}],
       "isError":false}}
 
 --> {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{
-      "name":"acos_run_dex",
+      "name":"raydo_run_dex",
       "arguments":{"base":{"request_id":"r2"},"path":"fixtures/build/dexprogs/01_hello/classes.dex","main":"Main"}}}
 <-- {"jsonrpc":"2.0","id":4,"result":{
-      "content":[{"type":"text","text":"{\"ok\":true,\"status\":\"pass\",\"fidelity\":\"native-runtime\",\"result\":{\"exit_code\":0,\"stdout\":\"Hello, ACOS!\\n...\"}}"}],
+      "content":[{"type":"text","text":"{\"ok\":true,\"status\":\"pass\",\"fidelity\":\"native-runtime\",\"result\":{\"exit_code\":0,\"stdout\":\"Hello, Raydo!\\n...\"}}"}],
       "isError":false}}
 
---> {"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"acos_verify","arguments":{...}}}
+--> {"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"raydo_verify","arguments":{...}}}
 <-- {"jsonrpc":"2.0","id":5,"result":{
-      "content":[{"type":"text","text":"{\"ok\":false,\"status\":\"unsupported\",\"error\":{\"code\":\"UNSUPPORTED_BACKEND\",\"hint\":\"This ACOS build does not implement `verify`...\"}}"}],
+      "content":[{"type":"text","text":"{\"ok\":false,\"status\":\"unsupported\",\"error\":{\"code\":\"UNSUPPORTED_BACKEND\",\"hint\":\"This Raydo build does not implement `verify`...\"}}"}],
       "isError":true}}
 ```
 
@@ -1110,14 +1110,14 @@ snapshot is in [`results/mcp/tools.md`](../results/mcp/tools.md) and
   wait and memory budget map to `RESOURCE_LIMIT`. Exceeding
   `base.budget.memory_mib` when the backend reports peak RSS converts the result
   to `RESOURCE_LIMIT`.
-* **Concurrency.** At most `ACOS_MCP_MAX_CONCURRENCY` calls run at once;
-  additional calls queue up to `ACOS_MCP_QUEUE_TIMEOUT_MS`, then return a
+* **Concurrency.** At most `RAYDO_MCP_MAX_CONCURRENCY` calls run at once;
+  additional calls queue up to `RAYDO_MCP_QUEUE_TIMEOUT_MS`, then return a
   structured `RESOURCE_LIMIT`.
 * **Sessions.** A registry keyed by `session_id` with an idle TTL (FB5, see
   §1b) backs the session tools (`run`/`observe`/`action`/...). `inspect` and
   `run-dex` are one-shot.
 * **Shutdown.** Closing stdin makes the server wait
-  `ACOS_MCP_SHUTDOWN_GRACE_MS` for in-flight calls to finish, then cancels any
+  `RAYDO_MCP_SHUTDOWN_GRACE_MS` for in-flight calls to finish, then cancels any
   remainder and exits.
 
 ---
@@ -1128,22 +1128,22 @@ snapshot is in [`results/mcp/tools.md`](../results/mcp/tools.md) and
 * **Path allow-list.** Every path argument (`apk`, `path`, `scenario`,
   `artifacts`, ...) is resolved, `..` components are rejected, symlinks are
   resolved (a link that resolves outside the roots is rejected too), and the
-  result must live under `ACOS_ALLOWED_ROOTS` (default: cwd + artifacts dir;
+  result must live under `RAYDO_ALLOWED_ROOTS` (default: cwd + artifacts dir;
   `register-mcp.sh` sets it to `$HOME`). Violations return `UNSAFE_PATH`; see
   §1 for how to fix it.
 * **Argument limits.** String arguments are capped
-  (`ACOS_MCP_MAX_REQUEST_BYTES` bounds the whole frame), arrays/objects are
+  (`RAYDO_MCP_MAX_REQUEST_BYTES` bounds the whole frame), arrays/objects are
   bounded, nesting is bounded.
 * **Resource limits.** Wall-clock, output size, concurrency and memory budgets
   are enforced; timed-out or cancelled children are killed as a process group.
-* **Host memory admission.** Before starting an ART guest, ACOS compares
+* **Host memory admission.** Before starting an ART guest, Raydo compares
   `MemAvailable` (`/proc/meminfo`) with the session's memory budget
-  (`ACOS_ART_MEM_MAX`, default 2 GiB): if admitting it would leave the host
+  (`RAYDO_ART_MEM_MAX`, default 2 GiB): if admitting it would leave the host
   under 10% of `MemTotal`, the launch fails fast with `HOST_MEMORY_LOW`
   (retryable, `error.details` names the measured `MemAvailable`, `MemTotal` and
   the requested budget). There is **no queue and no session-count limit** —
   free memory and call again. Each session still runs in its own cgroup with the
-  `ACOS_ART_MEM_MAX` ceiling. `ACOS_MEMORY_GUARD=off` disables only the
+  `RAYDO_ART_MEM_MAX` ceiling. `RAYDO_MEMORY_GUARD=off` disables only the
   admission check.
 * **stdout discipline.** Only protocol frames are written to stdout; all logs
   and diagnostics go to stderr.
@@ -1154,37 +1154,37 @@ snapshot is in [`results/mcp/tools.md`](../results/mcp/tools.md) and
 
 ```bash
 # protocol + dispatcher + cancellation + concurrency (in-process over pipes)
-cargo test -p acos-mcp
+cargo test -p raydo-mcp
 
 # lint
-cargo clippy -p acos-mcp --all-targets -- -D warnings
+cargo clippy -p raydo-mcp --all-targets -- -D warnings
 
 # manual smoke test (bash + the server, no jq/python)
-cargo build -p acos-mcp
-cargo build --release -p acos-cli
-crates/acos-mcp/tests/smoke.sh
+cargo build -p raydo-mcp
+cargo build --release -p raydo-cli
+crates/raydo-mcp/tests/smoke.sh
 
 # printable transcript
-crates/acos-mcp/tests/transcript.sh
+crates/raydo-mcp/tests/transcript.sh
 
 # server overhead vs the bare CLI (p50/p95 over N inspect calls)
-crates/acos-mcp/tests/bench-overhead.sh 50
+crates/raydo-mcp/tests/bench-overhead.sh 50
 ```
 
 Test fixtures `tests/fixtures/sleep.sh` and `tests/fixtures/lockcheck.sh` are
-tiny `acos` doubles used to prove cancellation kills a long-running child and
+tiny `raydo` doubles used to prove cancellation kills a long-running child and
 that the concurrency gate serialises calls; they are not part of the product.
 
 ---
 
 ## 7. Current limitations
 
-* `acos-mcp` exposes what the `acos` binary implements today. Everything else is
+* `raydo-mcp` exposes what the `raydo` binary implements today. Everything else is
   honestly labelled `unsupported` — never a pass.
 * The capability probe parses the clap `--help` listing; if the CLI changes its
-  help layout, call the `acos_capabilities` tool with `refresh: true` after a
+  help layout, call the `raydo_capabilities` tool with `refresh: true` after a
   rebuild. A future CLI could expose a machine-readable `--commands` list.
 * MCP `resources` and `prompts` are advertised, but only for the agent guide
-  (`acos://guide…`, `verify_android_flow`); artifacts are still returned as
+  (`raydo://guide…`, `verify_android_flow`); artifacts are still returned as
   tool-result content, not as resources.
 * No HTTP/SSE transport (stdio only).

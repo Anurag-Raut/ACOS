@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Agent-loop benchmark driver: what an agent pays per decision through `acos serve`.
+"""Agent-loop benchmark driver: what an agent pays per decision through `raydo serve`.
 
 ADR/ADVISOR item 9. The daemon is driven over its real transport (newline JSON
-on a Unix socket, `acos_mcp::daemon` requests), with the fixed 10-request script
+on a Unix socket, `raydo_mcp::daemon` requests), with the fixed 10-request script
 the advisor specified:
 
     launch -> tree -> tap -> tree -> type -> key -> screenshot -> assert -> logs -> reset
@@ -26,7 +26,7 @@ Usage:
         --markdown W49.md [--loops 12] [--warmup 1] [--runs 2]
 
 The caller (tools/art-runtime/bench-agent-loop.sh) owns the host lock, starts
-`acos serve` and removes the scratch directory after this process exits.
+`raydo serve` and removes the scratch directory after this process exits.
 """
 
 from __future__ import annotations
@@ -49,16 +49,16 @@ import benchlib  # noqa: E402  (path inserted above)
 
 # The fixed script. `verb` is the benchmark column; `tool` is the daemon tool.
 SCRIPT = [
-    ("launch", "acos_launch"),
-    ("tree", "acos_observe_tree"),
-    ("tap", "acos_tap"),
-    ("tree", "acos_observe_tree"),
-    ("type", "acos_text"),
-    ("key", "acos_key"),
-    ("screenshot", "acos_observe"),
-    ("assert", "acos_observe_tree"),
-    ("logs", "acos_logs"),
-    ("reset", "acos_reset"),
+    ("launch", "raydo_launch"),
+    ("tree", "raydo_observe_tree"),
+    ("tap", "raydo_tap"),
+    ("tree", "raydo_observe_tree"),
+    ("type", "raydo_text"),
+    ("key", "raydo_key"),
+    ("screenshot", "raydo_observe"),
+    ("assert", "raydo_observe_tree"),
+    ("logs", "raydo_logs"),
+    ("reset", "raydo_reset"),
 ]
 # Verbs excluded from the 500 ms warm p95 gate (cold by nature).
 GATE_EXCLUDED = {"launch", "reset"}
@@ -80,7 +80,7 @@ def app_config(name: str) -> dict:
             "assert_id": "count",
             "assert_text": "1",
             "assert_mode": "exact",
-            "log_tag": "AcosCounter",
+            "log_tag": "RaydoCounter",
         },
         "form-validation": {
             "apk": "fixtures/build/apps/form-validation.apk",
@@ -91,7 +91,7 @@ def app_config(name: str) -> dict:
             "assert_id": "name",
             "assert_text": "Ada",
             "assert_mode": "contains",
-            "log_tag": "AcosForm",
+            "log_tag": "RaydoForm",
         },
     }
     cfg = dict(apps[name])
@@ -134,7 +134,7 @@ class Daemon:
         raw = json.loads(response)
         envelope = raw.get("envelope")
         if envelope is None:
-            # Transport-level error object (no ACOS envelope).
+            # Transport-level error object (no Raydo envelope).
             envelope = {
                 "ok": False,
                 "status": "error",
@@ -242,7 +242,7 @@ class Runner:
         if err is not None:
             record["error_code"] = err["code"]
             record["error"] = err
-        if tool == "acos_observe_tree" and isinstance(value, dict) and isinstance(
+        if tool == "raydo_observe_tree" and isinstance(value, dict) and isinstance(
                 value.get("tree"), dict):
             record["tree_bytes"] = len(
                 json.dumps(value["tree"], separators=(",", ":")).encode())
@@ -254,7 +254,7 @@ class Runner:
             record["events_evidence"] = [
                 e for e in events
                 if "BadParcelable" in e or "Exception" in e or "not fully consumed" in e][:3]
-        if tool == "acos_logs" and isinstance(value, dict):
+        if tool == "raydo_logs" and isinstance(value, dict):
             lines = [str(l.get("line", "")) for l in (value.get("logs") or [])
                      if isinstance(l, dict)]
             record["log_evidence"] = [
@@ -266,7 +266,7 @@ class Runner:
             timing = value.get("timing") or {}
             if isinstance(timing.get("input"), dict):
                 record["input_timing"] = timing["input"]
-        if tool == "acos_observe" and isinstance(value, dict):
+        if tool == "raydo_observe" and isinstance(value, dict):
             shot = value.get("screenshot") or {}
             if isinstance(shot, dict):
                 record["png_bytes"] = shot.get("bytes")
@@ -339,7 +339,7 @@ class Runner:
             "git": self.provenance.get("git_head"),
             "dirty_hash": self.provenance.get("git_status_porcelain_sha256"),
             "profile": "release",
-            "engine": "acos-native-session",
+            "engine": "raydo-native-session",
             "verdict_eligible": bool(self.provenance.get("verdict_eligible")),
             "scenario": cfg["scenario"],
             "requested_scenario": cfg["requested_scenario"],
@@ -422,26 +422,26 @@ def collect_controls(daemon: Daemon, cfg: dict, count: int = 5) -> dict:
         "stats": benchlib.stats(pings),
         "note": "transport floor; the request never reaches a guest",
     }
-    daemon.call("acos_launch", {"base": base, "apk": cfg["apk"]})
+    daemon.call("raydo_launch", {"base": base, "apk": cfg["apk"]})
     tree = []
     frame = []
     for _ in range(count):
-        r = daemon.call("acos_observe_tree", {"base": base, "max_nodes": 2000})
+        r = daemon.call("raydo_observe_tree", {"base": base, "max_nodes": 2000})
         tree.append(round(r["wall_ms"], 3))
-        r = daemon.call("acos_observe", {"base": base, "tree": False,
+        r = daemon.call("raydo_observe", {"base": base, "tree": False,
                                         "png": False})
         frame.append(round(r["wall_ms"], 3))
     out["tree_ms"] = benchlib.stats(tree)
     out["frame_ms"] = benchlib.stats(frame)
     out["frame_available"] = any(
         (r.get("envelope") or {}).get("ok") for r in
-        [daemon.call("acos_observe", {"base": base, "tree": False, "png": False})])
+        [daemon.call("raydo_observe", {"base": base, "tree": False, "png": False})])
     out["note"] = ("control phase after one launch; tree/frame calls here are "
                    "diagnostic and not part of the 10-request task count")
-    daemon.call("acos_reset", {"base": base})
+    daemon.call("raydo_reset", {"base": base})
     # Free the slot: the daemon enforces --max-sessions and a leaked control
     # session would make the next app's launch fail with RESOURCE_LIMIT.
-    daemon.call("acos_destroy", {"base": base})
+    daemon.call("raydo_destroy", {"base": base})
     return out
 
 
@@ -509,7 +509,7 @@ def aggregate(rows, cfg):
 
 
 def probe_daemon_engine(socket_path):
-    """Ask the daemon which engine `acos_launch` drives when none is named."""
+    """Ask the daemon which engine `raydo_launch` drives when none is named."""
     try:
         probe = Daemon(socket_path, timeout=10.0)
         try:
@@ -546,8 +546,8 @@ def main(argv=None):
     host = benchlib.read_meminfo()
     host.update(benchlib.read_loadavg())
     gate = benchlib.host_gate(REPO, check_lock=False)
-    binary = Path(os.environ.get("ACOS_BENCH_BINARY",
-                                str(REPO / ".cache/w49-target/release/acos")))
+    binary = Path(os.environ.get("RAYDO_BENCH_BINARY",
+                                str(REPO / ".cache/w49-target/release/raydo")))
     # W50: the engine label is read from the daemon, never assumed. The daemon
     # answers `result.default_engine` (art | rust-vm); a pre-W50 daemon has no
     # such field and is reported as `unknown`.
@@ -556,15 +556,15 @@ def main(argv=None):
     provenance = benchlib.provenance(
         REPO, [binary], profile="release", gate=gate,
         engine=serve_engine,
-        extra={"transport": "unix newline JSON (acos_mcp::daemon)",
+        extra={"transport": "unix newline JSON (raydo_mcp::daemon)",
                "serve_binary": str(binary),
                "serve_has_art_engine": serve_has_art,
                "serve_default_engine": serve_engine,
-               "note": ("acos serve drives the real-ART session engine by default "
-                        "(one acos-art guest per session); engine: rust-vm is the "
+               "note": ("raydo serve drives the real-ART session engine by default "
+                        "(one raydo-art guest per session); engine: rust-vm is the "
                         "frozen Rust VM and is labelled in every reply")
                        if serve_has_art else
-                       ("acos serve reports default_engine=%s; the launch path is "
+                       ("raydo serve reports default_engine=%s; the launch path is "
                         "not the real-ART session engine" % serve_engine)})
     if not provenance.get("verdict_eligible"):
         msg = ("provenance is not verdict eligible: %s"
@@ -575,7 +575,7 @@ def main(argv=None):
                   file=sys.stderr)
             return 2
 
-    daemon = Daemon(args.socket, timeout=float(os.environ.get("ACOS_BENCH_TIMEOUT", "180")))
+    daemon = Daemon(args.socket, timeout=float(os.environ.get("RAYDO_BENCH_TIMEOUT", "180")))
     try:
         daemon.call("ping", {})
         runner = Runner(args, daemon, provenance, host)
@@ -606,7 +606,7 @@ def main(argv=None):
             }
             # The task session is kept across iterations (that is the point of
             # a daemon); free it before the next app so max_sessions is not hit.
-            daemon.call("acos_destroy", {"base": {
+            daemon.call("raydo_destroy", {"base": {
                 "request_id": "w49-destroy-%s" % name,
                 "session_id": "s_w49_%s" % name}})
         runner.controls = controls
@@ -681,12 +681,12 @@ def main(argv=None):
             "gate": "runtime:task_reaches_verdict",
             "verbs": ["launch"],
             "evidence": {
-                "serve_engine": "acos-native-session (SessionBackend/AgentSession)",
+                "serve_engine": "raydo-native-session (SessionBackend/AgentSession)",
                 "art_engine_in_serve": False,
-                "how_seen": "crates/acos-cli/src/serve.rs dispatch has no engine "
-                            "argument; acos_launch ignores unknown args; "
-                            "crates/acos-cli/src/engine/art.rs is only reachable "
-                            "through `acos verify --engine art`",
+                "how_seen": "crates/raydo-cli/src/serve.rs dispatch has no engine "
+                            "argument; raydo_launch ignores unknown args; "
+                            "crates/raydo-cli/src/engine/art.rs is only reachable "
+                            "through `raydo verify --engine art`",
             },
             "biggest_cost": ("this benchmark cannot measure real-ART agent-loop cost "
                              "at all: 0 ART requests were possible through serve"),
@@ -741,9 +741,9 @@ def main(argv=None):
         "gate": "task:round_trips<=12",
         "verbs": ["assert"],
         "evidence": {"serve_session_tools": [
-            "acos_launch", "acos_observe_tree", "acos_tap", "acos_key",
-            "acos_text", "acos_swipe", "acos_logs", "acos_status", "acos_reset",
-            "acos_destroy", "acos_doctor"]},
+            "raydo_launch", "raydo_observe_tree", "raydo_tap", "raydo_key",
+            "raydo_text", "raydo_swipe", "raydo_logs", "raydo_status", "raydo_reset",
+            "raydo_destroy", "raydo_doctor"]},
         "biggest_cost": ("assertion needs an extra observe_tree round-trip "
                          "client-side; serve has no assert/capture verb"),
     })
@@ -752,7 +752,7 @@ def main(argv=None):
         "kind": "missing-verb",
         "gate": "screenshot",
         "verbs": ["screenshot"],
-        "evidence": {"screenshot_via": "acos_observe {png:true, screenshot:path}",
+        "evidence": {"screenshot_via": "raydo_observe {png:true, screenshot:path}",
                      "dedicated_tool": None},
         "biggest_cost": ("the PNG is written host-side by observe; encode vs guest "
                          "capture cannot be separated without a frame"),
@@ -866,7 +866,7 @@ def render_table(doc):
 def render_markdown(doc):
     loop = doc["agent_loop"]
     prov = doc["provenance"]
-    lines = ["# Agent-loop benchmark (acos serve, engine %s)" % doc.get("engine"), ""]
+    lines = ["# Agent-loop benchmark (raydo serve, engine %s)" % doc.get("engine"), ""]
     lines.append("Run: %s  UTC %s  profile %s  engine %s"
                  % (doc["run_id"], doc["utc"], doc["profile"], doc["engine"]))
     lines.append("Git %s (dirty hash %s), binary %s sha256 %s"

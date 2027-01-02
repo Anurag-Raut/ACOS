@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 #
 # bench-session.sh -- W12: the ACTUAL per-session cost of one real interactive
-# `acos verify --engine art` session (Option A: stock ViewRootImpl/BLAST/HWUI
-# above the ACOS C1 + window session), measured at N=1/N=10 (N=20 optional).
+# `raydo verify --engine art` session (Option A: stock ViewRootImpl/BLAST/HWUI
+# above the Raydo C1 + window session), measured at N=1/N=10 (N=20 optional).
 #
 #   tools/art-runtime/bench-session.sh [--n "1 10"] [--modes "full launch render"]
 #                                      [--reps 1] [--sample-ms 100] [--out DIR]
@@ -12,7 +12,7 @@
 #                                      [--allow-debug] [--analyze DIR]
 #
 # Build profile (W29): RELEASE ONLY for verdicts. The binaries are read from
-#   ${CARGO_TARGET_DIR:-target}/<profile>/{acos,acos-art}  (override: --target-dir,
+#   ${CARGO_TARGET_DIR:-target}/<profile>/{raydo,raydo-art}  (override: --target-dir,
 #   --profile). A debug run is refused unless --allow-debug is passed; an allowed
 #   debug run is written with provenance.verdict_eligible=false and the reason
 #   "debug build: NOT_VERDICT_ELIGIBLE", so its numbers can never be cited as
@@ -22,18 +22,18 @@
 #   (tools/bench/benchlib.py; BENCHMARKS.md section 11).
 #
 # Modes
-#   full      N concurrent `acos verify --engine art --scenario
+#   full      N concurrent `raydo verify --engine art --scenario
 #             scenarios/v2-art-counter.yaml` runs: launch -> live tree -> tap
 #             Increment (0->1) -> capture -> tap Reset -> tap Increment -> 1 ->
 #             teardown. This is the product path (Option A window/surface stack:
 #             stock ViewRootImpl + Choreographer + BLAST + HWUI on the Rust C1 +
 #             IWindowSession).
-#   launch    N concurrent `acos-art launch --until activity-resumed` (one-shot,
-#             ACOSLAUNCH_HOLD_MS=2500): the SAME window/surface stack as `full`
+#   launch    N concurrent `raydo-art launch --until activity-resumed` (one-shot,
+#             RAYDOLAUNCH_HOLD_MS=2500): the SAME window/surface stack as `full`
 #             (C1 + IWindowSession + BLAST) but no interactive extras (no live
 #             probe loop, no InputHost taps, no C1 captures/PNGs). One-shot, so
 #             its cost is a PEAK over the run.
-#   render    N concurrent `acos-art render-app` (one-shot): real Activity on real
+#   render    N concurrent `raydo-art render-app` (one-shot): real Activity on real
 #             ART with stock libhwui/Skia, but the NON-windowed path -- a zeroed
 #             ViewRootImpl stand-in, a software Bitmap, NO BLAST/BufferQueue/C1/
 #             window session. One-shot, PEAK.
@@ -41,19 +41,19 @@
 #     full - launch  = the interactive extras (live probe, InputHost, captures)
 #     launch - render = Option A's window/surface stack + the real traversal
 #                        (real ViewRootImpl/BLAST path instead of the stand-in)
-#   `acos-art session` (the older headless line-JSON session) was tried as the
+#   `raydo-art session` (the older headless line-JSON session) was tried as the
 #   non-windowed comparator and exits rc=1 after activity-resumed at HEAD
 #   1d1b38b, before answering one command -- recorded as a finding, not worked
 #   around here (crates/ is read-only for this task).
 #
 # Sampling (python3 -I driver, one process, the whole cohort in one guard):
 #   per session, every --sample-ms, over the process tree of that session's
-#   `acos verify` / `acos-art session` process:
+#   `raydo verify` / `raydo-art session` process:
 #     PSS / Pss_Anon / Pss_File / Pss_Shmem / Private_Dirty / Private_Clean /
 #     Shared_Clean+Dirty / Rss from /proc/<pid>/smaps_rollup, split by role
-#     (guest dalvikvm64, launcher acos-art incl. ServiceHost+C1+window session,
-#     bwrap, systemd-run scope shell, the `acos` CLI itself), threads, open fds,
-#     live `acos-gralloc` memfds and their mapped bytes (C1-held buffers),
+#     (guest dalvikvm64, launcher raydo-art incl. ServiceHost+C1+window session,
+#     bwrap, systemd-run scope shell, the `raydo` CLI itself), threads, open fds,
+#     live `raydo-gralloc` memfds and their mapped bytes (C1-held buffers),
 #     CPU time (utime+stime, summed over every pid the session ever had).
 #   per session cgroup (the guest's own systemd scope): memory.current (peak of
 #   the samples), memory.peak (kernel), memory.max, memory.stat anon/file/shmem,
@@ -106,7 +106,7 @@ KEEP_FRAMES=0
 NO_BUILD=0
 ANALYZE=""
 GUARD_MEM=""
-PROFILE="${ACOS_BENCH_PROFILE:-release}"
+PROFILE="${RAYDO_BENCH_PROFILE:-release}"
 TARGET_DIR="${CARGO_TARGET_DIR:-target}"
 ALLOW_DEBUG=0
 while [ $# -gt 0 ]; do
@@ -156,8 +156,8 @@ fi
 
 APK="fixtures/build/apps/counter.apk"
 SCENARIO="scenarios/v2-art-counter.yaml"
-ACOS="$BIN_ROOT/$PROFILE/acos"
-ACOS_ART="$BIN_ROOT/$PROFILE/acos-art"
+Raydo="$BIN_ROOT/$PROFILE/raydo"
+RAYDO_ART="$BIN_ROOT/$PROFILE/raydo-art"
 
 # Host gate (loadavg1 <= 4.0, MemAvailable >= 30 GiB). The ART lock is taken by
 # run-exclusive.sh at the end of this script, so the probe here skips the lock.
@@ -182,7 +182,7 @@ if [ ! -f "$APK" ]; then echo "bench-session: $APK missing (run tools/build/buil
 if [ ! -f "$SCENARIO" ]; then echo "bench-session: $SCENARIO missing" >&2; exit 2; fi
 
 # ---- build (guarded); --no-build reuses existing binaries of this profile ----
-BUILD_ARGS=(-p acos-cli -p acos-art)
+BUILD_ARGS=(-p raydo-cli -p raydo-art)
 [ "$PROFILE" = release ] && BUILD_ARGS=(--release "${BUILD_ARGS[@]}")
 if [ "$NO_BUILD" -eq 0 ]; then
     if ! CARGO_TARGET_DIR="$TARGET_DIR" "$ROOT/tools/guard/guarded.sh" --mem 12G --time 900 -- \
@@ -191,7 +191,7 @@ if [ "$NO_BUILD" -eq 0 ]; then
         exit 3
     fi
 fi
-for b in "$ACOS" "$ACOS_ART"; do
+for b in "$Raydo" "$RAYDO_ART"; do
     [ -x "$b" ] || { echo "bench-session: $b not built" >&2; exit 3; }
 done
 
@@ -244,10 +244,10 @@ if _ARGV and _ARGV[0] == "--analyze":
     NS_ARG = MODES_ARG = ""
     REPS_ARG, SAMPLE_MS_ARG, MIN_AVAIL_ARG, MAX_USED_ARG = "1", "100", "9", "75"
     KEEP_FRAMES_ARG = "0"
-    PROFILE_ARG, ACOS_ARG, ACOS_ART_ARG = "unknown", "", ""
+    PROFILE_ARG, RAYDO_ARG, RAYDO_ART_ARG = "unknown", "", ""
 else:
     (ROOT, OUT, NS_ARG, MODES_ARG, REPS_ARG, SAMPLE_MS_ARG, MIN_AVAIL_ARG,
-     MAX_USED_ARG, KEEP_FRAMES_ARG, PROFILE_ARG, ACOS_ARG, ACOS_ART_ARG) = _ARGV[:12]
+     MAX_USED_ARG, KEEP_FRAMES_ARG, PROFILE_ARG, RAYDO_ARG, RAYDO_ART_ARG) = _ARGV[:12]
 NS = [int(x) for x in NS_ARG.split()]
 MODES = MODES_ARG.split()
 REPS = int(REPS_ARG)
@@ -271,18 +271,18 @@ if os.path.isdir(os.path.join(_lib_root, "tools", "bench")):
         raise
 APK = os.path.join(ROOT, "fixtures/build/apps/counter.apk")
 SCENARIO = os.path.join(ROOT, "scenarios/v2-art-counter.yaml")
-ACOS = ACOS_ARG or os.path.join(ROOT, "target/release/acos")
-ACOS_ART = ACOS_ART_ARG or os.path.join(ROOT, "target/release/acos-art")
+Raydo = RAYDO_ARG or os.path.join(ROOT, "target/release/raydo")
+RAYDO_ART = RAYDO_ART_ARG or os.path.join(ROOT, "target/release/raydo-art")
 COUNT_SUFFIX = ":id/count"
 
 ROLES = {  # comm -> component label (first match wins)
     "dalvikvm64": "guest",
-    "acos-art": "launcher",
+    "raydo-art": "launcher",
     "bwrap": "bwrap",
     "systemd-run": "scope",
     "bash": "scope",
     "sh": "scope",
-    "acos": "cli",
+    "raydo": "cli",
 }
 
 
@@ -376,7 +376,7 @@ def proc_stat(pid):
 
 
 def fd_info(pid):
-    """fds, live acos-gralloc memfds, mapped gralloc bytes (deduped by inode)."""
+    """fds, live raydo-gralloc memfds, mapped gralloc bytes (deduped by inode)."""
     fds = gralloc_fds = 0
     try:
         fds = len(os.listdir("/proc/%d/fd" % pid))
@@ -389,12 +389,12 @@ def fd_info(pid):
                 target = os.readlink("/proc/%d/fd/%s" % (pid, entry))
             except OSError:
                 continue
-            if "acos-gralloc" in target:
+            if "raydo-gralloc" in target:
                 gralloc_fds += 1
     except OSError:
         pass
     for line in read_text("/proc/%d/maps" % pid).splitlines():
-        if "acos-gralloc" not in line:
+        if "raydo-gralloc" not in line:
             continue
         f = line.split()
         if len(f) < 6:
@@ -640,7 +640,7 @@ def find_center(nodes, text):
 
 
 class FullSession:
-    """One `acos verify --engine art` (Option A product path)."""
+    """One `raydo verify --engine art` (Option A product path)."""
 
     mode = "full"
 
@@ -658,12 +658,12 @@ class FullSession:
     def start(self):
         os.makedirs(self.adir, exist_ok=True)
         env = dict(os.environ,
-                   ACOSART_HW_VERBOSE="1",
-                   ACOSLAUNCH_GUEST_STDERR_FILE=self.guest_log)
+                   RAYDOART_HW_VERBOSE="1",
+                   RAYDOLAUNCH_GUEST_STDERR_FILE=self.guest_log)
         self.t0 = now()
         self.fh = open(self.out, "w")
         self.proc = subprocess.Popen(
-            [ACOS, "verify", "--scenario", SCENARIO, "--apk", APK, "--engine", "art",
+            [Raydo, "verify", "--scenario", SCENARIO, "--apk", APK, "--engine", "art",
              "--artifacts", os.path.join(self.adir, "artifacts"), "--json"],
             cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=self.fh,
             stderr=open(self.err, "w"), start_new_session=True)
@@ -725,7 +725,7 @@ class FullSession:
 
 
 class OneShotSession:
-    """One `acos-art launch` (window stack) or `acos-art render-app` (no window
+    """One `raydo-art launch` (window stack) or `raydo-art render-app` (no window
     stack) run. One-shot: its per-session cost is a peak over the run."""
 
     def __init__(self, mode, label, adir):
@@ -739,14 +739,14 @@ class OneShotSession:
     def start(self):
         os.makedirs(self.adir, exist_ok=True)
         out = os.path.join(self.adir, "stdout.json")
-        env = dict(os.environ, ACOSART_HW_VERBOSE="1")
+        env = dict(os.environ, RAYDOART_HW_VERBOSE="1")
         self.guest_log = os.path.join(self.adir, "guest-stderr.log")
-        env["ACOSLAUNCH_GUEST_STDERR_FILE"] = self.guest_log
+        env["RAYDOLAUNCH_GUEST_STDERR_FILE"] = self.guest_log
         if self.mode == "launch":
-            env["ACOSLAUNCH_HOLD_MS"] = "2500"
-            argv = [ACOS_ART, "launch", "--apk", APK, "--until", "activity-resumed"]
+            env["RAYDOLAUNCH_HOLD_MS"] = "2500"
+            argv = [RAYDO_ART, "launch", "--apk", APK, "--until", "activity-resumed"]
         else:
-            argv = [ACOS_ART, "render-app", "--apk", APK, "--json",
+            argv = [RAYDO_ART, "render-app", "--apk", APK, "--json",
                     "--out", os.path.join(self.adir, "out")]
         self.t0 = now()
         self.fh = open(out, "w")
@@ -988,12 +988,12 @@ def pool_setting():
     """The BLAST pool depth this commit uses (W10 workaround) + env override."""
     const = None
     try:
-        with open(os.path.join(ROOT, "crates/acos-services/src/compositor_client.rs")) as f:
+        with open(os.path.join(ROOT, "crates/raydo-services/src/compositor_client.rs")) as f:
             m = re.search(r"DEFAULT_MAX_ACQUIRED_BUFFERS\s*:\s*u32\s*=\s*(\d+)", f.read())
             const = int(m.group(1)) if m else None
     except OSError:
         pass
-    env = os.environ.get("ACOS_MAX_ACQUIRED_BUFFERS")
+    env = os.environ.get("RAYDO_MAX_ACQUIRED_BUFFERS")
     return {"source_constant": const,
             "env_override": env,
             "effective_max_acquired": int(env) if env and env.isdigit() else const,
@@ -1017,14 +1017,14 @@ def provenance():
     if benchlib is not None:
         gate = benchlib.host_gate(ROOT, check_lock=False)
         lib = {
-            "schema": "acos-bench-provenance/1",
+            "schema": "raydo-bench-provenance/1",
             "profile": PROFILE,
             "verdict_eligible": VERDICT_ELIGIBLE,
             "not_verdict_eligible_reason": (None if VERDICT_ELIGIBLE else
                                             "%s build: NOT_VERDICT_ELIGIBLE "
                                             "(verdicts require a release build)" % PROFILE),
-            "binaries": [benchlib.binary_provenance(ACOS, PROFILE),
-                         benchlib.binary_provenance(ACOS_ART, PROFILE)],
+            "binaries": [benchlib.binary_provenance(Raydo, PROFILE),
+                         benchlib.binary_provenance(RAYDO_ART, PROFILE)],
             "git": {
                 "head": git("rev-parse", "HEAD"),
                 "head_subject": git("log", "-1", "--format=%s"),
@@ -1046,19 +1046,19 @@ def provenance():
         "verdict_eligible": VERDICT_ELIGIBLE,
         "not_verdict_eligible_reason": (None if VERDICT_ELIGIBLE else
                                         "%s build: NOT_VERDICT_ELIGIBLE" % PROFILE),
-        "acos_binary": os.path.relpath(ACOS, ROOT) if ACOS else None,
-        "acos_sha256": (benchlib.sha256_file(ACOS) if benchlib is not None else sha256_16(ACOS)),
-        "acos_sha256_16": sha256_16(ACOS),
-        "acos_art_binary": os.path.relpath(ACOS_ART, ROOT) if ACOS_ART else None,
-        "acos_art_sha256": (benchlib.sha256_file(ACOS_ART) if benchlib is not None else sha256_16(ACOS_ART)),
-        "acos_art_sha256_16": sha256_16(ACOS_ART),
+        "raydo_binary": os.path.relpath(Raydo, ROOT) if Raydo else None,
+        "raydo_sha256": (benchlib.sha256_file(Raydo) if benchlib is not None else sha256_16(Raydo)),
+        "raydo_sha256_16": sha256_16(Raydo),
+        "raydo_art_binary": os.path.relpath(RAYDO_ART, ROOT) if RAYDO_ART else None,
+        "raydo_art_sha256": (benchlib.sha256_file(RAYDO_ART) if benchlib is not None else sha256_16(RAYDO_ART)),
+        "raydo_art_sha256_16": sha256_16(RAYDO_ART),
         "apk": "fixtures/build/apps/counter.apk",
         "apk_sha256_16": sha256_16(APK),
         "scenario": "scenarios/v2-art-counter.yaml",
         "scenario_sha256_16": sha256_16(SCENARIO),
         "pool": pool_setting(),
         "fidelity": {"full": "real-ART interactive (stock ViewRootImpl/Choreographer/BLAST/HWUI on the "
-                             "ACOS C1 + IWindowSession); ART reference, not a device/emulator run",
+                             "Raydo C1 + IWindowSession); ART reference, not a device/emulator run",
                      "render": "real-ART framework Activity WITHOUT the window stack (zeroed "
                                "ViewRootImpl stand-in, software Bitmap via libhwui, no BLAST/C1) -- "
                                "a memory comparator only, never verification evidence"},
@@ -1086,7 +1086,7 @@ def memory_columns(cohort):
       * cgroup GiB-min integral (per job window, trapezoid over memory.current)
       * PSS per session (secondary, share-aware)
       * cgroup memory.stat anon+shmem -- THE legacy-comparable type -- only at
-        a 60 s settle after first frame. bench-session's `acos verify` sessions
+        a 60 s settle after first frame. bench-session's `raydo verify` sessions
         exit before 60 s, so that column is reported as NOT_MEASURED here and
         the legacy comparison renders NOT_COMPARABLE (never a win).
     """
@@ -1112,11 +1112,11 @@ def memory_columns(cohort):
                 "GiB-min and PSS are separate columns and are never added to anon+shmem.",
     }
     if benchlib is not None:
-        acos_row = {"value_mib": cols["anon_shmem_settled_mib_per_session"],
+        raydo_row = {"value_mib": cols["anon_shmem_settled_mib_per_session"],
                     "metric_type": "CGROUP_ANON_SHMEM", "state": "cold-process",
                     "settle_s": None, "n": len(sessions)}
         cols["legacy_comparison"] = benchlib.compare_memory(
-            acos_row, benchlib.legacy_memory_reference())
+            raydo_row, benchlib.legacy_memory_reference())
     return cols
 
 
@@ -1131,7 +1131,7 @@ def derive(run):
                      + v["roles"]["bwrap"]["pss_mib"] for v in s.values()]
         taps = [t for v in s.values() for t in ((v["reply"] or {}).get("tap_ms") or [])]
         # Only the interactive path reports a launch-to-first-frame step; the one-shot
-        # modes swallow the ACOSLAUNCH_HOLD_MS hold in their own guest wall time.
+        # modes swallow the RAYDOLAUNCH_HOLD_MS hold in their own guest wall time.
         launch_ms = [(v["reply"] or {}).get("launch_step_ms") for v in s.values()]
         walls = [v["process_wall_s"] for v in s.values()]
         c["derived"] = {
@@ -1220,8 +1220,8 @@ def derive(run):
                 "gralloc_alloc_mib_launch": launch["derived"]["per_session_guest_cgroup_peak_mib_median"],
                 "launch_cgroup_peak_mib": launch["derived"]["per_session_guest_cgroup_peak_mib_median"],
                 "render_cgroup_peak_mib": render["derived"]["per_session_guest_cgroup_peak_mib_median"],
-                "method": "acos-art launch --until activity-resumed (window stack) minus "
-                          "acos-art render-app (no window stack), same APK/host/sampler",
+                "method": "raydo-art launch --until activity-resumed (window stack) minus "
+                          "raydo-art render-app (no window stack), same APK/host/sampler",
             }
         if full and launch:
             row["interactive_extras"] = {
@@ -1234,8 +1234,8 @@ def derive(run):
                     [v["gralloc_alloc_count"] for v in full["sessions"].values()]),
                 "gralloc_alloc_count_launch_median": _med(
                     [v["gralloc_alloc_count"] for v in launch["sessions"].values()]),
-                "method": "acos verify --engine art (interactive: live probe, InputHost, C1 "
-                          "captures) minus acos-art launch (same window stack, no interaction)",
+                "method": "raydo verify --engine art (interactive: live probe, InputHost, C1 "
+                          "captures) minus raydo-art launch (same window stack, no interaction)",
             }
         comp.append(row)
     run["comparison"] = comp
@@ -1351,7 +1351,7 @@ def render_table(run):
                 fmt(st.get("ci95_low"), 3), fmt(st.get("ci95_high"), 3),
                 "yes" if st.get("noisy") else "no"))
     out.append("")
-    out.append("Guest gralloc allocations (`ACOSART_HW_VERBOSE` `allocate:` lines, virtual bytes) "
+    out.append("Guest gralloc allocations (`RAYDOART_HW_VERBOSE` `allocate:` lines, virtual bytes) "
                "per session: " + ", ".join("%s/%s=%dx%s MiB" % (c["mode"], l, v["gralloc_alloc_count"],
                                                                  fmt(v["gralloc_alloc_mib"]))
                                            for c in run["cohorts"] for l, v in c["sessions"].items()))
@@ -1365,7 +1365,7 @@ def main():
             "used_pct": round(idle_host["used_pct"], 2),
             "avail_mib": round(idle_host["avail_mib"], 1),
             "pss_mib": round(host_pss_mib(), 1)}
-    run = {"schema": "acos-bench-session/1",
+    run = {"schema": "raydo-bench-session/1",
            "profile": PROFILE,
            "verdict_eligible": VERDICT_ELIGIBLE,
            "not_verdict_eligible_reason": (None if VERDICT_ELIGIBLE else
@@ -1450,4 +1450,4 @@ fi
 exec "$ROOT/tools/art-runtime/run-exclusive.sh" --task "W12-bench" -- \
     "$ROOT/tools/guard/guarded.sh" --mem "$MEM" --time 1800 -- \
     python3 -I "$OUT/driver.py" "$ROOT" "$OUT" "$NS" "$MODES" "$REPS" "$SAMPLE_MS" \
-    "$MIN_AVAIL_GIB" "$MAX_USED" "$KEEP_FRAMES" "$PROFILE" "$ACOS" "$ACOS_ART"
+    "$MIN_AVAIL_GIB" "$MAX_USED" "$KEEP_FRAMES" "$PROFILE" "$Raydo" "$RAYDO_ART"

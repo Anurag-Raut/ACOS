@@ -19,13 +19,13 @@ sys.path.insert(0, str(HERE))
 import benchlib
 import metrics_compare
 
-SCHEMA = "acos-metrics-report/1"
-MODULE_SCHEMA = "acos-module-metrics-report/1"
-MODULE_INPUTS_SCHEMA = "acos-module-inputs/1"
-MODULE_SAMPLE_SCHEMA = "acos-module-sample/1"
-MODULE_RESULT_SCHEMA = "acos-module-workload-result/1"
+SCHEMA = "raydo-metrics-report/1"
+MODULE_SCHEMA = "raydo-module-metrics-report/1"
+MODULE_INPUTS_SCHEMA = "raydo-module-inputs/1"
+MODULE_SAMPLE_SCHEMA = "raydo-module-sample/1"
+MODULE_RESULT_SCHEMA = "raydo-module-workload-result/1"
 APPS = REPO / "fixtures/build/apps"
-BINARIES = ("acos", "acos-art", "acos-mcp", "acos-netd", "acos-webview")
+BINARIES = ("raydo", "raydo-art", "raydo-mcp", "raydo-netd", "raydo-webview")
 MODULE_PHASES = ("cold", "warm")
 MODULE_OPTIONAL_PHASES = ("idle", "active")
 MODULE_TARGET_MODULES = {
@@ -71,8 +71,8 @@ MODULE_REPS = (1, 2, 3, 4, 5)
 # Opt-in large-APK arm. It has its own schema and report, so its metrics can
 # never enter a pr/release report or an accepted release baseline.
 LARGE_APK_ARM = "large-apk"
-LARGE_APK_SCHEMA = "acos-large-apk-report/1"
-LARGE_APK_PAD_PREFIX = "assets/acos-padding/"
+LARGE_APK_SCHEMA = "raydo-large-apk-report/1"
+LARGE_APK_PAD_PREFIX = "assets/raydo-padding/"
 LARGE_APK_FIELDS = {
     "launch_strict_ms": ("latency", "ms", "strict launch"),
     "apk_ready_ms": ("latency", "ms", "APK ready (launch-entry to guest-exec)"),
@@ -80,7 +80,7 @@ LARGE_APK_FIELDS = {
 }
 LARGE_APK_ROLES = ("large", "control")
 FIRST_LAUNCH_ARM = "first-launch"
-FIRST_LAUNCH_SCHEMA = "acos-first-launch-report/1"
+FIRST_LAUNCH_SCHEMA = "raydo-first-launch-report/1"
 FIRST_LAUNCH_METRICS = {
     "m3_first_launch_after_install_ms":
         "M3 first launch after install.sh (boot image already built) -> first correct screen",
@@ -182,14 +182,14 @@ def resolve_binary(name, explicit, sibling=None):
     if explicit:
         return Path(explicit).resolve()
     env_map = {
-        "acos": "ACOS_BIN",
-        "acos-mcp": "ACOS_MCP_BIN",
-        "acos-art": "ACOS_ART_BIN",
-        "acos-netd": "ACOS_NETD_BIN",
-        "acos-webview": "ACOS_WEBVIEW_BIN",
+        "raydo": "RAYDO_BIN",
+        "raydo-mcp": "RAYDO_MCP_BIN",
+        "raydo-art": "RAYDO_ART_BIN",
+        "raydo-netd": "RAYDO_NETD_BIN",
+        "raydo-webview": "RAYDO_WEBVIEW_BIN",
     }
-    if name == "acos" and sibling is not None:
-        candidate = sibling.with_name("acos")
+    if name == "raydo" and sibling is not None:
+        candidate = sibling.with_name("raydo")
         if candidate.is_file():
             return candidate
     if name in env_map and os.environ.get(env_map[name]):
@@ -208,14 +208,14 @@ def resolve_binary(name, explicit, sibling=None):
     return (directories[0] / name) if directories else (REPO / "target/release" / name).resolve()
 
 
-def resolve_baseline_acos(value, candidate_acos):
+def resolve_baseline_raydo(value, candidate_raydo):
     path = Path(value)
     if not path.is_absolute():
         path = (Path.cwd() / path).resolve()
     if path.is_file():
         return path
     if path.is_dir():
-        for candidate in (path / "acos", path / "release/acos", path / "bin/acos"):
+        for candidate in (path / "raydo", path / "release/raydo", path / "bin/raydo"):
             if candidate.is_file():
                 return candidate.resolve()
     return path
@@ -341,7 +341,7 @@ def enrich_metric(key, block):
     return out
 
 
-def bench_phase(phase, acos, artifacts, run_dir, rep, reps, fast_reps, loops, animations,
+def bench_phase(phase, raydo, artifacts, run_dir, rep, reps, fast_reps, loops, animations,
                 env=None, extra_args=()):
     scratch = Path(artifacts) / "scratch" / ("r%d-%s" % (rep, phase))
     if scratch.exists():
@@ -351,8 +351,8 @@ def bench_phase(phase, acos, artifacts, run_dir, rep, reps, fast_reps, loops, an
     out_path = out_dir / ("%s.json" % phase)
     if out_path.exists():
         out_path.unlink()
-    cmd = [sys.executable, str(HERE / "acos_bench.py"), "--phase", phase,
-           "--acos", str(acos), "--scratch", str(scratch), "--out", str(out_path),
+    cmd = [sys.executable, str(HERE / "raydo_bench.py"), "--phase", phase,
+           "--raydo", str(raydo), "--scratch", str(scratch), "--out", str(out_path),
            "--reps", str(reps), "--fast-reps", str(fast_reps),
            "--animations", animations]
     if loops is not None:
@@ -371,26 +371,26 @@ def bench_phase(phase, acos, artifacts, run_dir, rep, reps, fast_reps, loops, an
     return rc, doc
 
 
-def merge_bench(acos, artifacts, run_dir, mode, name="bench_merged"):
+def merge_bench(raydo, artifacts, run_dir, mode, name="bench_merged"):
     out = Path(artifacts) / ("%s.json" % name)
     md = Path(artifacts) / ("%s.md" % name)
     for stale in (out, md):
         if stale.exists():
             stale.unlink()
-    cmd = [sys.executable, str(HERE / "acos_bench.py"), "--merge",
-           "--run-dir", str(run_dir), "--acos", str(acos), "--out", str(out),
+    cmd = [sys.executable, str(HERE / "raydo_bench.py"), "--merge",
+           "--run-dir", str(run_dir), "--raydo", str(raydo), "--out", str(out),
            "--markdown", str(md), "--mode", mode]
     rc, stdout, stderr = run_cmd(cmd, artifacts, "merge-%s" % Path(run_dir).name)
     doc = read_json(out)
     return rc, doc, stderr
 
 
-def run_agent_efficiency(artifacts, acos, mcp):
+def run_agent_efficiency(artifacts, raydo, mcp):
     out = Path(artifacts) / "agent_efficiency.json"
     if out.exists():
         out.unlink()
     cmd = [sys.executable, str(HERE / "agent_efficiency.py"),
-           "--mcp-bin", str(mcp), "--acos", str(acos),
+           "--mcp-bin", str(mcp), "--raydo", str(raydo),
            "--artifacts", str(Path(artifacts) / "agent-efficiency"),
            "--out", str(out)]
     rc, stdout, stderr = run_cmd(cmd, artifacts, "agent-efficiency", timeout=600)
@@ -398,7 +398,7 @@ def run_agent_efficiency(artifacts, acos, mcp):
     print("run-metrics: agent_efficiency rc=%d ok=%s"
           % (rc, doc.get("ok") if isinstance(doc, dict) else None), flush=True)
     if doc is None:
-        doc = {"schema": "acos-agent-efficiency/1", "ok": False, "hard_ok": False,
+        doc = {"schema": "raydo-agent-efficiency/1", "ok": False, "hard_ok": False,
                "overall_verdict": "INCONCLUSIVE", "metrics": {},
                "failures": [], "errors": ["agent_efficiency produced no JSON (rc=%d): %s"
                                           % (rc, (stderr or "")[-300:])]}
@@ -448,15 +448,15 @@ def suite_metric_block(suite_doc):
     }
 
 
-def run_suite(artifacts, acos, acos_art, rounds, concurrency):
+def run_suite(artifacts, raydo, raydo_art, rounds, concurrency):
     out = Path(artifacts) / "m11-suite.json"
     if out.exists():
         out.unlink()
     cmd = [str(REPO / "tools/verify/run-suite.sh"), "--frozen",
            "--rounds", str(rounds), "--concurrency", str(concurrency),
-           "--acos", str(acos), "--acos-art", str(acos_art),
+           "--raydo", str(raydo), "--raydo-art", str(raydo_art),
            "--out", str(out), "--artifacts", str(Path(artifacts) / "suite-artifacts")]
-    if os.environ.get("ACOS_ART_LOCK_SLOT") != "all":
+    if os.environ.get("RAYDO_ART_LOCK_SLOT") != "all":
         cmd = [str(REPO / "tools/art-runtime/run-exclusive.sh"), "--task", "METRICSM11",
                "--exclusive", "--"] + cmd
     rc, stdout, stderr = run_cmd(cmd, artifacts, "m11-suite")
@@ -464,7 +464,7 @@ def run_suite(artifacts, acos, acos_art, rounds, concurrency):
     print("run-metrics: m11 suite rc=%d gate_eligible=%s"
           % (rc, ((doc or {}).get("m11") or {}).get("gate_eligible")), flush=True)
     if doc is None:
-        doc = {"schema": "acos-suite/2", "m11": {"gate_eligible": False,
+        doc = {"schema": "raydo-suite/2", "m11": {"gate_eligible": False,
                "gate_eligible_reason": "suite run produced no JSON (rc=%d)" % rc},
                "summary": {"false_pass_count": 0, "tasks_expressible": 0,
                            "task_ok_count": 0, "verified_tasks": 0},
@@ -537,7 +537,7 @@ def tier_config(args, tier):
     }
 
 
-def run_bench_tier(tier, config, args, acos, artifacts):
+def run_bench_tier(tier, config, args, raydo, artifacts):
     run_dir = Path(artifacts) / "bench-run"
     if run_dir.exists():
         shutil.rmtree(run_dir, ignore_errors=True)
@@ -546,33 +546,33 @@ def run_bench_tier(tier, config, args, acos, artifacts):
     for rep in range(1, config["outer_reps"] + 1):
         for phase in phases:
             if phase == "latency":
-                rc, doc = bench_phase("latency", acos, artifacts, run_dir, rep,
+                rc, doc = bench_phase("latency", raydo, artifacts, run_dir, rep,
                                       config["latency_reps"], config["fast_reps"],
                                       None, args.animations)
             elif phase == "cold":
                 if not config["cold_reps"]:
                     continue
-                rc, doc = bench_phase("cold", acos, artifacts, run_dir, rep,
+                rc, doc = bench_phase("cold", raydo, artifacts, run_dir, rep,
                                       config["cold_reps"], config["fast_reps"],
                                       None, args.animations)
             elif phase == "memory":
-                rc, doc = bench_phase("memory", acos, artifacts, run_dir, rep,
+                rc, doc = bench_phase("memory", raydo, artifacts, run_dir, rep,
                                       config["latency_reps"], config["fast_reps"],
                                       None, args.animations)
             elif phase == "install":
-                rc, doc = bench_phase("install", acos, artifacts, run_dir, rep,
+                rc, doc = bench_phase("install", raydo, artifacts, run_dir, rep,
                                       config["latency_reps"], config["fast_reps"],
                                       None, args.animations)
             elif phase == "loop1":
-                rc, doc = bench_phase("loop1", acos, artifacts, run_dir, rep,
+                rc, doc = bench_phase("loop1", raydo, artifacts, run_dir, rep,
                                       config["latency_reps"], config["fast_reps"],
                                       config["loops1"], args.animations)
             elif phase == "loop5":
-                rc, doc = bench_phase("loop5", acos, artifacts, run_dir, rep,
+                rc, doc = bench_phase("loop5", raydo, artifacts, run_dir, rep,
                                       config["latency_reps"], config["fast_reps"],
                                       config["loops5"], args.animations)
             elif phase == "loop10":
-                rc, doc = bench_phase("loop10", acos, artifacts, run_dir, rep,
+                rc, doc = bench_phase("loop10", raydo, artifacts, run_dir, rep,
                                       config["latency_reps"], config["fast_reps"],
                                       config["loops10"], args.animations)
             else:
@@ -582,7 +582,7 @@ def run_bench_tier(tier, config, args, acos, artifacts):
             elif not doc.get("ok"):
                 errors.append("%s rep %d ok=false: %s"
                               % (phase, rep, "; ".join(doc.get("errors") or [])))
-    merge_rc, merged, merge_err = merge_bench(acos, artifacts, run_dir, config["mode"])
+    merge_rc, merged, merge_err = merge_bench(raydo, artifacts, run_dir, config["mode"])
     if merged is None:
         errors.append("bench merge failed (rc=%d): %s" % (merge_rc, (merge_err or "")[-300:]))
         merged = {"metrics": {}, "ok": False, "phases": [], "noisy_phases": []}
@@ -595,7 +595,7 @@ def run_bench_tier(tier, config, args, acos, artifacts):
     return merged, errors
 
 
-def run_ab_tier(args, acos, baseline_acos, binaries, artifacts):
+def run_ab_tier(args, raydo, baseline_raydo, binaries, artifacts):
     pairs = args.ab_pairs
     run_a = Path(artifacts) / "ab" / "baseline-run"
     run_b = Path(artifacts) / "ab" / "candidate-run"
@@ -606,24 +606,24 @@ def run_ab_tier(args, acos, baseline_acos, binaries, artifacts):
     order = []
     rep_a = 0
     rep_b = 0
-    baseline_art = Path(str(baseline_acos)).with_name("acos-art")
+    baseline_art = Path(str(baseline_raydo)).with_name("raydo-art")
     arm_envs = {
         "A": {
-            "ACOS_BIN": str(baseline_acos),
-            "ACOS_ART_BIN": str(baseline_art),
-            "ACOS_MCP_BIN": str(Path(str(baseline_acos)).with_name("acos-mcp")),
-            "ACOS_NETD_BIN": str(Path(str(baseline_acos)).with_name("acos-netd")),
-            "ACOS_WEBVIEW_BIN": str(Path(str(baseline_acos)).with_name("acos-webview")),
+            "RAYDO_BIN": str(baseline_raydo),
+            "RAYDO_ART_BIN": str(baseline_art),
+            "RAYDO_MCP_BIN": str(Path(str(baseline_raydo)).with_name("raydo-mcp")),
+            "RAYDO_NETD_BIN": str(Path(str(baseline_raydo)).with_name("raydo-netd")),
+            "RAYDO_WEBVIEW_BIN": str(Path(str(baseline_raydo)).with_name("raydo-webview")),
         },
         "B": {
-            "ACOS_BIN": str(binaries["acos"]),
-            "ACOS_ART_BIN": str(binaries["acos-art"]),
-            "ACOS_MCP_BIN": str(binaries["acos-mcp"]),
-            "ACOS_NETD_BIN": str(binaries["acos-netd"]),
-            "ACOS_WEBVIEW_BIN": str(binaries["acos-webview"]),
+            "RAYDO_BIN": str(binaries["raydo"]),
+            "RAYDO_ART_BIN": str(binaries["raydo-art"]),
+            "RAYDO_MCP_BIN": str(binaries["raydo-mcp"]),
+            "RAYDO_NETD_BIN": str(binaries["raydo-netd"]),
+            "RAYDO_WEBVIEW_BIN": str(binaries["raydo-webview"]),
         },
     }
-    arm_bins = {"A": baseline_acos, "B": acos}
+    arm_bins = {"A": baseline_raydo, "B": raydo}
     run_dirs = {"A": run_a, "B": run_b}
     counters = {"A": 0, "B": 0}
     for pair in range(1, pairs + 1):
@@ -649,9 +649,9 @@ def run_ab_tier(args, acos, baseline_acos, binaries, artifacts):
                     errors.append("ab %s rep %d %s produced no result" % (arm, rep, phase))
                 elif not doc.get("ok"):
                     errors.append("ab %s rep %d %s ok=false" % (arm, rep, phase))
-    rc_a, merged_a, err_a = merge_bench(baseline_acos, artifacts, run_a, "quick",
+    rc_a, merged_a, err_a = merge_bench(baseline_raydo, artifacts, run_a, "quick",
                                         name="bench_merged_baseline")
-    rc_b, merged_b, err_b = merge_bench(acos, artifacts, run_b, "quick",
+    rc_b, merged_b, err_b = merge_bench(raydo, artifacts, run_b, "quick",
                                         name="bench_merged_candidate")
     if rc_a != 0 or merged_a is None:
         errors.append("ab baseline merge failed (rc=%d): %s" % (rc_a, (err_a or "")[-300:]))
@@ -695,7 +695,7 @@ def make_report(args, tier, binaries, acoses, metrics, host_gate, provenance,
                 workload, errors, extra):
     isolation = (host_gate or {}).get("isolation")
     notes = [
-        "Measured by tools/bench/run-metrics.py; schema acos-metrics-report/1.",
+        "Measured by tools/bench/run-metrics.py; schema raydo-metrics-report/1.",
         "Raw phase logs and JSON stay under .cache/metrics/ and are never committed.",
         "Deterministic agent-efficiency budgets and correctness invariants override statistical tolerances.",
     ]
@@ -707,7 +707,7 @@ def make_report(args, tier, binaries, acoses, metrics, host_gate, provenance,
             % isolation["mode"])
     report = {
         "schema": SCHEMA,
-        "acos_version": read_version(),
+        "raydo_version": read_version(),
         "commit": git_value("rev-parse", "HEAD"),
         "branch": git_value("rev-parse", "--abbrev-ref", "HEAD"),
         "utc": benchlib.utc_now(),
@@ -1041,8 +1041,8 @@ def validate_module_args(args):
         errors.append("--reps must be 1..5 (got %r)" % (reps,))
     if getattr(args, "compare", None):
         errors.append("--compare is not supported for --tier modules")
-    if getattr(args, "baseline_acos", None):
-        errors.append("--baseline-acos is not supported for --tier modules")
+    if getattr(args, "baseline_raydo", None):
+        errors.append("--baseline-raydo is not supported for --tier modules")
     if getattr(args, "phases", None):
         errors.append("--phases is not supported for --tier modules")
     return errors
@@ -1099,7 +1099,7 @@ def module_identity(manifest_path, manifest, inputs):
         "manifest_sha256": benchlib.sha256_file(manifest_path) or "",
         "workload_sha256": (manifest or {}).get("workload_sha256") or "",
         "binary_sha256s": binary_hashes,
-        "image": os.environ.get("ACOS_ISO_IMAGE", "acos-iso-base"),
+        "image": os.environ.get("RAYDO_ISO_IMAGE", "raydo-iso-base"),
     }
 
 
@@ -1329,7 +1329,7 @@ class ModuleSampler:
 
     def __init__(self, cgroup_root=None, proc_root="/proc", interval=0.05):
         self.cgroup_root = Path(cgroup_root
-                                or os.environ.get("ACOS_CGROUP_ROOT")
+                                or os.environ.get("RAYDO_CGROUP_ROOT")
                                 or "/sys/fs/cgroup").resolve()
         self.proc_root = Path(proc_root)
         self.interval = float(interval)
@@ -2597,7 +2597,7 @@ def build_module_report(args, manifest, host_gate, identity, samples,
         errors.append("retries is %d, require 0" % retries)
     report = {
         "schema": MODULE_SCHEMA,
-        "acos_version": read_version(),
+        "raydo_version": read_version(),
         "commit": git_value("rev-parse", "HEAD"),
         "branch": git_value("rev-parse", "--abbrev-ref", "HEAD"),
         "utc": benchlib.utc_now(),
@@ -2753,7 +2753,7 @@ def run_modules_tier(args, out_path, base_artifacts):
         for error in manifest_errors:
             print("run-metrics: %s" % error, file=sys.stderr)
         return 2
-    check_lock = os.environ.get("ACOS_ART_LOCK_SLOT") != "all"
+    check_lock = os.environ.get("RAYDO_ART_LOCK_SLOT") != "all"
     host_gate = wait_host(args.wait_host, check_lock)
     gate_errors = validate_module_isolation(
         mode=benchlib.isolation_mode(), host_gate=host_gate)
@@ -2843,7 +2843,7 @@ def validate_standalone_args(args):
     if args.tier != "pr":
         errors.append("--arm %s runs alone; do not combine it with --tier %s"
                       % (args.arm, args.tier))
-    for flag in ("accept_baseline", "emit_release", "baseline_acos", "phases",
+    for flag in ("accept_baseline", "emit_release", "baseline_raydo", "phases",
                  "batch", "concurrency"):
         if getattr(args, flag) is not None:
             errors.append("--%s is not supported for --arm %s"
@@ -2971,8 +2971,8 @@ def run_large_apk_arm(args, out_path, artifacts):
     Returns the exit code. A bad fixture, a failed host gate, a failed launch or
     a missing sample never yields PASS.
     """
-    acos = resolve_binary("acos", args.acos)
-    acoses = {"acos": acos, "acos-art": resolve_binary("acos-art", args.acos_art, sibling=acos)}
+    raydo = resolve_binary("raydo", args.raydo)
+    acoses = {"raydo": raydo, "raydo-art": resolve_binary("raydo-art", args.raydo_art, sibling=raydo)}
     large = Path(args.large_apk).resolve()
     control = APPS / "counter.apk"
     problems = validate_standalone_args(args)
@@ -2993,15 +2993,15 @@ def run_large_apk_arm(args, out_path, artifacts):
         for problem in problems:
             print("run-metrics: %s" % problem, file=sys.stderr)
         return 2
-    for name, env_key in (("acos", "ACOS_BIN"), ("acos-art", "ACOS_ART_BIN")):
+    for name, env_key in (("raydo", "RAYDO_BIN"), ("raydo-art", "RAYDO_ART_BIN")):
         os.environ[env_key] = str(acoses[name])
-    host_gate = wait_host(args.wait_host, os.environ.get("ACOS_ART_LOCK_SLOT") != "all")
+    host_gate = wait_host(args.wait_host, os.environ.get("RAYDO_ART_LOCK_SLOT") != "all")
     outer_reps = args.reps or 3
     launches = args.latency_reps or 10
     docs, errors = [], []
     if host_gate.get("ok"):
         for rep in range(1, outer_reps + 1):
-            rc, doc = bench_phase(LARGE_APK_ARM, acos, artifacts, Path(artifacts) / "bench-run",
+            rc, doc = bench_phase(LARGE_APK_ARM, raydo, artifacts, Path(artifacts) / "bench-run",
                                   rep, launches, launches, None, args.animations,
                                   extra_args=("--large-apk", str(large)))
             docs.append(doc or {})
@@ -3014,7 +3014,7 @@ def run_large_apk_arm(args, out_path, artifacts):
                                      gate=host_gate, engine="art",
                                      extra={"arm": LARGE_APK_ARM, "artifacts": str(artifacts)})
     metrics = large_apk_metrics(docs)
-    report = make_report(args, LARGE_APK_ARM, acos, acoses, metrics, host_gate, provenance,
+    report = make_report(args, LARGE_APK_ARM, raydo, acoses, metrics, host_gate, provenance,
                          fixture["large_sha256"], errors, {
                              "schema": LARGE_APK_SCHEMA,
                              "phases": [LARGE_APK_ARM],
@@ -3037,15 +3037,15 @@ def run_first_launch_arm(args, out_path, artifacts):
     and one launch. A rep without a boot-image cache hit adds no sample, so the
     report cannot pass.
     """
-    acos = resolve_binary("acos", args.acos)
-    acoses = {name: acos.with_name(name) for name in BINARIES}
+    raydo = resolve_binary("raydo", args.raydo)
+    acoses = {name: raydo.with_name(name) for name in BINARIES}
     control = APPS / "counter.apk"
     problems = validate_standalone_args(args)
     if any(getattr(args, n.replace("-", "_")) for n in BINARIES[1:]) or args.latency_reps:
-        problems.append("--arm first-launch installs the siblings of --acos and launches once "
-                        "per install; it takes only --acos and --reps")
-    if acos.parent.name not in ("release", "debug"):
-        problems.append("--acos must be in a cargo release/ or debug/ directory")
+        problems.append("--arm first-launch installs the siblings of --raydo and launches once "
+                        "per install; it takes only --raydo and --reps")
+    if raydo.parent.name not in ("release", "debug"):
+        problems.append("--raydo must be in a cargo release/ or debug/ directory")
     missing = [str(p) for p in (*acoses.values(), control) if not p.is_file()]
     if not shutil.which("javac"):
         missing.append("javac (a fresh install compiles its guest code; the metrics "
@@ -3061,12 +3061,12 @@ def run_first_launch_arm(args, out_path, artifacts):
         for problem in problems:
             print("run-metrics: %s" % problem, file=sys.stderr)
         return 2
-    host_gate = wait_host(args.wait_host, os.environ.get("ACOS_ART_LOCK_SLOT") != "all")
+    host_gate = wait_host(args.wait_host, os.environ.get("RAYDO_ART_LOCK_SLOT") != "all")
     reps = args.reps or 5
     rows, errors = [], []
     if host_gate.get("ok"):
         for rep in range(1, reps + 1):
-            rc, doc = bench_phase(FIRST_LAUNCH_ARM, acos, artifacts, Path(artifacts) / "bench-run",
+            rc, doc = bench_phase(FIRST_LAUNCH_ARM, raydo, artifacts, Path(artifacts) / "bench-run",
                                   rep, 1, 1, None, args.animations)
             doc = doc or {}
             rows.extend(doc.get("rows") or [])
@@ -3084,9 +3084,9 @@ def run_first_launch_arm(args, out_path, artifacts):
             "samples": [row[key] for row in rows],
         }) for key, label in FIRST_LAUNCH_METRICS.items()}
     provenance = benchlib.provenance(REPO, binaries=list(acoses.values()),
-                                     profile=acos.parent.name, gate=host_gate, engine="art",
+                                     profile=raydo.parent.name, gate=host_gate, engine="art",
                                      extra={"arm": FIRST_LAUNCH_ARM, "artifacts": str(artifacts)})
-    report = make_report(args, FIRST_LAUNCH_ARM, acos, acoses, metrics, host_gate, provenance,
+    report = make_report(args, FIRST_LAUNCH_ARM, raydo, acoses, metrics, host_gate, provenance,
                          fixture["control_sha256"], errors, {
                              "schema": FIRST_LAUNCH_SCHEMA,
                              "phases": [FIRST_LAUNCH_ARM],
@@ -3101,15 +3101,15 @@ def run_first_launch_arm(args, out_path, artifacts):
 
 
 def build_parser():
-    parser = argparse.ArgumentParser(description="ACOS unified metrics runner")
+    parser = argparse.ArgumentParser(description="Raydo unified metrics runner")
     parser.add_argument("--tier", choices=["pr", "release", "ab", "modules"],
                         default="pr")
-    parser.add_argument("--acos")
-    parser.add_argument("--acos-art")
-    parser.add_argument("--acos-mcp")
-    parser.add_argument("--acos-netd")
-    parser.add_argument("--acos-webview")
-    parser.add_argument("--baseline-acos")
+    parser.add_argument("--raydo")
+    parser.add_argument("--raydo-art")
+    parser.add_argument("--raydo-mcp")
+    parser.add_argument("--raydo-netd")
+    parser.add_argument("--raydo-webview")
+    parser.add_argument("--baseline-raydo")
     parser.add_argument("--compare")
     parser.add_argument("--accept-baseline")
     parser.add_argument("--emit-release")
@@ -3125,7 +3125,7 @@ def build_parser():
     parser.add_argument("--artifacts")
     parser.add_argument("--wait-host", type=float, default=120.0)
     parser.add_argument("--animations", choices=["on", "off"],
-                        default=os.environ.get("ACOS_BENCH_ANIMATIONS", "on"))
+                        default=os.environ.get("RAYDO_BENCH_ANIMATIONS", "on"))
     parser.add_argument("--reps", type=int)
     parser.add_argument("--latency-reps", type=int)
     parser.add_argument("--fast-reps", type=int)
@@ -3152,43 +3152,43 @@ def main(argv=None):
         return run_large_apk_arm(args, out_path, base_artifacts)
     if args.arm == FIRST_LAUNCH_ARM:
         return run_first_launch_arm(args, out_path, base_artifacts)
-    acos = resolve_binary("acos", args.acos)
-    acos_art = resolve_binary("acos-art", args.acos_art, sibling=acos)
-    acos_mcp = resolve_binary("acos-mcp", args.acos_mcp, sibling=acos)
-    acos_netd = resolve_binary("acos-netd", args.acos_netd, sibling=acos)
-    acos_webview = resolve_binary("acos-webview", args.acos_webview, sibling=acos)
-    acoses = {"acos": acos, "acos-art": acos_art, "acos-mcp": acos_mcp,
-              "acos-netd": acos_netd, "acos-webview": acos_webview}
-    baseline_acos = None
+    raydo = resolve_binary("raydo", args.raydo)
+    raydo_art = resolve_binary("raydo-art", args.raydo_art, sibling=raydo)
+    raydo_mcp = resolve_binary("raydo-mcp", args.raydo_mcp, sibling=raydo)
+    raydo_netd = resolve_binary("raydo-netd", args.raydo_netd, sibling=raydo)
+    raydo_webview = resolve_binary("raydo-webview", args.raydo_webview, sibling=raydo)
+    acoses = {"raydo": raydo, "raydo-art": raydo_art, "raydo-mcp": raydo_mcp,
+              "raydo-netd": raydo_netd, "raydo-webview": raydo_webview}
+    baseline_raydo = None
     baseline_art = None
     if args.tier == "ab":
-        if not args.baseline_acos:
-            print("run-metrics: --tier ab requires --baseline-acos", file=sys.stderr)
+        if not args.baseline_raydo:
+            print("run-metrics: --tier ab requires --baseline-raydo", file=sys.stderr)
             return 2
-        baseline_acos = resolve_baseline_acos(args.baseline_acos, acos)
-        baseline_art = Path(str(baseline_acos)).with_name("acos-art")
-    for env_key, path in (("ACOS_BIN", acos), ("ACOS_ART_BIN", acos_art),
-                          ("ACOS_MCP_BIN", acos_mcp), ("ACOS_NETD_BIN", acos_netd),
-                          ("ACOS_WEBVIEW_BIN", acos_webview)):
+        baseline_raydo = resolve_baseline_raydo(args.baseline_raydo, raydo)
+        baseline_art = Path(str(baseline_raydo)).with_name("raydo-art")
+    for env_key, path in (("RAYDO_BIN", raydo), ("RAYDO_ART_BIN", raydo_art),
+                          ("RAYDO_MCP_BIN", raydo_mcp), ("RAYDO_NETD_BIN", raydo_netd),
+                          ("RAYDO_WEBVIEW_BIN", raydo_webview)):
         os.environ[env_key] = str(path)
-    required = [acos, acos_art]
+    required = [raydo, raydo_art]
     if args.tier in ("pr", "release"):
-        required.append(acos_mcp)
+        required.append(raydo_mcp)
         for apk in ("counter.apk", "covered-screens.apk", "tree-cap.apk"):
             required.append(APPS / apk)
     if args.tier == "release":
         required.append(APPS / "form-validation.apk")
     if args.tier == "ab":
-        required.append(baseline_acos)
+        required.append(baseline_raydo)
     missing = [str(p) for p in required if not Path(p).is_file()]
-    if args.tier == "ab" and baseline_acos is not None:
-        baseline_art = Path(str(baseline_acos)).with_name("acos-art")
+    if args.tier == "ab" and baseline_raydo is not None:
+        baseline_art = Path(str(baseline_raydo)).with_name("raydo-art")
         if not baseline_art.is_file():
             missing.append(str(baseline_art))
     if missing:
         print("run-metrics: missing prerequisite(s): %s" % ", ".join(missing), file=sys.stderr)
         return 2
-    check_lock = os.environ.get("ACOS_ART_LOCK_SLOT") != "all"
+    check_lock = os.environ.get("RAYDO_ART_LOCK_SLOT") != "all"
     host_gate = wait_host(args.wait_host, check_lock)
     provenance = benchlib.provenance(
         REPO, binaries=[p for p in acoses.values() if p and Path(p).is_file()],
@@ -3201,7 +3201,7 @@ def main(argv=None):
     errors = []
     metrics = {}
     if not host_gate.get("ok"):
-        report = make_report(args, args.tier, acos, acoses, metrics, host_gate,
+        report = make_report(args, args.tier, raydo, acoses, metrics, host_gate,
                              provenance, workload,
                              ["host gate failed after %.1fs: %s"
                               % (host_gate.get("wait_host_s") or 0.0,
@@ -3215,11 +3215,11 @@ def main(argv=None):
         return 2
     extra = {}
     if args.tier == "ab":
-        ab_result = run_ab_tier(args, acos, baseline_acos, acoses, base_artifacts)
+        ab_result = run_ab_tier(args, raydo, baseline_raydo, acoses, base_artifacts)
         errors.extend(ab_result["errors"])
         metrics = copy_bench_metrics(ab_result["merged_candidate"])
         base_metrics = copy_bench_metrics(ab_result["merged_baseline"])
-        report = make_report(args, args.tier, acos, acoses, metrics, host_gate,
+        report = make_report(args, args.tier, raydo, acoses, metrics, host_gate,
                              provenance, workload, errors,
                              {"ab": {"pairs": ab_result["pairs"],
                                      "pairs_ok": ab_result["pairs_ok"],
@@ -3228,15 +3228,15 @@ def main(argv=None):
         baseline_doc = dict(report)
         baseline_doc["metrics"] = base_metrics
         baseline_doc["noisy_phases"] = ab_result["noisy_baseline"]
-        baseline_doc["binary_sha256s"] = sha_map({"acos": baseline_acos,
-                                                  "acos-art": baseline_art})
-        baseline_binaries = [p for p in (baseline_acos, baseline_art)
+        baseline_doc["binary_sha256s"] = sha_map({"raydo": baseline_raydo,
+                                                  "raydo-art": baseline_art})
+        baseline_binaries = [p for p in (baseline_raydo, baseline_art)
                              if p and Path(p).is_file()]
         baseline_doc["provenance"] = benchlib.provenance(
             REPO, binaries=baseline_binaries, profile="release", gate=host_gate,
             engine="art", extra={"tier": "ab", "arm": "baseline",
                                  "artifacts": str(base_artifacts),
-                                 "baseline_acos": str(baseline_acos)})
+                                 "baseline_raydo": str(baseline_raydo)})
         benchlib.write_json(Path(base_artifacts) / "ab" / "baseline_report.json", baseline_doc)
         benchlib.write_json(Path(base_artifacts) / "ab" / "candidate_report.json", report)
         apply_comparison(report, None, baseline_doc=baseline_doc)
@@ -3252,12 +3252,12 @@ def main(argv=None):
             config = tier_config(args, "pr")
             if selected_phases:
                 config["phases"] = selected_phases
-            merged, bench_errors = run_bench_tier("pr", config, args, acos, base_artifacts)
+            merged, bench_errors = run_bench_tier("pr", config, args, raydo, base_artifacts)
             errors.extend(bench_errors)
             metrics.update(copy_bench_metrics(merged))
             extra["noisy_phases"] = merged.get("noisy_phases") or []
             if not selected_phases:
-                agent_rc, agent_doc = run_agent_efficiency(base_artifacts, acos, acos_mcp)
+                agent_rc, agent_doc = run_agent_efficiency(base_artifacts, raydo, raydo_mcp)
                 metrics.update(copy_agent_metrics({}, agent_doc))
                 extra["agent_efficiency"] = {
                     "ok": agent_doc.get("ok"),
@@ -3270,18 +3270,18 @@ def main(argv=None):
                 }
                 if agent_rc != 0 and agent_doc.get("errors"):
                     errors.extend("agent_efficiency: %s" % e for e in agent_doc["errors"])
-            report = make_report(args, "pr", acos, acoses, metrics, host_gate,
+            report = make_report(args, "pr", raydo, acoses, metrics, host_gate,
                                  provenance, workload, errors, extra)
         else:
             config = tier_config(args, "release")
             if selected_phases:
                 config["phases"] = selected_phases
-            merged, bench_errors = run_bench_tier("release", config, args, acos, base_artifacts)
+            merged, bench_errors = run_bench_tier("release", config, args, raydo, base_artifacts)
             errors.extend(bench_errors)
             metrics.update(copy_bench_metrics(merged))
             extra["noisy_phases"] = merged.get("noisy_phases") or []
             if not selected_phases:
-                agent_rc, agent_doc = run_agent_efficiency(base_artifacts, acos, acos_mcp)
+                agent_rc, agent_doc = run_agent_efficiency(base_artifacts, raydo, raydo_mcp)
                 metrics.update(copy_agent_metrics({}, agent_doc))
                 extra["agent_efficiency"] = {
                     "ok": agent_doc.get("ok"),
@@ -3294,7 +3294,7 @@ def main(argv=None):
                 }
                 if agent_rc != 0 and agent_doc.get("errors"):
                     errors.extend("agent_efficiency: %s" % e for e in agent_doc["errors"])
-                suite_rc, suite_doc = run_suite(base_artifacts, acos, acos_art,
+                suite_rc, suite_doc = run_suite(base_artifacts, raydo, raydo_art,
                                                 args.m11_rounds, args.m11_concurrency)
                 if suite_rc != 0:
                     errors.append("run-suite.sh exited %d" % suite_rc)
@@ -3334,7 +3334,7 @@ def main(argv=None):
                 }
                 if suite_doc.get("workload_sha256"):
                     workload = suite_doc["workload_sha256"]
-            report = make_report(args, "release", acos, acoses, metrics, host_gate,
+            report = make_report(args, "release", raydo, acoses, metrics, host_gate,
                                  provenance, workload, errors, extra)
             if metrics.get("m11_tasks_per_gib_min", {}).get("hard_ok") is False:
                 report["errors"].append("M11/correctness invariant failed")

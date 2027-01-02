@@ -6,11 +6,11 @@
 #   tools/art-runtime/bench.sh <rust-vm|art> [--ns "1 5 10"] [--reps 5] [--out DIR] [--no-build]
 #
 # Engines
-#   rust-vm  ACOS Rust VM: one `acos serve` daemon per agent, `acos launch --keep`,
-#            driven through `acos observe|tap|session reset` (session label s_cli).
-#   art      Real ART (acos-art): one `acos-art session` process per agent, driven over
+#   rust-vm  Raydo Rust VM: one `raydo serve` daemon per agent, `raydo launch --keep`,
+#            driven through `raydo observe|tap|session reset` (session label s_cli).
+#   art      Real ART (raydo-art): one `raydo-art session` process per agent, driven over
 #            its line-JSON unix socket (screenshot|tree|tap|reset|close). The one-shot
-#            `acos-art render-app` is measured as a separate row.
+#            `raydo-art render-app` is measured as a separate row.
 #
 # Workload (every agent, identical): fixtures/build/apps/counter.apk
 #   launch -> first correct frame (tree shows count "0")
@@ -28,11 +28,11 @@
 #   results.json, table.md, logs/, shots/ . Table is also printed to stdout.
 #
 # Env overrides:
-#   ACOS_BENCH_MEM      systemd MemoryMax for the whole run (default 16G)
-#   ACOS_BENCH_TIME     wall-clock ceiling for the whole run in seconds (default 2400)
-#   ACOS_BENCH_RAM_MAX  do not start a level above this host used % (default 85)
-#   ACOS_BENCH_RAM_HARD abort a running level above this host used % (default 90)
-#   ACOS_BENCH_COLD=0   skip the cold control (rust-vm, boot cache off)
+#   RAYDO_BENCH_MEM      systemd MemoryMax for the whole run (default 16G)
+#   RAYDO_BENCH_TIME     wall-clock ceiling for the whole run in seconds (default 2400)
+#   RAYDO_BENCH_RAM_MAX  do not start a level above this host used % (default 85)
+#   RAYDO_BENCH_RAM_HARD abort a running level above this host used % (default 90)
+#   RAYDO_BENCH_COLD=0   skip the cold control (rust-vm, boot cache off)
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -58,20 +58,20 @@ case "$ENGINE" in
     *) echo "usage: tools/art-runtime/bench.sh <rust-vm|art> [--ns \"1 5 10\"] [--reps 5] [--out DIR]" >&2; exit 2 ;;
 esac
 
-MEM="${ACOS_BENCH_MEM:-16G}"
-TIME="${ACOS_BENCH_TIME:-2400}"
-RAM_MAX="${ACOS_BENCH_RAM_MAX:-85}"
-RAM_HARD="${ACOS_BENCH_RAM_HARD:-90}"
-COLD="${ACOS_BENCH_COLD:-1}"
+MEM="${RAYDO_BENCH_MEM:-16G}"
+TIME="${RAYDO_BENCH_TIME:-2400}"
+RAM_MAX="${RAYDO_BENCH_RAM_MAX:-85}"
+RAM_HARD="${RAYDO_BENCH_RAM_HARD:-90}"
+COLD="${RAYDO_BENCH_COLD:-1}"
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 [ -n "$OUT" ] || OUT="$ROOT/target/art-runtime-bench/$ENGINE-$STAMP"
 mkdir -p "$OUT/logs" "$OUT/shots" "$OUT/run" "$OUT/cache"
 
-# Hold stdin open for the whole run. With a closed/EOF stdin, acos-art sessions shut down
+# Hold stdin open for the whole run. With a closed/EOF stdin, raydo-art sessions shut down
 # with SIGTERM mid-run (observed under guarded.sh; a pipe that stays open does not).
 HOLD_FIFO="$OUT/run/stdin.hold"
 mkfifo "$HOLD_FIFO"
-sleep "${ACOS_BENCH_TIME:-2400}" >"$HOLD_FIFO" &
+sleep "${RAYDO_BENCH_TIME:-2400}" >"$HOLD_FIFO" &
 HOLD_PID=$!
 exec 0<"$HOLD_FIFO"
 trap 'kill "$HOLD_PID" 2>/dev/null' EXIT
@@ -82,15 +82,15 @@ if [ ! -f "$APK" ]; then
     exit 2
 fi
 
-ACOS="$ROOT/target/release/acos"
-ACOS_ART="$ROOT/target/release/acos-art"
+Raydo="$ROOT/target/release/raydo"
+RAYDO_ART="$ROOT/target/release/raydo-art"
 
 # ---- build (guarded). A failed build is reported and the engine is skipped. ----
 if [ "$NO_BUILD" -eq 0 ]; then
     if [ "$ENGINE" = "rust-vm" ]; then
-        BUILD_ARGS=(-p acos-cli)
+        BUILD_ARGS=(-p raydo-cli)
     else
-        BUILD_ARGS=(-p acos-art)
+        BUILD_ARGS=(-p raydo-art)
     fi
     if ! CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}" "$ROOT/tools/guard/guarded.sh" --mem 12G --time 900 -- \
             cargo build --release "${BUILD_ARGS[@]}" >"$OUT/logs/build.log" 2>&1; then
@@ -99,12 +99,12 @@ if [ "$NO_BUILD" -eq 0 ]; then
         exit 3
     fi
 fi
-if [ "$ENGINE" = "art" ] && [ ! -x "$ACOS_ART" ]; then
-    echo "bench.sh: $ACOS_ART not built" >&2
+if [ "$ENGINE" = "art" ] && [ ! -x "$RAYDO_ART" ]; then
+    echo "bench.sh: $RAYDO_ART not built" >&2
     exit 3
 fi
-if [ "$ENGINE" = "rust-vm" ] && [ ! -x "$ACOS" ]; then
-    echo "bench.sh: $ACOS not built" >&2
+if [ "$ENGINE" = "rust-vm" ] && [ ! -x "$Raydo" ]; then
+    echo "bench.sh: $Raydo not built" >&2
     exit 3
 fi
 
@@ -126,7 +126,7 @@ import threading
 import time
 
 (ENGINE, ROOT, OUT, NS_ARG, REPS_ARG, COLD_ARG, RAM_MAX_ARG, RAM_HARD_ARG,
- TIME_ARG, APK, ACOS, ACOS_ART) = sys.argv[1:13]
+ TIME_ARG, APK, Raydo, RAYDO_ART) = sys.argv[1:13]
 NS = [int(x) for x in NS_ARG.split()]
 REPS = int(REPS_ARG)
 COLD = COLD_ARG == "1"
@@ -285,9 +285,9 @@ class RustVM:
         self.label = label
         self.cold = cold
         self.sock = os.path.join(RUN, f"{label}.sock")
-        self.env = dict(os.environ, ACOS_SESSION_SOCKET=self.sock, ACOS_CACHE_DIR=CACHE)
+        self.env = dict(os.environ, RAYDO_SESSION_SOCKET=self.sock, RAYDO_CACHE_DIR=CACHE)
         if cold:
-            self.env["ACOS_NO_BOOT_CACHE"] = "1"
+            self.env["RAYDO_NO_BOOT_CACHE"] = "1"
         self.proc = None
         self.t0 = None
         self.launch_ms = None
@@ -300,7 +300,7 @@ class RustVM:
     def start_daemon(self):
         log = open(os.path.join(LOGS, f"{self.label}-serve.log"), "w")
         self.proc = subprocess.Popen(
-            [ACOS, "serve", "--socket", self.sock, "--idle-timeout", str(IDLE), "--max-sessions", "2"],
+            [Raydo, "serve", "--socket", self.sock, "--idle-timeout", str(IDLE), "--max-sessions", "2"],
             cwd=ROOT, env=self.env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
         if not wait_for(lambda: os.path.exists(self.sock), 30):
             raise RuntimeError("serve socket never appeared")
@@ -308,7 +308,7 @@ class RustVM:
     def launch(self):
         self.t0 = now()
         self.start_daemon()
-        dt, rc, out, err = run_cmd([ACOS, "launch", APK, "--keep", "--json"], self.env, 300)
+        dt, rc, out, err = run_cmd([Raydo, "launch", APK, "--keep", "--json"], self.env, 300)
         d = parse_json(out) or {}
         self.launch_ms = ms(self.t0, now())
         res = d.get("result") or {}
@@ -318,33 +318,33 @@ class RustVM:
         return self.first_ok
 
     def tree(self):
-        dt, rc, out, _ = run_cmd([ACOS, "observe", "--tree", "--session", "s_cli", "--json"], self.env)
+        dt, rc, out, _ = run_cmd([Raydo, "observe", "--tree", "--session", "s_cli", "--json"], self.env)
         d = parse_json(out) or {}
         nodes = ((d.get("result") or {}).get("tree") or {}).get("nodes")
         return dt, rc == 0 and nodes is not None, find_count(nodes), nodes
 
     def shot(self):
         p = os.path.join(SHOTS, f"{self.label}.png")
-        dt, rc, _, _ = run_cmd([ACOS, "observe", "--screenshot", p, "--session", "s_cli", "--json"], self.env)
+        dt, rc, _, _ = run_cmd([Raydo, "observe", "--screenshot", p, "--session", "s_cli", "--json"], self.env)
         return dt, rc == 0 and os.path.exists(p) and os.path.getsize(p) > 0
 
     def tap(self):
-        dt, rc, out, _ = run_cmd([ACOS, "tap", "--text", "Increment", "--session", "s_cli", "--json"], self.env)
+        dt, rc, out, _ = run_cmd([Raydo, "tap", "--text", "Increment", "--session", "s_cli", "--json"], self.env)
         res = (parse_json(out) or {}).get("result") or {}
         return dt, rc == 0 and bool(res.get("accepted")), bool(res.get("state_changed"))
 
     def reset(self):
         # `session reset` drops the VM (state_reset=true) but does not relaunch, so reset-to-ready
         # is reset + relaunch to a fresh first frame. Scope = whole task (VM).
-        dt1, rc1, out1, _ = run_cmd([ACOS, "session", "reset", "--session", "s_cli", "--json"], self.env, 300)
+        dt1, rc1, out1, _ = run_cmd([Raydo, "session", "reset", "--session", "s_cli", "--json"], self.env, 300)
         reset_ok = rc1 == 0 and bool((parse_json(out1) or {}).get("result", {}).get("state_reset"))
-        dt2, rc2, out2, _ = run_cmd([ACOS, "launch", APK, "--keep", "--json"], self.env, 300)
+        dt2, rc2, out2, _ = run_cmd([Raydo, "launch", APK, "--keep", "--json"], self.env, 300)
         res = (parse_json(out2) or {}).get("result") or {}
         relaunch_ok = rc2 == 0 and (res.get("reached_stage") or res.get("stage_reached")) == "first_frame"
         return dt1 + dt2, reset_ok and relaunch_ok
 
     def stop(self):
-        run_cmd([ACOS, "session", "destroy", "--session", "s_cli"], self.env, 60)
+        run_cmd([Raydo, "session", "destroy", "--session", "s_cli"], self.env, 60)
         if self.proc and self.proc.poll() is None:
             try:
                 os.killpg(self.proc.pid, signal.SIGTERM)
@@ -380,15 +380,15 @@ class Art:
         log = open(os.path.join(LOGS, f"{self.label}.log"), "w")
         self.t0 = now()
         # stdin is a pipe we keep open for the session's life: under guarded.sh the driver's
-        # stdin is /dev/null, and acos-art treats stdin EOF as a shutdown (SIGTERM to itself).
+        # stdin is /dev/null, and raydo-art treats stdin EOF as a shutdown (SIGTERM to itself).
         self.proc = subprocess.Popen(
-            [ACOS_ART, "session", "--apk", APK, "--out", self.outdir, "--session-id", self.sid,
+            [RAYDO_ART, "session", "--apk", APK, "--out", self.outdir, "--session-id", self.sid,
              "--socket", self.sock, "--timeout", str(IDLE)],
             cwd=ROOT, stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
         deadline = time.time() + 180
         while True:
             if self.proc.poll() is not None:
-                raise RuntimeError(f"acos-art session exited rc={self.proc.returncode}")
+                raise RuntimeError(f"raydo-art session exited rc={self.proc.returncode}")
             c = socket.socket(socket.AF_UNIX)
             c.settimeout(180)
             try:
@@ -398,7 +398,7 @@ class Art:
             except (FileNotFoundError, ConnectionRefusedError):
                 c.close()
                 if time.time() > deadline:
-                    raise RuntimeError("acos-art session socket never accepted")
+                    raise RuntimeError("raydo-art session socket never accepted")
                 time.sleep(0.02)
         # The socket is bound only after the guest's ready line (frame 1 published).
         dt, reply = self.req({"cmd": "tree"})
@@ -415,7 +415,7 @@ class Art:
             while b"\n" not in self.buf:
                 d = self.conn.recv(1 << 20)
                 if not d:
-                    raise RuntimeError("acos-art session closed the socket")
+                    raise RuntimeError("raydo-art session closed the socket")
                 self.buf += d
             line, _, self.buf = self.buf.partition(b"\n")
             try:
@@ -630,15 +630,15 @@ def make_art_factory():
 
 # ---------------------------------------------------------------- one-shot rows
 def oneshot_rust(reps):
-    env = dict(os.environ, ACOS_CACHE_DIR=CACHE)
+    env = dict(os.environ, RAYDO_CACHE_DIR=CACHE)
     rows = []
     for i in range(reps):
         p = os.path.join(SHOTS, f"oneshot{i}.png")
-        dt, rc, out, err = run_cmd([ACOS, "observe", "--apk", APK, "--screenshot", p, "--json"], env, 300)
+        dt, rc, out, err = run_cmd([Raydo, "observe", "--apk", APK, "--screenshot", p, "--json"], env, 300)
         d = parse_json(out) or {}
         ok = rc == 0 and os.path.exists(p) and os.path.getsize(p) > 0
         rows.append({"wall_ms": dt, "ok": ok, "stage": (d.get("result") or {}).get("stage_reached")})
-    return {"cmd": "acos observe --apk counter.apk --screenshot (launch + frame + PNG, one process)",
+    return {"cmd": "raydo observe --apk counter.apk --screenshot (launch + frame + PNG, one process)",
             "wall_ms": stats([r["wall_ms"] for r in rows]),
             "verified": sum(1 for r in rows if r["ok"] and r["stage"] == "first_frame"), "n": reps}
 
@@ -648,12 +648,12 @@ def oneshot_art(reps):
     for i in range(reps):
         d_out = os.path.join(OUT, "render-app", f"r{i}")
         os.makedirs(d_out, exist_ok=True)
-        dt, rc, out, err = run_cmd([ACOS_ART, "render-app", "--apk", APK, "--out", d_out, "--json"], os.environ, 300)
+        dt, rc, out, err = run_cmd([RAYDO_ART, "render-app", "--apk", APK, "--out", d_out, "--json"], os.environ, 300)
         d = parse_json(out) or {}
         ok = rc == 0 and d.get("outcome") == "ok" and d.get("frame") and os.path.exists(d["frame"])
         rows.append({"wall_ms": dt, "guest_wall_ms": d.get("wall_ms"), "peak_rss_mb": d.get("peak_rss_mb"),
                      "md5": d.get("frame_md5"), "nodes": d.get("nodes"), "ok": bool(ok)})
-    return {"cmd": "acos-art render-app --apk counter.apk --out DIR --json (one process, one frame)",
+    return {"cmd": "raydo-art render-app --apk counter.apk --out DIR --json (one process, one frame)",
             "wall_ms": stats([r["wall_ms"] for r in rows]),
             "guest_wall_ms": stats([r["guest_wall_ms"] for r in rows if r["guest_wall_ms"] is not None]),
             "peak_rss_mb": stats([r["peak_rss_mb"] for r in rows if r["peak_rss_mb"] is not None]),
@@ -679,7 +679,7 @@ def sha256(path):
 
 
 def provenance():
-    binp = ACOS if ENGINE == "rust-vm" else ACOS_ART
+    binp = Raydo if ENGINE == "rust-vm" else RAYDO_ART
     used, pct, total = meminfo()
     with open("/proc/loadavg") as f:
         load = f.read().split()[:3]
@@ -694,7 +694,7 @@ def provenance():
         "apk_sha256_16": sha256(APK)[:16],
         "host": {"mem_total_mib": round(total, 1), "mem_used_pct_at_start": round(pct, 2),
                  "loadavg_1_5_15": load, "nproc": os.cpu_count()},
-        "fidelity": ("native-runtime (ACOS Rust VM executes the code; NOT ART-verified)"
+        "fidelity": ("native-runtime (Raydo Rust VM executes the code; NOT ART-verified)"
                      if ENGINE == "rust-vm" else
                      "real-art (dalvikvm64 from API-34 APEX in bwrap mini-root; NOT a device/emulator run)"),
         "memory_type": "PSS sum over each agent's process tree (smaps_rollup); host = MemTotal-MemAvailable",
@@ -712,7 +712,7 @@ def main():
         warm = RustVM("warm")
         try:
             warm.start_daemon()
-            run_cmd([ACOS, "launch", APK, "--keep", "--json"], warm.env, 300)
+            run_cmd([Raydo, "launch", APK, "--keep", "--json"], warm.env, 300)
         finally:
             warm.stop()
         # Fixed core: a fresh daemon with ZERO sessions, boot cache warm.
@@ -723,19 +723,19 @@ def main():
             pss, priv, rss, npr = sum_mem(core.roots())
             result["core"] = {"pss_mib": round(pss, 2), "private_dirty_mib": round(priv, 2),
                               "rss_mib": round(rss, 2), "procs": npr,
-                              "note": "fresh idle `acos serve` daemon, zero sessions, boot cache warm"}
+                              "note": "fresh idle `raydo serve` daemon, zero sessions, boot cache warm"}
         finally:
             core.stop()
         if COLD:
             lvl = run_level(1, make_rv_factory(True), "cold", cold=True)
-            lvl["note"] = "cold control: ACOS_NO_BOOT_CACHE=1 (first launch, no boot-image cache)"
+            lvl["note"] = "cold control: RAYDO_NO_BOOT_CACHE=1 (first launch, no boot-image cache)"
             result["levels"].append(lvl)
         for n in NS:
             result["levels"].append(run_level(n, make_rv_factory(False), f"n{n}r"))
         result["oneshot"] = oneshot_rust(max(REPS, 3))
     else:
         result["core"] = {"pss_mib": 0.0, "note": "not applicable: no resident core; every agent is its own "
-                                                 "acos-art session process (bwrap + dalvikvm64)"}
+                                                 "raydo-art session process (bwrap + dalvikvm64)"}
         result["unsupported"].append({"row": "cold control (boot cache off)",
                                       "reason": "no ART boot-cache switch; launch is always the session path"})
         for n in NS:
@@ -816,7 +816,7 @@ if __name__ == "__main__":
 PY
 "$ROOT/tools/guard/guarded.sh" --mem "$MEM" --time "$TIME" -- \
     python3 -I "$OUT/driver.py" "$ENGINE" "$ROOT" "$OUT" "$NS" "$REPS" "$COLD" "$RAM_MAX" "$RAM_HARD" \
-    "$TIME" "$APK" "$ACOS" "$ACOS_ART"
+    "$TIME" "$APK" "$Raydo" "$RAYDO_ART"
 rc=$?
 echo "bench.sh: $ENGINE done rc=$rc out=$OUT" >&2
 exit "$rc"

@@ -38,7 +38,7 @@
 #
 # Both are selected by the generated `BuildVariant` class (the template's
 # `BuildConfig` stand-in). The Metro address is RN's own `debug_http_host`
-# preference, defaulting to `localhost:8081` (`ACOS_RN_METRO_HOST` overrides);
+# preference, defaulting to `localhost:8081` (`RAYDO_RN_METRO_HOST` overrides);
 # see `MainApplication.onCreate` for why it is not the stock-emulator alias.
 # Standard fix: keep the address in one place — the pref the app writes — so a
 # scenario can point the same APK at another port without a rebuild.
@@ -46,9 +46,9 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
-if [ -z "${ACOS_GUARDED:-}" ]; then
+if [ -z "${RAYDO_GUARDED:-}" ]; then
     exec "$ROOT/tools/guard/guarded.sh" --mem 6G --time 1800 -- \
-        env ACOS_GUARDED=1 "$0" "$@"
+        env RAYDO_GUARDED=1 "$0" "$@"
 fi
 
 SDK="${ANDROID_HOME:-$HOME/Android/Sdk}"
@@ -144,9 +144,9 @@ esac
 
 # The Metro address the debug variant asks the dev server for. It is written
 # into the app's `debug_http_host` preference (RN's documented knob), so the
-# scenario can change it without a rebuild; `localhost` is what ACOS's
+# scenario can change it without a rebuild; `localhost` is what Raydo's
 # host-port opt-in (the `adb reverse` equivalent) makes reachable.
-METRO_HOST="${ACOS_RN_METRO_HOST:-localhost:8081}"
+METRO_HOST="${RAYDO_RN_METRO_HOST:-localhost:8081}"
 
 # ---------------------------------------------------------------------------
 # preconditions
@@ -173,7 +173,7 @@ mkdir -p "$OUT_DIR"
 # ---------------------------------------------------------------------------
 log "resolving dependency closure"
 deps_rc=0
-ACOS_RN_AAR_DIR="$CACHE/aar" python3 "$ROOT/tools/build/rn-hello-deps.py" > "$WORK/deps.txt" 2>"$WORK/deps.log" || deps_rc=$?
+RAYDO_RN_AAR_DIR="$CACHE/aar" python3 "$ROOT/tools/build/rn-hello-deps.py" > "$WORK/deps.txt" 2>"$WORK/deps.log" || deps_rc=$?
 cat "$WORK/deps.log"
 [ "$deps_rc" -eq 0 ] || die "dependency resolution left required artifacts without a file"
 [ -s "$WORK/deps.txt" ] || die "dependency resolution produced nothing"
@@ -352,8 +352,8 @@ build_variant x86_64 x86_64 "$OUT_DIR/$APK_NAME"
 
 # optional arm64 reference variant for the physical phone (ARM CPU)
 if [ "$DEBUG" = 1 ]; then
-    :   # the debug variant is the emulator loop only (ACOS is x86_64)
-elif [ "${ACOS_RN_ARM64:-1}" = "1" ]; then
+    :   # the debug variant is the emulator loop only (Raydo is x86_64)
+elif [ "${RAYDO_RN_ARM64:-1}" = "1" ]; then
     build_variant arm64 arm64-v8a "$OUT_DIR/rn-hello-arm64.apk"
 fi
 

@@ -4,7 +4,7 @@
 Estimates are of *virtual* mapping size (end-start), which for anonymous
 reservations (cfi shadow, scudo reserves, dalvik region space) is much larger
 than RSS.  File-backed categories (apk/jar, dex/oat/art, .so, fonts,
-ashmem/memfd) are the ones relevant to the ACOS memory comparison.
+ashmem/memfd) are the ones relevant to the Raydo memory comparison.
 
 CLI: summarize_maps.py <maps-file> <memory.json> <key>
 """

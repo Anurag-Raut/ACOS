@@ -1,6 +1,6 @@
 # Expected-difference allowlist for tools/parity/run-parity.sh.
 #
-# Every entry here is a difference the harness EXPECTS between ACOS's ART
+# Every entry here is a difference the harness EXPECTS between Raydo's ART
 # session (Android 14 / API 34 image, 1080x2400 @ 420 dpi, offscreen) and the
 # moto g35 (Android 15 / API 35, 1080x2400 @ 400 dpi, 1080x2400 physical).
 # An entry is a documented platform difference, not a pass: the reports still
@@ -16,7 +16,7 @@
 #                  (id:<resource-id>, text:<text>, desc:<desc>, class:<class>)
 #   field          glob on the compared field (text, enabled, checked, ...)
 #   explained_by   only when the comparator attached that explanation
-#   acos_visible   only when the ACOS node's own `visible` flag is this value
+#   raydo_visible   only when the Raydo node's own `visible` flag is this value
 #   spans_display  the node fills the whole display on both sides
 #   max_delta_dp   only bounds differences whose largest edge delta is <= this
 #
@@ -34,7 +34,7 @@ entries:
       kind: bounds_changed
       spans_display: true
     reason: >-
-      The phone is 1080x2400 @400dpi = 432x960dp; the ACOS reference session is
+      The phone is 1080x2400 @400dpi = 432x960dp; the Raydo reference session is
       1080x2400 @420dpi = 411x914dp. A node that spans the display (the window
       root) necessarily has a different dp extent. Bounds are compared in dp so
       that dp-sized children match exactly; this single entry covers the one
@@ -46,7 +46,7 @@ entries:
       explained_by: display_width
     reason: >-
       A match_parent or right-aligned node follows the display's dp width: the
-      phone's display is 432 dp wide and the ACOS reference session's is 411 dp
+      phone's display is 432 dp wide and the Raydo reference session's is 411 dp
       (both 1080 px, 400 vs 420 dpi), so such a node is up to 20.6 dp wider or
       sits up to 20.6 dp further right. The comparator only marks a node with
       `display_width` when its anchored dp margin(s) to the display edge match
@@ -58,7 +58,7 @@ entries:
       explained_by: display_height
     reason: >-
       The same density property on the vertical axis: the phone's display is
-      960 dp tall, the ACOS reference session's 914 dp (both 2400 px, 400 vs
+      960 dp tall, the Raydo reference session's 914 dp (both 2400 px, 400 vs
       420 dpi). A node anchored to the bottom edge shifts by that difference
       while keeping its dp height.
 
@@ -75,7 +75,7 @@ entries:
       API 35 draws the app window edge-to-edge (bottom == display bottom);
       the API-34 image ends the app window above the navigation bar. The
       comparator marks a full-width node that reaches the phone's display
-      bottom but not ACOS's as `edge_to_edge`; the app's own dp layout inside
+      bottom but not Raydo's as `edge_to_edge`; the app's own dp layout inside
       it still has to match. Evidence: fixtures/reference-device/COMPARISON.md
       ("API 35 vs API 34 ... shift the content origin").
 
@@ -108,7 +108,7 @@ entries:
   - id: recorded-capture-tool-scope
     match:
       phone_source: "recorded-*"
-      kind: extra_in_acos
+      kind: extra_in_raydo
       node:
         - "id:android:id/action_bar_container"
         - "id:android:id/action_bar"
@@ -116,7 +116,7 @@ entries:
         - "id:android:id/statusBarBackground"
         - "id:android:id/navigationBarBackground"
         # In-dialog framework chrome the agent-device snapshot prunes but the
-        # live `uiautomator dump` and ACOS both expose (COMPARISON.md lists
+        # live `uiautomator dump` and Raydo both expose (COMPARISON.md lists
         # exactly these ids as `element_absent_on_device`).
         - "id:android:id/topPanel"
         - "id:android:id/title_template"
@@ -125,7 +125,7 @@ entries:
         - "class:com.android.internal.widget.ButtonBarLayout"
         # The dialog's ScrollView wraps its content in a LinearLayout that the
         # agent-device snapshot does not expose (the framework child is real:
-        # ACOS runs the same AlertController). Live `uiautomator dump` shows it.
+        # Raydo runs the same AlertController). Live `uiautomator dump` shows it.
         - "class:container@id:android:id/scrollView#0"
     reason: >-
       The recorded agent-device accessibility snapshot does not expose the
@@ -137,18 +137,18 @@ entries:
       results/handoff/PARITY1/ (uiautomator lists statusBarBackground).
 
   # ---------------------------------------------------------------------
-  # Nodes ACOS itself marks as not visible. Both capture tools omit invisible
+  # Nodes Raydo itself marks as not visible. Both capture tools omit invisible
   # zero-area framework nodes, so their absence is not an agent-visible
-  # difference -- and only nodes ACOS says are invisible are covered.
+  # difference -- and only nodes Raydo says are invisible are covered.
   # ---------------------------------------------------------------------
-  - id: acos-invisible-node
+  - id: raydo-invisible-node
     match:
-      kind: extra_in_acos
-      acos_visible: false
+      kind: extra_in_raydo
+      raydo_visible: false
     reason: >-
-      ACOS's tree exposes framework nodes it marks `visible: false` (a
+      Raydo's tree exposes framework nodes it marks `visible: false` (a
       zero-width ActionMenuView overflow menu, a collapsed
       ActionBarContextView). Neither `uiautomator dump` nor agent-device
       reports a node with no visible area, so the phone has no counterpart.
-      An agent cannot see or act on these; the entry is limited to nodes ACOS
+      An agent cannot see or act on these; the entry is limited to nodes Raydo
       itself marks invisible.

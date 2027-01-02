@@ -6,7 +6,7 @@ human path. The adb / T3 compatibility work stays parked in PR #5.
 
 ## 1. Goal
 
-A human can open a window on any live ACOS session and use it like an emulator
+A human can open a window on any live Raydo session and use it like an emulator
 window:
 - watch the screen live and smoothly;
 - tap, drag, long-press, scroll and type;
@@ -14,7 +14,7 @@ window:
 
 Agents keep driving the same session at the same time.
 
-The window is the existing `acos view` page (`docs/LIVE_VIEW.md` §8), made interactive.
+The window is the existing `raydo view` page (`docs/LIVE_VIEW.md` §8), made interactive.
 It opens in any local browser **and in T3 Code's built-in browser tab**, so it works
 inside T3 with no T3-side support and nothing to configure.
 
@@ -28,8 +28,8 @@ inside T3 with no T3-side support and nothing to configure.
 
 ## 3. User flow
 
-1. `acos view` prints `http://127.0.0.1:<port>/?t=<token>` (unchanged), or
-   `acos view --open` opens it in the default browser.
+1. `raydo view` prints `http://127.0.0.1:<port>/?t=<token>` (unchanged), or
+   `raydo view --open` opens it in the default browser.
 2. The page lists live sessions by name. The name comes from `device_name` when the
    agent set one, otherwise `<app label> · <session_id>`.
 3. Click a session. The live screen fills the window at the correct aspect ratio,
@@ -54,7 +54,7 @@ inside T3 with no T3-side support and nothing to configure.
   - `{"t":"key","code":"KEYCODE_BACK","phase":"down|up"}` for hardware keys and keys
     with no character.
   - `{"t":"text","s":"hello"}` for typed characters, delivered through the focused
-    editor's InputConnection, like `acos_text`.
+    editor's InputConnection, like `raydo_text`.
   - `{"t":"rotate","rotation":0|1|2|3}`.
 - **Hub → session.** The hub sends each message on the session's existing input path:
   the same `InputDispatch` as the agent tools, with `source: panel`. There is **no new
@@ -62,7 +62,7 @@ inside T3 with no T3-side support and nothing to configure.
   human drag is a real MotionEvent sequence and never collapses into a tap.
 - **Ordering.** Messages for one session are applied in order by one worker. A
   disconnect in the middle of a gesture sends `cancel`.
-- **Verify runs are watch-only.** For a session owned by `acos verify`, input is
+- **Verify runs are watch-only.** For a session owned by `raydo verify`, input is
   refused with a visible "watch-only: verify run" banner, and the feed records it.
   This is the rule PR #5 implemented.
 
@@ -99,12 +99,12 @@ Port these as small, focused commits onto a fresh branch from `main`, keeping th
 - `source` labels in the input/event feed (`input_dispatch.rs`, `input_channel.rs`) and
   the panel input path;
 - verify-run watch-only enforcement (`adb/verify_view.rs` logic, minus adb);
-- `device_name` on `acos_launch` (MCP + CLI) and its sanitising;
+- `device_name` on `raydo_launch` (MCP + CLI) and its sanitising;
 - live-view fixes: flush pending bytes on an idle screen (CR #4), private 0700 runtime
   dirs (CR #0) where the same code paths are touched.
 
 Do **not** port the adb endpoint, the slot allocator, the shell translator,
-`acos-devbridge`, gRPC, tonic/prost, or the RGB888 format.
+`raydo-devbridge`, gRPC, tonic/prost, or the RGB888 format.
 
 ## 6. Acceptance (definition of done)
 
@@ -118,7 +118,7 @@ Do **not** port the adb endpoint, the slot allocator, the shell translator,
    - rotate changes the display size.
 2. Input arrives labelled `source: panel`, agent tool input `source: agent`, both
    visible in `/api/events`.
-3. A verify run under `acos view` refuses input; its verdict is unchanged.
+3. A verify run under `raydo view` refuses input; its verdict is unchanged.
 4. Token, Host check and cap are enforced on `/api/input`: wrong token → 403, wrong
    Host → 403.
 5. Gesture fidelity: a drag delivers at least N MOVE events with monotonic
@@ -126,7 +126,7 @@ Do **not** port the adb endpoint, the slot allocator, the shell translator,
    point).
 6. Latency: input-to-frame p50/p95, measured by a harness that sends a tap and waits
    for the next frame whose pixels changed, 50 reps. Targets §4.2.
-7. Benchmarks: `acos_bench.py --phase memory` plus the latency lattice, against
+7. Benchmarks: `raydo_bench.py --phase memory` plus the latency lattice, against
    v0.4.1, 4 interleaved reps, within noise; idle CPU unchanged with a page open and idle.
 8. `tools/verify/check-layout.sh` passes; only `.md` reports are committed.
 
@@ -147,11 +147,11 @@ hub URL in T3's browser tab):
 | 2 | Hub `/api/input` WebSocket: auth, Host check, cap, per-session ordered worker → InputDispatch (tap/touch stream/key/text/rotate) | acceptance 1 (tap, text, BACK), 2, 4 |
 | 3 | Page UI: pointer→touch stream, wheel→scroll, keyboard→key/text, toolbar, session names, verify banner; full-size frames while interacting | acceptance 1 (drag, long press, rotate), 3, 5 |
 | 4 | Latency harness + tuning (full-size 1.0x PNG, fps 30 while interacting); benchmarks | acceptance 6, 7 |
-| 5 | ADR (amends ADR-0027 §5: `acos view` accepts input, local + token-gated, labelled `panel`); docs (LIVE_VIEW.md §8, agent guide); report `results/handoff/HUMANVIEW1/REPORT.md`; live E2E in T3's browser tab; open PR to `main` (not draft, not merged by agents) | acceptance 8 + E2E screenshots |
+| 5 | ADR (amends ADR-0027 §5: `raydo view` accepts input, local + token-gated, labelled `panel`); docs (LIVE_VIEW.md §8, agent guide); report `results/handoff/HUMANVIEW1/REPORT.md`; live E2E in T3's browser tab; open PR to `main` (not draft, not merged by agents) | acceptance 8 + E2E screenshots |
 
 ## 8. Decision changes
 
-- ADR-0027 §5 ("the viewer is view-only") is amended by a new ADR. `acos view` may
+- ADR-0027 §5 ("the viewer is view-only") is amended by a new ADR. `raydo view` may
   send input: local only, token-gated, every event labelled `source: panel`, refused
   for verify runs. This is the same rule PR #5's ADR-0033 set for the gRPC path, now
   applied to the page.

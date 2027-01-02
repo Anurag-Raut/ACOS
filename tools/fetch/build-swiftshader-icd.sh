@@ -10,7 +10,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-CACHE="${ACOS_SWIFTSHADER_CACHE:-$ROOT/.cache/swiftshader}"
+CACHE="${RAYDO_SWIFTSHADER_CACHE:-$ROOT/.cache/swiftshader}"
 OUT="$CACHE/vulkan.pastel.so"
 FORCE=0
 JOBS="${CARGO_BUILD_JOBS:-8}"
@@ -195,7 +195,7 @@ PATCH
 SRC="$CACHE/src"
 BUILD="$CACHE/build"
 GEN="$CACHE/gen"
-STAMP="$SRC/.acos-swiftshader-stamp"
+STAMP="$SRC/.raydo-swiftshader-stamp"
 WANT_STAMP="$SWIFTSHADER_COMMIT patch-1"
 if [ "$FORCE" -eq 1 ] || [ ! -f "$STAMP" ] || [ "$(cat "$STAMP" 2>/dev/null)" != "$WANT_STAMP" ]; then
     rm -rf "$SRC" "$BUILD" "$GEN"

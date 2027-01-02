@@ -1,23 +1,23 @@
 #!/usr/bin/env bash
-# Register the ACOS MCP server with coding agents.
+# Register the Raydo MCP server with coding agents.
 #
 #   tools/release/register-mcp.sh [--prefix DIR] [--scope user|local|project]
-#                                 [--acos-bin PATH] [--acos-mcp-bin PATH]
+#                                 [--raydo-bin PATH] [--raydo-mcp-bin PATH]
 #                                 [--allowed-roots PATH[:PATH...]] [--dry-run]
 #
 # What it does:
-#   * `claude mcp add` (Claude Code) with the ACOS binaries and the roots an
+#   * `claude mcp add` (Claude Code) with the Raydo binaries and the roots an
 #     agent may read APKs/scenarios from;
 #   * prints the equivalent `mcpServers` JSON for every other MCP client.
 #
-# Which binaries: an installed ACOS wins. When `<prefix>/bin/acos` and
-# `<prefix>/bin/acos-mcp` both exist (default prefix: $ACOS_PREFIX, else
+# Which binaries: an installed Raydo wins. When `<prefix>/bin/raydo` and
+# `<prefix>/bin/raydo-mcp` both exist (default prefix: $RAYDO_PREFIX, else
 # ~/.local; or --prefix) they are registered, because those wrappers export
-# ACOS_HOME pinned to the versioned install root, so the server and every `acos`
+# RAYDO_HOME pinned to the versioned install root, so the server and every `raydo`
 # it spawns read the installed tree from any directory. Only when no install is
 # present does it fall back to `<checkout>/target/release/*` (then PATH).
 #
-# Why ACOS_ALLOWED_ROOTS defaults to $HOME: the server refuses every path
+# Why RAYDO_ALLOWED_ROOTS defaults to $HOME: the server refuses every path
 # argument that does not resolve under an allowed root (`UNSAFE_PATH`). An agent
 # working in a *different* repository (for example ~/Projects/refapp) has to pass
 # that repo's APK and scenario paths, so a single project root is not enough.
@@ -29,10 +29,10 @@
 set -euo pipefail
 
 scope=user
-prefix="${ACOS_PREFIX:-$HOME/.local}"
-acos_bin=""
-acos_mcp_bin=""
-allowed_roots="${ACOS_ALLOWED_ROOTS:-$HOME}"
+prefix="${RAYDO_PREFIX:-$HOME/.local}"
+raydo_bin=""
+raydo_mcp_bin=""
+allowed_roots="${RAYDO_ALLOWED_ROOTS:-$HOME}"
 dry_run=0
 artifacts_dir=""
 bin_source=""
@@ -47,8 +47,8 @@ while [ $# -gt 0 ]; do
     --prefix) prefix=${2:?}; shift 2 ;;
     --prefix=*) prefix=${1#*=}; shift ;;
     --scope) scope=${2:?}; shift 2 ;;
-    --acos-bin) acos_bin=${2:?}; shift 2 ;;
-    --acos-mcp-bin) acos_mcp_bin=${2:?}; shift 2 ;;
+    --raydo-bin) raydo_bin=${2:?}; shift 2 ;;
+    --raydo-mcp-bin) raydo_mcp_bin=${2:?}; shift 2 ;;
     --allowed-roots) allowed_roots=${2:?}; shift 2 ;;
     --artifacts-dir) artifacts_dir=${2:?}; shift 2 ;;
     --dry-run) dry_run=1; shift ;;
@@ -59,36 +59,36 @@ done
 
 case "$scope" in user|local|project) ;; *) echo "register-mcp.sh: --scope must be user, local or project" >&2; exit 2 ;; esac
 
-# Locate the binaries. Order: explicit flag, then an installed ACOS (both
-# wrappers present under <prefix>/bin), then $ACOS_BIN/$ACOS_MCP_BIN, then this
+# Locate the binaries. Order: explicit flag, then an installed Raydo (both
+# wrappers present under <prefix>/bin), then $RAYDO_BIN/$RAYDO_MCP_BIN, then this
 # script's checkout, then PATH.
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
-if [ -z "$acos_bin" ] && [ -z "$acos_mcp_bin" ] \
-   && [ -x "$prefix/bin/acos" ] && [ -x "$prefix/bin/acos-mcp" ]; then
-  acos_bin=$prefix/bin/acos
-  acos_mcp_bin=$prefix/bin/acos-mcp
+if [ -z "$raydo_bin" ] && [ -z "$raydo_mcp_bin" ] \
+   && [ -x "$prefix/bin/raydo" ] && [ -x "$prefix/bin/raydo-mcp" ]; then
+  raydo_bin=$prefix/bin/raydo
+  raydo_mcp_bin=$prefix/bin/raydo-mcp
   bin_source="installed ($prefix)"
 fi
-if [ -z "$acos_bin" ]; then
-  if [ -n "${ACOS_BIN:-}" ]; then acos_bin=$ACOS_BIN; bin_source="ACOS_BIN"
-  elif [ -x "$here/target/release/acos" ]; then acos_bin=$here/target/release/acos; bin_source="checkout target/release"
-  elif command -v acos >/dev/null 2>&1; then acos_bin=$(command -v acos); bin_source="PATH"
-  else echo "register-mcp.sh: cannot find the acos binary (pass --acos-bin)" >&2; exit 2; fi
+if [ -z "$raydo_bin" ]; then
+  if [ -n "${RAYDO_BIN:-}" ]; then raydo_bin=$RAYDO_BIN; bin_source="RAYDO_BIN"
+  elif [ -x "$here/target/release/raydo" ]; then raydo_bin=$here/target/release/raydo; bin_source="checkout target/release"
+  elif command -v raydo >/dev/null 2>&1; then raydo_bin=$(command -v raydo); bin_source="PATH"
+  else echo "register-mcp.sh: cannot find the raydo binary (pass --raydo-bin)" >&2; exit 2; fi
 fi
-if [ -z "$acos_mcp_bin" ]; then
-  if [ -n "${ACOS_MCP_BIN:-}" ]; then acos_mcp_bin=$ACOS_MCP_BIN
-  elif [ -x "$here/target/release/acos-mcp" ]; then acos_mcp_bin=$here/target/release/acos-mcp
-  elif command -v acos-mcp >/dev/null 2>&1; then acos_mcp_bin=$(command -v acos-mcp)
-  else echo "register-mcp.sh: cannot find the acos-mcp binary (pass --acos-mcp-bin)" >&2; exit 2; fi
+if [ -z "$raydo_mcp_bin" ]; then
+  if [ -n "${RAYDO_MCP_BIN:-}" ]; then raydo_mcp_bin=$RAYDO_MCP_BIN
+  elif [ -x "$here/target/release/raydo-mcp" ]; then raydo_mcp_bin=$here/target/release/raydo-mcp
+  elif command -v raydo-mcp >/dev/null 2>&1; then raydo_mcp_bin=$(command -v raydo-mcp)
+  else echo "register-mcp.sh: cannot find the raydo-mcp binary (pass --raydo-mcp-bin)" >&2; exit 2; fi
 fi
-for bin in "$acos_bin" "$acos_mcp_bin"; do
+for bin in "$raydo_bin" "$raydo_mcp_bin"; do
   [ -x "$bin" ] || { echo "register-mcp.sh: $bin is not executable" >&2; exit 2; }
   # A relative path would break the moment the client starts the server from
   # another directory, so resolve it now.
   bin=$(cd -- "$(dirname -- "$bin")" && pwd)/$(basename -- "$bin")
 done
-acos_bin=$(cd -- "$(dirname -- "$acos_bin")" && pwd)/$(basename -- "$acos_bin")
-acos_mcp_bin=$(cd -- "$(dirname -- "$acos_mcp_bin")" && pwd)/$(basename -- "$acos_mcp_bin")
+raydo_bin=$(cd -- "$(dirname -- "$raydo_bin")" && pwd)/$(basename -- "$raydo_bin")
+raydo_mcp_bin=$(cd -- "$(dirname -- "$raydo_mcp_bin")" && pwd)/$(basename -- "$raydo_mcp_bin")
 
 # The artifacts directory must exist before the server starts: it is added to
 # the allowed roots, and a missing root cannot be canonicalised.
@@ -96,27 +96,27 @@ acos_mcp_bin=$(cd -- "$(dirname -- "$acos_mcp_bin")" && pwd)/$(basename -- "$aco
 mkdir -p "$artifacts_dir"
 
 echo "binaries  : ${bin_source:-explicit}"
-echo "acos      : $acos_bin"
-echo "acos-mcp  : $acos_mcp_bin"
+echo "raydo      : $raydo_bin"
+echo "raydo-mcp  : $raydo_mcp_bin"
 echo "roots     : $allowed_roots"
 echo "artifacts : $artifacts_dir"
 echo "scope     : $scope"
 echo
 
-cmd=(claude mcp add --scope "$scope" acos
-     --env "ACOS_BIN=$acos_bin"
-     --env "ACOS_ALLOWED_ROOTS=$allowed_roots"
-     --env "ACOS_ARTIFACTS_DIR=$artifacts_dir"
-     -- "$acos_mcp_bin")
+cmd=(claude mcp add --scope "$scope" raydo
+     --env "RAYDO_BIN=$raydo_bin"
+     --env "RAYDO_ALLOWED_ROOTS=$allowed_roots"
+     --env "RAYDO_ARTIFACTS_DIR=$artifacts_dir"
+     -- "$raydo_mcp_bin")
 
 if [ "$dry_run" = 1 ]; then
   printf 'dry run: '
   printf '%q ' "${cmd[@]}"
   printf '\n\n'
 elif command -v claude >/dev/null 2>&1; then
-  # Idempotent: drop any previous `acos` entry at this scope first, so a re-run
+  # Idempotent: drop any previous `raydo` entry at this scope first, so a re-run
   # either repairs stale paths or is a no-op for an identical registration.
-  claude mcp remove --scope "$scope" acos >/dev/null 2>&1 || true
+  claude mcp remove --scope "$scope" raydo >/dev/null 2>&1 || true
   "${cmd[@]}"
   echo
   echo "registered; check with: claude mcp list"
@@ -134,18 +134,18 @@ mcpServers entry like this:
 
 {
   "mcpServers": {
-    "acos": {
-      "command": "$acos_mcp_bin",
+    "raydo": {
+      "command": "$raydo_mcp_bin",
       "args": [],
       "env": {
-        "ACOS_BIN": "$acos_bin",
-        "ACOS_ALLOWED_ROOTS": "$allowed_roots",
-        "ACOS_ARTIFACTS_DIR": "$artifacts_dir"
+        "RAYDO_BIN": "$raydo_bin",
+        "RAYDO_ALLOWED_ROOTS": "$allowed_roots",
+        "RAYDO_ARTIFACTS_DIR": "$artifacts_dir"
       }
     }
   }
 }
 
-Then ask the agent to call acos_help (or read the resource acos://guide) before
-its first ACOS call: it returns the whole agent guide.
+Then ask the agent to call raydo_help (or read the resource raydo://guide) before
+its first Raydo call: it returns the whole agent guide.
 JSON

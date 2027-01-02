@@ -104,26 +104,26 @@ def resolve_apk(entry, apk_dir, fetch):
         return None, "fetch failed: %s" % exc
 
 
-def resolve_acos(explicit):
+def resolve_raydo(explicit):
     if explicit:
         return Path(explicit).resolve()
-    if os.environ.get("ACOS_BIN"):
-        return Path(os.environ["ACOS_BIN"]).resolve()
+    if os.environ.get("RAYDO_BIN"):
+        return Path(os.environ["RAYDO_BIN"]).resolve()
     roots = []
     if os.environ.get("CARGO_TARGET_DIR"):
         roots.append(Path(os.environ["CARGO_TARGET_DIR"]) / "release")
     roots.extend([REPO / ".cache/target/release", REPO / "target/release",
                   REPO / "target/debug"])
     for root in roots:
-        candidate = root / "acos"
+        candidate = root / "raydo"
         if candidate.is_file():
             return candidate.resolve()
-    return (roots[0] / "acos")
+    return (roots[0] / "raydo")
 
 
-def run_cli(acos, args, env, timeout):
+def run_cli(raydo, args, env, timeout):
     try:
-        proc = subprocess.run([str(acos), *args], env=env, capture_output=True,
+        proc = subprocess.run([str(raydo), *args], env=env, capture_output=True,
                               text=True, timeout=timeout)
         out = proc.stdout or ""
         env_doc = None
@@ -240,7 +240,7 @@ def tree_nodes(envelope):
 
 # Read every node of the observed tree from `tree_path`. An oversized `--full`
 # reply falls back to a compact inline list that drops unlabelled non-clickable
-# nodes, but `acos session tap` still matches those. Returns [] when absent.
+# nodes, but `raydo session tap` still matches those. Returns [] when absent.
 def full_tree_nodes(envelope):
     result = (envelope or {}).get("result")
     path = result.get("tree_path") if isinstance(result, dict) else None
@@ -1645,7 +1645,7 @@ def prove_periodic_queue(samples):
     return {"frames": len(samples), "reason": "queue"}
 
 
-def sample_endless_animation_frames(acos, env, entry, timeout):
+def sample_endless_animation_frames(raydo, env, entry, timeout):
     samples = []
     for index in range(ENDLESS_ANIMATION_FRAME_COUNT):
         if index:
@@ -1656,7 +1656,7 @@ def sample_endless_animation_frames(acos, env, entry, timeout):
         path = screenshot_path(env, entry.get("name"))
         path.unlink(missing_ok=True)
         _rc, sample_env, _err, sample_to = run_cli(
-            acos, ["session", "observe", "--session", "s_cli", "--screenshot",
+            raydo, ["session", "observe", "--session", "s_cli", "--screenshot",
                    str(path), "--tree", "--full", "--json"], env,
             min(timeout, 120))
         ok, _code, _message = env_status(sample_env, sample_to)
@@ -1701,8 +1701,8 @@ def final_outcome(node_count, placeholder, taps):
     return "works", "-", "launched, tree %d nodes, %d tap(s) OK" % (node_count, taps)
 
 
-# Return the nodes `acos session tap` matches for an unindexed selector. This
-# mirrors Selector::accepts_node and UiTree::find_all in acos-protocol/src/ui.rs:
+# Return the nodes `raydo session tap` matches for an unindexed selector. This
+# mirrors Selector::accepts_node and UiTree::find_all in raydo-protocol/src/ui.rs:
 # user-visible nodes only, exact field match, document order. The position in
 # this list is the 0-based `--index` value.
 def selector_matches(nodes, flag, value):
@@ -1734,7 +1734,7 @@ def unambiguous_selector(full_nodes, target, args, bounds):
 
 
 # Pick up to two tap selectors, largest clickable node first. `full_nodes` is the
-# tree `acos session tap` resolves against. The compact list keeps every visible
+# tree `raydo session tap` resolves against. The compact list keeps every visible
 # clickable node in document order, so the n-th one is the same node in both.
 # `None` means that `nodes` is the complete tree. An empty list means that the
 # complete tree is unknown: no `--index` is computed, and an ambiguous selector
@@ -1795,15 +1795,15 @@ def process_has_runtime(pid, runtime):
         env = Path("/proc/%d/environ" % int(pid)).read_bytes()
     except OSError:
         return False
-    return ("ACOS_RUNTIME_DIR=" + str(runtime)).encode() in env.split(b"\0")
+    return ("RAYDO_RUNTIME_DIR=" + str(runtime)).encode() in env.split(b"\0")
 
 
 def serve_pids(runtime):
-    """Return the PIDs of every `acos serve` that uses this sweep's runtime directory.
+    """Return the PIDs of every `raydo serve` that uses this sweep's runtime directory.
 
     A launch client that times out can auto-start a daemon without reporting its PID.
-    Host helpers such as `acos-netd serve` inherit the variable but serve other
-    sweeps too, so only the `acos` program counts.
+    Host helpers such as `raydo-netd serve` inherit the variable but serve other
+    sweeps too, so only the `raydo` program counts.
     """
     pids = set()
     for proc in Path("/proc").glob("[0-9]*"):
@@ -1811,7 +1811,7 @@ def serve_pids(runtime):
             argv = (proc / "cmdline").read_bytes().split(b"\0")
         except OSError:
             continue
-        if (os.path.basename(argv[0]) == b"acos" and b"serve" in argv[1:]
+        if (os.path.basename(argv[0]) == b"raydo" and b"serve" in argv[1:]
                 and process_has_runtime(proc.name, runtime)):
             pids.add(int(proc.name))
     return pids
@@ -1836,9 +1836,9 @@ def stop_daemon(pids, runtime):
             return
 
 
-def start_daemon(acos, env, pids):
+def start_daemon(raydo, env, pids):
     _rc, reply, _err, _timed_out = run_cli(
-        acos, ["serve", "--detach", "--json", "--engine", "art",
+        raydo, ["serve", "--detach", "--json", "--engine", "art",
                "--idle-timeout", "120"], env, 60)
     if isinstance(reply, dict):
         for key in ("pid", "daemon_pid"):
@@ -1855,23 +1855,23 @@ def launch_may_be_pending(code, timed_out):
     return timed_out or "TIMEOUT" in str(code) or code in ("NO_JSON", "INTERNAL")
 
 
-def end_session(acos, env, pids, pending=False):
+def end_session(raydo, env, pids, pending=False):
     """Destroy the Session. Restart the daemon if a launch is pending or destroy fails."""
     if not pending:
         try:
             _rc, reply, _err, timed_out = run_cli(
-                acos, ["session", "destroy", "--session", "s_cli", "--json"], env, 60)
+                raydo, ["session", "destroy", "--session", "s_cli", "--json"], env, 60)
             if env_status(reply, timed_out)[0]:
                 return
         except Exception:
             pass
-    stop_daemon(pids, env["ACOS_RUNTIME_DIR"])
+    stop_daemon(pids, env["RAYDO_RUNTIME_DIR"])
     pids.clear()
-    start_daemon(acos, env, pids)
+    start_daemon(raydo, env, pids)
 
 
 def screenshot_path(env, app_name):
-    base = Path(env.get("ACOS_RUNTIME_DIR") or (REPO / ".cache"))
+    base = Path(env.get("RAYDO_RUNTIME_DIR") or (REPO / ".cache"))
     base.mkdir(parents=True, exist_ok=True)
     safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(app_name or "app")).strip("._") or "app"
     return base / ("observe-%d-%s-%d.png" % (os.getpid(), safe[:40], time.time_ns()))
@@ -1980,9 +1980,9 @@ def _log_entries(doc, keys=("logd_tail", "error_logs", "stderr_tail")):
 
 
 def parse_acoslaunch_json(text):
-    if not isinstance(text, str) or "ACOSLAUNCH " not in text:
+    if not isinstance(text, str) or "RAYDOLAUNCH " not in text:
         return None
-    idx = text.find("ACOSLAUNCH ")
+    idx = text.find("RAYDOLAUNCH ")
     brace = text.find("{", idx)
     if brace < 0:
         return None
@@ -1994,9 +1994,9 @@ def parse_acoslaunch_json(text):
 
 
 def parse_acoscrash_json(text):
-    if not isinstance(text, str) or "ACOSCRASH " not in text:
+    if not isinstance(text, str) or "RAYDOCRASH " not in text:
         return None
-    idx = text.find("ACOSCRASH ")
+    idx = text.find("RAYDOCRASH ")
     brace = text.find("{", idx)
     if brace < 0:
         return None
@@ -2176,7 +2176,7 @@ def _is_explicit_fatal_log(text):
 def _is_tombstone_line(text):
     first = text.splitlines()[0].strip() if text else ""
     return (
-        "ACOSCRASH " in text
+        "RAYDOCRASH " in text
         or _FATAL_SIGNAL_RE.search(text) is not None
         or _TOMBSTONE_FRAME_RE.search(first) is not None
         or "*** *** ***" in first
@@ -2278,8 +2278,8 @@ def apply_exit_attribution(evidence, doc, result=None):
     """Apply authoritative crash attribution from a session-exit.json document.
 
     Priority:
-      1. Structured ACOSLAUNCH payload (guest_crash_detail, then guest_crash JSON)
-      2. Native crash signal and symbol (native_crash, ACOSCRASH, guest_signal, tombstone)
+      1. Structured RAYDOLAUNCH payload (guest_crash_detail, then guest_crash JSON)
+      2. Native crash signal and symbol (native_crash, RAYDOCRASH, guest_signal, tombstone)
       3. Explicit fatal log block (FATAL EXCEPTION, E/ACRA, F/..., Fatal error in)
       4. Unknown abnormal exit (preserves exit without guessing from warnings)
 
@@ -2353,7 +2353,7 @@ def record_envelope(evidence, envelope, code, message):
                     evidence[key] = value
 
 
-# Return "hit", "built", "fallback" or another state that `acos-art` recorded in
+# Return "hit", "built", "fallback" or another state that `raydo-art` recorded in
 # live-session.json. The lean launch reply omits it. Return None when unknown.
 def boot_image_cache_state(path):
     try:
@@ -2367,27 +2367,27 @@ def boot_image_cache_state(path):
 
 
 def uses_shared_fixed_image(env):
-    mode = env.get("ACOS_ART_BOOT_IMAGE", "shared-fixed").strip().lower()
-    return mode == "shared-fixed" and "ACOS_SHARED_BOOT_IMAGE" not in env
+    mode = env.get("RAYDO_ART_BOOT_IMAGE", "shared-fixed").strip().lower()
+    return mode == "shared-fixed" and "RAYDO_SHARED_BOOT_IMAGE" not in env
 
 
-def warm_boot_image(acos, apk, env, timeout, pids):
+def warm_boot_image(raydo, apk, env, timeout, pids):
     """Launch and destroy one unmeasured Session, so no measured app builds the image.
 
-    Only `acos-art` can validate the image. The warm-up is complete when the returned
+    Only `raydo-art` can validate the image. The warm-up is complete when the returned
     `boot_image_cache` is `hit` or `built`, even if the app itself failed.
     """
     evidence = {}
     start = time.perf_counter()
     try:
         _rc, launch_env, err, timed_out = run_cli(
-            acos, ["launch", str(apk), "--engine", "art", "--keep", "--json"], env, timeout)
+            raydo, ["launch", str(apk), "--engine", "art", "--keep", "--json"], env, timeout)
         ok, code, message = env_status(launch_env, timed_out)
         result = launch_env.get("result") if isinstance(launch_env, dict) else None
         result = result if isinstance(result, dict) else {}
         if result.get("daemon_pid"):
             pids.add(int(result["daemon_pid"]))
-        end_session(acos, env, pids, not ok and launch_may_be_pending(code, timed_out))
+        end_session(raydo, env, pids, not ok and launch_may_be_pending(code, timed_out))
         collect_exit_evidence(evidence, launch_env, result.get("artifacts_dir"))
         message = message or err
     except Exception as exc:
@@ -2511,10 +2511,10 @@ def reclassify_sweep(input_path, evidence_root, json_out):
     return out_doc
 
 
-def run_app(acos, entry, apk, env, timeout, pids, evidence=None):
+def run_app(raydo, entry, apk, env, timeout, pids, evidence=None):
     evidence = {} if evidence is None else evidence
     inspect_rc, inspect_env, inspect_err, inspect_to = run_cli(
-        acos, ["inspect", str(apk), "--json"], env, min(timeout, 90))
+        raydo, ["inspect", str(apk), "--json"], env, min(timeout, 90))
     ok, code, message = env_status(inspect_env, inspect_to)
     if not ok:
         record_envelope(evidence, inspect_env, code, message or inspect_err)
@@ -2523,7 +2523,7 @@ def run_app(acos, entry, apk, env, timeout, pids, evidence=None):
 
     launch_start = time.perf_counter()
     rc, launch_env, launch_err, launch_to = run_cli(
-        acos, ["launch", str(apk), "--engine", "art", "--keep", "--json"],
+        raydo, ["launch", str(apk), "--engine", "art", "--keep", "--json"],
         env, timeout)
     evidence["launch_wall_ms"] = int(round((time.perf_counter() - launch_start) * 1000))
     artifacts_dir = None
@@ -2540,7 +2540,7 @@ def run_app(acos, entry, apk, env, timeout, pids, evidence=None):
     if not ok:
         record_envelope(evidence, launch_env, code, message or launch_err)
         result = classify(code, message, "crash")
-        end_session(acos, env, pids, launch_may_be_pending(code, launch_to))
+        end_session(raydo, env, pids, launch_may_be_pending(code, launch_to))
         collect_exit_evidence(evidence, launch_env, artifacts_dir, result=result)
         return result, code, one_line(message or launch_err)
     launch_result = launch_env.get("result") or {}
@@ -2548,7 +2548,7 @@ def run_app(acos, entry, apk, env, timeout, pids, evidence=None):
     if any(launch_result.get(key) is True for key in (
             "reused_live_session", "relaunch", "restarted_finished_task")):
         evidence["first_frame_ms"] = None
-        end_session(acos, env, pids)
+        end_session(raydo, env, pids)
         return "degraded", "SESSION_REUSED", "launch returned the Session of an earlier launch"
 
     reobserve_placeholder = has_placeholder_frame(launch_env.get("result", launch_env))
@@ -2564,7 +2564,7 @@ def run_app(acos, entry, apk, env, timeout, pids, evidence=None):
         shot_path = screenshot_path(env, entry.get("name"))
         shot_path.unlink(missing_ok=True)
         _rc, shot_env, _err, shot_to = run_cli(
-            acos, ["session", "observe", "--session", "s_cli", "--screenshot",
+            raydo, ["session", "observe", "--session", "s_cli", "--screenshot",
                    str(shot_path), "--tree", "--full", "--json"], env, min(timeout, 120))
         if not env_status(shot_env, shot_to)[0] or last_observation_problem(shot_env) is not None:
             return
@@ -2588,7 +2588,7 @@ def run_app(acos, entry, apk, env, timeout, pids, evidence=None):
         if reobserve_placeholder:
             obs_args += ["--settle-timeout-ms", str(PLACEHOLDER_SETTLE_TIMEOUT_MS)]
         _rc, obs_env, obs_err, obs_to = run_cli(
-            acos, obs_args, env, min(timeout, 120))
+            raydo, obs_args, env, min(timeout, 120))
         ok, code, message = env_status(obs_env, obs_to)
         if not ok:
             record_envelope(evidence, obs_env, code, message or obs_err)
@@ -2632,7 +2632,7 @@ def run_app(acos, entry, apk, env, timeout, pids, evidence=None):
                 break
             selector = targets[0]
             rc, tap_env, tap_err, tap_to = run_cli(
-                acos, ["session", "tap", "--session", "s_cli", *selector,
+                raydo, ["session", "tap", "--session", "s_cli", *selector,
                        "--settle", "content", "--json"], env, min(timeout, 120))
             ok, code, message = env_status(tap_env, tap_to)
             if not ok:
@@ -2652,7 +2652,7 @@ def run_app(acos, entry, apk, env, timeout, pids, evidence=None):
             shot_path = screenshot_path(env, entry.get("name"))
             shot_path.unlink(missing_ok=True)
             rc, shot_env, shot_err, shot_to = run_cli(
-                acos, ["session", "observe", "--session", "s_cli", "--screenshot",
+                raydo, ["session", "observe", "--session", "s_cli", "--screenshot",
                        str(shot_path), "--tree", "--full", "--json"], env,
                 min(timeout, 120))
             ok, code, message = env_status(shot_env, shot_to)
@@ -2710,7 +2710,7 @@ def run_app(acos, entry, apk, env, timeout, pids, evidence=None):
                     time.sleep(OBSERVATION_SETTLE_POLL_SECS)
                 continue
             for _ in range(ENDLESS_ANIMATION_ATTEMPTS):
-                samples = sample_endless_animation_frames(acos, env, entry, timeout)
+                samples = sample_endless_animation_frames(raydo, env, entry, timeout)
                 animation = prove_endless_animation(samples) if samples else None
                 periodic = None
                 if animation is None and samples:
@@ -2739,11 +2739,11 @@ def run_app(acos, entry, apk, env, timeout, pids, evidence=None):
         final_result = outcome[0]
         return outcome
     finally:
-        end_session(acos, env, pids)
+        end_session(raydo, env, pids)
         collect_exit_evidence(evidence, launch_env, artifacts_dir, result=final_result)
 
 
-def run_attempts(acos, entry, apk, env, timeout, pids, retries, image):
+def run_attempts(raydo, entry, apk, env, timeout, pids, retries, image):
     """Run one app up to `retries` + 1 times and stop at the first `works`.
 
     Return the last attempt's record, with the first result and every earlier attempt.
@@ -2756,7 +2756,7 @@ def run_attempts(acos, entry, apk, env, timeout, pids, retries, image):
     while True:
         evidence = {}
         try:
-            result, code, cause = run_app(acos, entry, apk, env, timeout, pids, evidence)
+            result, code, cause = run_app(raydo, entry, apk, env, timeout, pids, evidence)
         except Exception as exc:
             result, code, cause = "crash", "HARNESS_ERROR", one_line("%s: %s" % (type(exc).__name__, exc))
         attempt = {"result": result, "code": code or None, "cause": one_line(cause)}
@@ -2810,11 +2810,11 @@ def sweep_summary(records, retries):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description="ACOS real-app compatibility runner and offline crash re-attributor",
+        description="Raydo real-app compatibility runner and offline crash re-attributor",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Modes:\n"
-            "  Online run:  run-app-set.py [--acos PATH] [--manifest TSV] [--apk-dir DIR]\n"
+            "  Online run:  run-app-set.py [--raydo PATH] [--manifest TSV] [--apk-dir DIR]\n"
             "               [--fetch] [--controls] [--only SUBSTR,...] [--json-out FILE]\n"
             "               [--timeout SEC] [--retries N] [--keep-scratch]\n"
             "  Offline reclassify (no launch, no fetch):\n"
@@ -2822,7 +2822,7 @@ def main(argv=None):
             "               --json-out OUTPUT.json\n"
         ),
     )
-    parser.add_argument("--acos", help="acos binary path (default: ACOS_BIN or target/release/acos)")
+    parser.add_argument("--raydo", help="raydo binary path (default: RAYDO_BIN or target/release/raydo)")
     parser.add_argument("--manifest", default=str(HERE / "apps.tsv"),
                         help="TSV manifest of pinned apps (default: tools/compat/apps.tsv)")
     parser.add_argument("--apk-dir", default=str(REPO / ".cache/compat-apks"),
@@ -2857,7 +2857,7 @@ def main(argv=None):
             return 1
         return 0
 
-    acos = resolve_acos(args.acos)
+    raydo = resolve_raydo(args.raydo)
     entries = read_manifest(args.manifest)
     if args.controls:
         entries = [e for e in entries if e["sha256"] in ORIGINAL_CONTROL_SHA256S]
@@ -2872,18 +2872,18 @@ def main(argv=None):
     except OSError:
         pass
     env = dict(os.environ)
-    env["ACOS_RUNTIME_DIR"] = str(runtime)
-    env["ACOS_CACHE_DIR"] = str(scratch / "cache")
+    env["RAYDO_RUNTIME_DIR"] = str(runtime)
+    env["RAYDO_CACHE_DIR"] = str(scratch / "cache")
     # Every sweep on this checkout shares one boot image, which is read-only to
     # guests. It is outside the scratch directory. App data stays per Session.
-    boot_cache = Path(env.get("ACOS_BOOT_IMAGE_CACHE")
+    boot_cache = Path(env.get("RAYDO_BOOT_IMAGE_CACHE")
                       or REPO / ".cache" / "compat-boot-image").absolute()
     boot_cache.mkdir(mode=0o700, parents=True, exist_ok=True)
-    env["ACOS_BOOT_IMAGE_CACHE"] = str(boot_cache)
-    env["ACOS_SERVE_ARTIFACTS"] = str(scratch / "sessions")
+    env["RAYDO_BOOT_IMAGE_CACHE"] = str(boot_cache)
+    env["RAYDO_SERVE_ARTIFACTS"] = str(scratch / "sessions")
     # These select another daemon, or the Session directories of another Zygote.
     for key in list(env):
-        if key in ("ACOS_NO_DAEMON", "ACOS_SESSION_SOCKET") or key.startswith("ACOS_ZYGOTE_"):
+        if key in ("RAYDO_NO_DAEMON", "RAYDO_SESSION_SOCKET") or key.startswith("RAYDO_ZYGOTE_"):
             del env[key]
     pids = set()
     records = []
@@ -2892,8 +2892,8 @@ def main(argv=None):
     print("| App | Framework | Result | First failure code | Cause |")
     print("|---|---|---|---|---|")
     try:
-        if acos.is_file():
-            start_daemon(acos, env, pids)
+        if raydo.is_file():
+            start_daemon(raydo, env, pids)
         for entry in entries:
             apk, problem = resolve_apk(entry, args.apk_dir, args.fetch)
             if apk is None and problem != FETCH_SHA_MISMATCH:
@@ -2917,7 +2917,7 @@ def main(argv=None):
                     mismatch), flush=True)
                 continue
             if not image["ready"]:
-                warmup = warm_boot_image(acos, apk, env, args.timeout, pids)
+                warmup = warm_boot_image(raydo, apk, env, args.timeout, pids)
                 image["warmups"].append(warmup)
                 image["ready"] = warmup["boot_image_cache"] in ("hit", "built")
             record = {
@@ -2925,7 +2925,7 @@ def main(argv=None):
                 "license": entry.get("license", ""), "sha256": entry["sha256"],
             }
             record.update(run_attempts(
-                acos, entry, apk, env, args.timeout, pids, args.retries, image))
+                raydo, entry, apk, env, args.timeout, pids, args.retries, image))
             records.append(record)
             cause = record["cause"]
             if record["attempt_count"] > 1:

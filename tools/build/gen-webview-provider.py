@@ -352,7 +352,7 @@ def provider_source(name: str, iface: str, methods, implemented, members="") -> 
             desc = f"({''.join(args)}){ret}"
             body = (
                 "        throw new UnsupportedOperationException(\n"
-                f'                "ACOS WebView provider: unsupported method '
+                f'                "Raydo WebView provider: unsupported method '
                 f'{short_iface}.{method_name}{desc}");'
             )
         lines.append(
@@ -406,7 +406,7 @@ def settings_source(methods, implemented, members="") -> str:
                 "    @Override\n"
                 f"    public {ret} {name}({params}) {{\n"
                 "        throw new UnsupportedOperationException(\n"
-                '                "ACOS WebView provider: unsupported method WebSettings: '
+                '                "Raydo WebView provider: unsupported method WebSettings: '
                 f'{desc}; WIRE v1 has no message for it (see '
                 'results/handoff/WV5a/WIRE-ADDITIONS.md)");\n'
                 "    }"
@@ -434,7 +434,7 @@ def settings_source(methods, implemented, members="") -> str:
 def ws_reject(setter: str, detail: str, indent: str = "        ") -> str:
     return (
         f'{indent}throw new UnsupportedOperationException(\n'
-        f'{indent}        "ACOS WebView provider: WebSettings.{setter}(" + p0 '
+        f'{indent}        "Raydo WebView provider: WebSettings.{setter}(" + p0 '
         f'+ ") cannot be honoured: {detail}");'
     )
 
@@ -899,9 +899,9 @@ def main() -> int:
                 "        return WebViewChromiumCore.class.getClassLoader();",
         },
         members=(
-            "    static final String TAG = \"ACOSWvProvider\";\n"
-            "    /** WIRE.md §0: the session socket ACOS bind-mounts into the guest. */\n"
-            "    static final String SOCKET_PATH = \"/run/acos/webview.sock\";\n"
+            "    static final String TAG = \"RAYDOWvProvider\";\n"
+            "    /** WIRE.md §0: the session socket Raydo bind-mounts into the guest. */\n"
+            "    static final String SOCKET_PATH = \"/run/raydo/webview.sock\";\n"
             "    private final android.webkit.WebViewDelegate mDelegate;\n"
             "    private AcosWebViewTransport.Transport mTransport;\n"
             "    private AcosCookieManager mCookieManager;\n"

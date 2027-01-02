@@ -19,5 +19,5 @@ jobs:
         env:
           # PRs: judge only files the PR adds on top of its base branch.
           # Pushes to main: judge the files the push added.
-          ACOS_LAYOUT_BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event.before }}
+          RAYDO_LAYOUT_BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event.before }}
         run: bash tools/verify/check-layout.sh

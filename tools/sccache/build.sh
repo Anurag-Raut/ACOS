@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# build.sh -- build and install the ACOS shared compiler cache (sccache).
+# build.sh -- build and install the Raydo shared compiler cache (sccache).
 #
 # Every agent worktree shares one sccache cache (see tools/dev/agent-env.sh), which
 # needs one patch on top of stock sccache: stock sccache hashes the compile cwd
@@ -27,8 +27,8 @@ TARBALL_SHA256=aa73c7270c997894038c0d8f0d297865f57569e1687883322bc431713d4bb9dd
 BINARY_SHA256=64a1b0e9327d99642a3a29ecfc14522448fff71d33b165a36ad7a4263b28b45a
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-SRC_DIR="${ACOS_SCCACHE_SRC:-$HOME/.cache/sccache-build-src}"
-TARGET_DIR="${ACOS_SCCACHE_TARGET:-$HOME/.cache/sccache-build-target}"
+SRC_DIR="${RAYDO_SCCACHE_SRC:-$HOME/.cache/sccache-build-src}"
+TARGET_DIR="${RAYDO_SCCACHE_TARGET:-$HOME/.cache/sccache-build-target}"
 PREFIX="${SCCACHE_PREFIX:-$HOME/.cargo/bin}"
 PATCH="$ROOT/tools/sccache/sccache-basedirs-cwd.patch"
 
@@ -58,7 +58,7 @@ if ! grep -q normalized_basedir_value src/compiler/rust.rs; then
 fi
 
 # --no-default-features drops the remote-storage backends (S3/GCS/Azure/...,
-# i.e. opendal). ACOS uses the local disk cache only, and those backends need a
+# i.e. opendal). Raydo uses the local disk cache only, and those backends need a
 # newer rustc than the host toolchain.
 say "building (release, no default features)"
 env CARGO_TARGET_DIR="$TARGET_DIR" \

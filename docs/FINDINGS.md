@@ -1,4 +1,4 @@
-# ACOS — Findings log
+# Raydo — Findings log
 
 **Append-only.** Dated findings that changed or confirmed the design. Each entry
 cites the file/command that verifies it. Do not rewrite history; add a new entry
@@ -28,7 +28,7 @@ SwiftShader/Vulkan mapping), not by Android user bookkeeping.
 `git tag -l` → `aosp-track-final`.
 
 **Design impact.** The legacy engine is a frozen oracle/baseline, not a live
-track. ACOS must author its own licensed fixtures. The renderer is the memory
+track. Raydo must author its own licensed fixtures. The renderer is the memory
 lever, confirming ADR-0008/ADR-0011.
 
 ---
@@ -78,21 +78,21 @@ counts. Graphics/widget/resource natives dominate the real work (ADR-0011).
 
 ---
 
-### F-0004 — `acos-dex` disassembly matches `dexdump` exactly on the committed fixtures — 2026-11-10
+### F-0004 — `raydo-dex` disassembly matches `dexdump` exactly on the committed fixtures — 2026-11-10
 
-**Finding.** `acos-dex`'s per-method instruction counts and opcode mnemonic
+**Finding.** `raydo-dex`'s per-method instruction counts and opcode mnemonic
 sequences match the SDK `dexdump -d` on all three committed fixture DEX files:
 **3 files, 380 methods, 4,253 instructions, 0 mismatches**.
 
-**Evidence.** `crates/acos-dex/tests/diff_dexdump.sh`; re-run on 2026-11-10 with
+**Evidence.** `crates/raydo-dex/tests/diff_dexdump.sh`; re-run on 2026-11-10 with
 the prebuilt `target/debug/examples/dexdump`
-(`DEXDUMP_BIN=… bash crates/acos-dex/tests/diff_dexdump.sh`) →
+(`DEXDUMP_BIN=… bash crates/raydo-dex/tests/diff_dexdump.sh`) →
 `files=3 methods=380 instructions=4253 mismatches=0`. Also asserted by the
 commit message of `7abfb23`.
 
 **Design impact.** The DEX decoder is trustworthy at instruction level for the
 fixture corpus. Boot-classpath coverage is env-gated
-(`ACOS_BOOT_JARS=…`, `crates/acos-dex/tests/boot_jars.rs`) and pending.
+(`RAYDO_BOOT_JARS=…`, `crates/raydo-dex/tests/boot_jars.rs`) and pending.
 
 ---
 
@@ -102,12 +102,12 @@ fixture corpus. Boot-classpath coverage is env-gated
 check with `DEX_BAD_SIGNATURE`. Android does not verify the DEX SHA-1 signature
 at load time (platform hiddenapi tooling rewrites boot dex without updating it),
 so rejecting on mismatch is stricter than Android and blocks the real boot
-classpath. `acos-dex` now follows Android semantics: **Adler-32 enforced,
+classpath. `raydo-dex` now follows Android semantics: **Adler-32 enforced,
 SHA-1 recorded (`signature_valid`) but accepted by default**, with
 `ParseOptions::STRICT` to enforce it.
 
-**Evidence.** `crates/acos-dex/src/lib.rs` (`ParseOptions`,
-`signature_valid`, `BadSignature`); `crates/acos-dex/tests/boot_jars.rs`
+**Evidence.** `crates/raydo-dex/src/lib.rs` (`ParseOptions`,
+`signature_valid`, `BadSignature`); `crates/raydo-dex/tests/boot_jars.rs`
 (`signature_mismatches_accepted`). Recorded as ADR-0017.
 
 **Design impact.** ADR-0017. Any strict/lenient policy must be explicit in
@@ -154,7 +154,7 @@ partition's** file, so it stores no `ro.build.fingerprint` and no
 from `ro.product.system.*` the same way). Serving the file verbatim yields
 `Build.FINGERPRINT == ""` and `Build.SUPPORTED_ABIS == [""]`, while the reference
 emulator reports the `device-config.json` fingerprint and `[x86_64,
-arm64-v8a]`. The property seed (`crates/acos-vm/src/natives/os_props.rs`)
+arm64-v8a]`. The property seed (`crates/raydo-vm/src/natives/os_props.rs`)
 reproduces init's derivations and records per-key provenance (`BuildProp` /
 `Derived` / `ArtCapture`), so `Build.SUPPORTED_32_BIT_ABIS` is `[]` (abilist32
 is empty) exactly like the ART path.
@@ -163,7 +163,7 @@ Two related non-obvious points from the same task:
 
 1. `research/service-layer/natives_plan.tsv` suggests `nativeGetEnabledTags`
    return `0x2a` "for compat". That makes `Trace.isTagEnabled` true for tags
-   1/3/5 and sends framework code down trace paths no sink records. ACOS
+   1/3/5 and sends framework code down trace paths no sink records. Raydo
    returns `0` (nothing traced) — honest for a VM without systrace/Perfetto.
 2. `Process.myPid/myTid/myUid` are **not** natives: their bytecode calls
    `android.system.Os.getpid/gettid/getuid` → `libcore.io.Linux`. The app uid
@@ -177,7 +177,7 @@ Two related non-obvious points from the same task:
 `fixtures/reference/hello-views/art-api34-x86_64/device-config.json`;
 `dexdump -d .cache/boot/android-34/dex/framework/classes3.dex` on
 `android.os.Build$VERSION.<clinit>` / `android.os.Process.myUid`;
-`cargo test -p acos-vm --test os_natives` (java-level assertions).
+`cargo test -p raydo-vm --test os_natives` (java-level assertions).
 
 **Design impact.** Property seeding is not a flat `build.prop` parse: init's
 derivation rules are part of the compatibility surface for `Build.*` and
@@ -204,13 +204,13 @@ that is still being built is reported as `cyclic class load: <desc>` instead
 of returning a half-linked class; DEX class hierarchies are acyclic, so this
 is always a bug.
 
-**Evidence.** `crates/acos-vm/src/vm.rs` `create_class` / `load_dex_class` /
+**Evidence.** `crates/raydo-vm/src/vm.rs` `create_class` / `load_dex_class` /
 `load_dex_class_body` (publication moved past `link_class`);
-`crates/acos-vm/tests/loader_stress.rs` loads and initialises `Build`,
+`crates/raydo-vm/tests/loader_stress.rs` loads and initialises `Build`,
 `Build$VERSION`, `Build$VERSION_CODES`, `Build$Partition` and cross-jar
 framework classes in every rotation, asserting the nest bridge and the direct
 method map after each step, and repeats the nested initialisation 32x under
-`ACOS_GC_STRESS`; `cargo test -p acos-vm` (all suites pass);
+`RAYDO_GC_STRESS`; `cargo test -p raydo-vm` (all suites pass);
 `tools/verify/diff-dexprogs.sh --corelib real` 20/20 normal and 20/20 `--gc-stress`.
 The original transient was not reproduced in the stress runs (it needed
 fresh-VM, varied-order, GC-stress conditions), so the fix is a code invariant,
@@ -223,26 +223,26 @@ additional jars) must preserve this — build first, publish last.
 
 ## 2026-11-10 — Owner directive D5: V1 is not the end; dogfood with real agents
 
-The owner requires that ACOS keep being refined after version 1 as a real product. After V1, "dogfood" waves are mandatory: subagents act as Android-developing agents (write app code, build the APK, run `acos verify`, read evidence, fix, repeat) using every ACOS feature, and the friction they hit becomes first-class backlog. Source: owner message, 2026-11-10. Recorded by the lead.
+The owner requires that Raydo keep being refined after version 1 as a real product. After V1, "dogfood" waves are mandatory: subagents act as Android-developing agents (write app code, build the APK, run `raydo verify`, read evidence, fix, repeat) using every Raydo feature, and the friction they hit becomes first-class backlog. Source: owner message, 2026-11-10. Recorded by the lead.
 
 ## 2026-11-10 — Measured dynamic work-lists (research/dynamic-trace/REPORT.md)
 
-Real ART method tracing replaced the static estimates: println needs 21 natives (30 across three console programs), not 152-663. Activity launch of hello-views: 7,018 methods, 379 natives (92 core, 287 android.*), 51 outgoing binder transactions over 19 interfaces, 1,128 classes executed of which 95.4% come from zygote's preloaded-classes (ACOS has no zygote: snapshotting must reproduce that preloaded state). Real ART cold launch p50 466 ms / p95 536 ms, warm 17 ms; idle PSS ~29.7 MiB; first draw ~179 ms into the trace. Consequence: the native and service work for the first Activity is hundreds of functions, not thousands; snapshot/restore (ADR-0010) is confirmed as the main lever because most launch work is class init that zygote does ahead of time on Android.
+Real ART method tracing replaced the static estimates: println needs 21 natives (30 across three console programs), not 152-663. Activity launch of hello-views: 7,018 methods, 379 natives (92 core, 287 android.*), 51 outgoing binder transactions over 19 interfaces, 1,128 classes executed of which 95.4% come from zygote's preloaded-classes (Raydo has no zygote: snapshotting must reproduce that preloaded state). Real ART cold launch p50 466 ms / p95 536 ms, warm 17 ms; idle PSS ~29.7 MiB; first draw ~179 ms into the trace. Consequence: the native and service work for the first Activity is hundreds of functions, not thousands; snapshot/restore (ADR-0010) is confirmed as the main lever because most launch work is class init that zygote does ahead of time on Android.
 
 ## 2026-11-10 — First execution: interpreter baseline (results/vm/bench-2026-11-10-141049.json)
 
-acos-vm runs all 20 fixture programs byte-identical to real ART (fixtures/expected-art) in normal and GC-stress modes. This used hand-written Rust core-library built-ins, so the 0.68 ms / 17 MiB startup for 01_hello (host JVM: 12 ms / 51 MiB) does NOT include booting the real core library and must not be quoted as a startup result. Interpreter throughput is a gap: 15-93 M DEX instructions/s; vs host `java -Xint` it is 6x slower on BenchFib (2201 vs 338 ms), 15x on BenchLoop (5908 vs 388 ms), 6x on BenchAlloc, equal on BenchString; vs JIT 100-250x slower. The service-layer estimate (research/service-layer/REPORT.md) assumed 50 M units/s for the 3.2 M-unit launch workload (64 ms); at 15-24 M/s that is 130-210 ms, still inside real ART's 466 ms cold launch but too close for the interaction path and for snapshot-less class init. Decision: an interpreter performance track runs in parallel with the real-core-library track (ADR-0013 step 1 pulled forward).
+raydo-vm runs all 20 fixture programs byte-identical to real ART (fixtures/expected-art) in normal and GC-stress modes. This used hand-written Rust core-library built-ins, so the 0.68 ms / 17 MiB startup for 01_hello (host JVM: 12 ms / 51 MiB) does NOT include booting the real core library and must not be quoted as a startup result. Interpreter throughput is a gap: 15-93 M DEX instructions/s; vs host `java -Xint` it is 6x slower on BenchFib (2201 vs 338 ms), 15x on BenchLoop (5908 vs 388 ms), 6x on BenchAlloc, equal on BenchString; vs JIT 100-250x slower. The service-layer estimate (research/service-layer/REPORT.md) assumed 50 M units/s for the 3.2 M-unit launch workload (64 ms); at 15-24 M/s that is 130-210 ms, still inside real ART's 466 ms cold launch but too close for the interaction path and for snapshot-less class init. Decision: an interpreter performance track runs in parallel with the real-core-library track (ADR-0013 step 1 pulled forward).
 
 ## 2026-11-10 — M1 reached: real Android 14 core library on the Rust VM
 
 All 20 console programs run on the real core-oj/core-libart/core-icu4j bytecode (439 Rust natives, 8 modules) and match real-ART stdout and exit code byte for byte, normally and under GC stress. 01_hello: 23 ms wall (14 ms VM bring-up incl. boot-classpath parse, 8 ms run), 36 MiB peak RSS, 196 classes loaded, 46 <clinit>, 42,550 instructions, 8,227 invokes; real ART dalvikvm cold hello was 71 ms (different host, ART has a boot image: indicative only). A real String/Thread bridge was needed because the real String's constructors and many methods are VM-implemented in ART. Next critical path: boot the framework classes and the Binder transport (T-18..T-27).
 
-## 2026-11-10 — Runaway acos process reached 45 GB RSS (host-safety incident)
+## 2026-11-10 — Runaway raydo process reached 45 GB RSS (host-safety incident)
 
-During the parallel W9/W10 waves a debug `acos run-dex .../01_hello/classes.dex --main Main` was found after ~2.8 h with 45 GB RSS (host 62 GB, no swap, ~91% used). It was killed manually; no crash. There was no host-side memory or time ceiling in the VM (only the guest ACOS_HEAP_MAX). Actions: temporary watchdog (kills acos processes >8 GB or when MemAvailable <9 GB, log in /tmp/acos-ramguard.log), W12 to find the root cause and add VM-side limits and tools/guard/guarded.sh. Policy recorded in DECISIONS.md ADR-0018.
+During the parallel W9/W10 waves a debug `raydo run-dex .../01_hello/classes.dex --main Main` was found after ~2.8 h with 45 GB RSS (host 62 GB, no swap, ~91% used). It was killed manually; no crash. There was no host-side memory or time ceiling in the VM (only the guest RAYDO_HEAP_MAX). Actions: temporary watchdog (kills raydo processes >8 GB or when MemAvailable <9 GB, log in /tmp/raydo-ramguard.log), W12 to find the root cause and add VM-side limits and tools/guard/guarded.sh. Policy recorded in DECISIONS.md ADR-0018.
 
 **Root cause (W12, 2026-11-10).** A semantic regression from the vm-perf merge
-(`bdc5d83`). The rewrite of `crates/acos-vm/src/interp.rs::run_batch` omitted
+(`bdc5d83`). The rewrite of `crates/raydo-vm/src/interp.rs::run_batch` omitted
 `ThreadStatus::Parked` from its scheduler-yield condition, and `interp::run`
 unconditionally set the current thread back to `Runnable` on its periodic
 pre-emption (`next_yield`). A looper thread parked in
@@ -255,9 +255,9 @@ had no host-side ceiling, the spin's execution (plus any guest/heap work) could
 grow the host process far past the 256 MiB guest heap without ever tripping
 anything.
 
-**Evidence.** Before the fix, `target/debug/acos run-dex LooperBlockMT
+**Evidence.** Before the fix, `target/debug/raydo run-dex LooperBlockMT
 --corelib real` consumed 997 cs of CPU in 10 s (100% of a core) with flat RSS;
-the regression test `crates/acos-vm/tests/looper_cpu_mt.rs` fails `308 -> 808`
+the regression test `crates/raydo-vm/tests/looper_cpu_mt.rs` fails `308 -> 808`
 CPU ticks when the original `run_batch`/`run` code is restored and passes after
 the fix. `01_hello` itself exits normally, so the reported command alone does
 not reproduce; a stuck W10 agent/test process that parked a looper was the
@@ -265,16 +265,16 @@ unbounded one.
 
 **Fix.** Yield on `Parked` in `run_batch`; only reset the current thread to
 `Runnable` when it is still `Running`. Product-side `limits::HostGuard` now
-enforces `ACOS_HOST_RSS_MAX` (`HOST_MEMORY_LIMIT`) and `ACOS_WALL_MAX_SECS`
+enforces `RAYDO_HOST_RSS_MAX` (`HOST_MEMORY_LIMIT`) and `RAYDO_WALL_MAX_SECS`
 (`TIMEOUT`) independently of the guest heap (ADR-0018, `docs/AGENT_API.md`
 §16), and `tools/guard/guarded.sh` / `tools/guard/ramguard.sh` bound and watch every run.
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 
 ## 2026-11-10 — Advisor review (gpt-6.1-sol) of the plan from M2 onward
 
 Analysis only; no builds were run by the advisor. Adopted/decision points:
-1. Rendering: tiny-skia is a continuing fidelity risk (glyphs drawn as paths, no balanced/high-quality line breaking: crates/acos-render/src/context.rs, text/layout.rs). Recommended: Rust-owned natives and window/compositor state, with version-pinned Skia CPU raster plus AOSP Minikin/HarfBuzz/ICU/FreeType matching the oracle image; keep the framework's RecordingCanvas -> RenderNode path. DECISION PENDING at M3 start (revises ADR-0008/0011; needs a feasibility spike of building Skia + Minikin as host libs, size/RAM/licence check).
+1. Rendering: tiny-skia is a continuing fidelity risk (glyphs drawn as paths, no balanced/high-quality line breaking: crates/raydo-render/src/context.rs, text/layout.rs). Recommended: Rust-owned natives and window/compositor state, with version-pinned Skia CPU raster plus AOSP Minikin/HarfBuzz/ICU/FreeType matching the oracle image; keep the framework's RecordingCanvas -> RenderNode path. DECISION PENDING at M3 start (revises ADR-0008/0011; needs a feasibility spike of building Skia + Minikin as host libs, size/RAM/licence check).
 2. Display lists keep mutable Paint/Path handles (render_node.rs DisplayOp): capture drawing state at record time. TODO in M3.
-3. Frame freshness is tied to finishDrawing (acos-wm facade.rs finish_drawing); publish from real buffer submission/composition completion and bind screenshot + tree to the completed traversal. TODO in M3.
+3. Frame freshness is tied to finishDrawing (raydo-wm facade.rs finish_drawing); publish from real buffer submission/composition completion and bind screenshot + tree to the completed traversal. TODO in M3.
 4. Integration honesty: lifecycle.rs deliver_launch_transaction returned Ok(()) without delivering while the caller set transaction_delivered=true. Must be unsupported until wired; M2 gate requires observed Application/Activity callbacks.
 5. Do not treat one captured trace as the contract; vary text/width/theme to detect overfitting.
 6. Order: finish M2, then one vertical slice launch -> screenshot + ui tree -> real InputEventReceiver tap -> changed screenshot/tree (clicks:1 in both). Defer rotation, IME typing, snapshots, concurrency, damage optimisation until that loop works.
@@ -310,9 +310,9 @@ fonts → `OverlayProperties` → display `DisplayInfo` parcel →
 `TetheringManager`); the display parcel codec and APEX boot-classpath merge sit
 uncommitted in the working tree.
 
-**Evidence.** `results/m2/M2_LOG.md`; `crates/acos-runtime/tests/m2.rs`;
-`crates/acos-runtime/src/display_java.rs` + `tests/display.rs` (working tree);
-`crates/acos-runtime/tests/boot_classpath.rs`.
+**Evidence.** `results/m2/M2_LOG.md`; `crates/raydo-runtime/tests/m2.rs`;
+`crates/raydo-runtime/src/display_java.rs` + `tests/display.rs` (working tree);
+`crates/raydo-runtime/tests/boot_classpath.rs`.
 
 **Design impact.** The honesty invariant holds: a transaction is never reported
 delivered until `ActivityClientRecord.activity` is set. Next gate is the
@@ -345,7 +345,7 @@ dispatch/frame-pool work: BenchFib 4.17× (528 ms, 1.55× slower than
 (~2.7–3.3 ns/insn) and call overhead (~50–63 ns) remain the floor; removing
 bounds checks with `unsafe` gave no gain, so `#![forbid(unsafe_code)]` stayed.
 
-**Evidence.** `crates/acos-vm/PERF.md` "Final comparison";
+**Evidence.** `crates/raydo-vm/PERF.md` "Final comparison";
 `results/vm/bench-2026-11-10-160048.json`; `results/vm/bench-2026-11-10-141049.json`.
 
 **Design impact.** The interpreter is acceptable for the console tier and the
@@ -362,7 +362,7 @@ The old table had wrong resolver and `SIGRTMIN` values; the `x86_64`/`aarch64`
 divergence is only `O_DIRECT` and `O_NOFOLLOW`.
 
 **Evidence.** `results/vm/OS_NATIVES_AUDIT.md` §1–§2;
-`crates/acos-vm/src/natives/os_constants.rs`; `crates/acos-vm/tests/os_constants.rs`.
+`crates/raydo-vm/src/natives/os_constants.rs`; `crates/raydo-vm/tests/os_constants.rs`.
 
 **Design impact.** `Os`/`OsConstants` are no longer a boot blocker; commit the
 work and close the 9 pending sandbox-safe natives (`inet_pton`, `getnameinfo`,
@@ -371,7 +371,7 @@ work and close the 9 pending sandbox-safe natives (`inet_pton`, `getnameinfo`,
 
 ### F-0015 — Two intentional ServiceManager deviations, and why they stay — 2026-11-16
 
-**Finding.** ACOS's `android.os.IServiceManager` (the host-side servicemanager)
+**Finding.** Raydo's `android.os.IServiceManager` (the host-side servicemanager)
 follows AOSP's `frameworks/native/cmds/servicemanager/ServiceManager.cpp` for
 `getService`/`checkService` (every registered name, always `Status::ok` with a
 possibly-null binder), for `unregisterForNotifications` (`EX_ILLEGAL_STATE` when
@@ -380,20 +380,20 @@ AOSP's**, and the orchestrator decided to keep both:
 
 1. **`registerForNotifications` for an undeclarable name is refused with
    `EX_ILLEGAL_ARGUMENT` naming the service.** AOSP accepts any name and simply
-   never fires the callback. ACOS has no VINTF manifest and no lazy service
+   never fires the callback. Raydo has no VINTF manifest and no lazy service
    start, so a name that is neither registered nor declared by a shipped module
    can never appear: accepting it converts a clear error into an endless
    `ServiceManager.waitForService` sleep on the caller's UI thread (observed:
    `hw.bluetooth`'s `bluetooth_manager` before the module existed).
 2. **`isDeclared` answers from the loaded module manifests**, not from a VINTF
-   device manifest (which ACOS does not have). A module's `provided_names` is
+   device manifest (which Raydo does not have). A module's `provided_names` is
    what `waitForDeclaredService` waits on, so the answer is the session's own
    declaration set rather than a device build artifact.
 
-**Evidence.** `crates/acos-services/src/host.rs` (`service_manager`:
+**Evidence.** `crates/raydo-services/src/host.rs` (`service_manager`:
 `registerForNotifications` / `isDeclared` arms, `declare_service_name`,
 `notify_registered`); tests
-`crates/acos-services/tests/service_manager_notifications.rs` (7 cases, incl. the
+`crates/raydo-services/tests/service_manager_notifications.rs` (7 cases, incl. the
 refusal); ART evidence `results/handoff/MODTAIL2/README.md` §2 and
 `results/handoff/MODTAIL3/README.md`.
 

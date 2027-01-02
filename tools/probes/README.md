@@ -1,15 +1,15 @@
-# ACOS ambient-state probes (T-45 / T-46)
+# Raydo ambient-state probes (T-45 / T-46)
 
 Static probes that close the argument-value gaps the dynamic ART traces cannot
 capture (report gaps **G-2** system-property keys and **G-3** system-feature
 names).  Both are deterministic, stdlib-only Python and read the DEX
-disassembly through the in-repo `acos-dex` example:
+disassembly through the in-repo `raydo-dex` example:
 
 ```bash
-cargo run -p acos-dex --example dexdump -- <file.dex>
+cargo run -p raydo-dex --example dexdump -- <file.dex>
 ```
 
-`tools/probes/acos_ambient.py` is the shared engine: it parses the
+`tools/probes/raydo_ambient.py` is the shared engine: it parses the
 `dexdump` text form, follows a small register flow (`const-string` / `const` /
 `move` / `sget` / `sput` / `new-instance` / `StringBuilder` concat / `invoke` /
 `if`) and resolves non-inlined `static final` fields from every DEX `<clinit>`.
@@ -55,7 +55,7 @@ Outputs under `research/ambient-state/`:
 | `settings_keys.tsv` | `Settings.{Global,Secure,System}` get* keys + caller defaults + literal/field provenance |
 | `thread_names.tsv` | const-string thread names passed to `HandlerThread` / `Thread` constructors |
 | `sdk_gates.tsv` | `Build.VERSION.*` / `Build.*` reads and branch comparisons (field, site, compared value, value to serve) |
-| `REPORT.md` | counts, the exact values ACOS should return, and the references' GAPs with the exact `adb` command to capture each |
+| `REPORT.md` | counts, the exact values Raydo should return, and the references' GAPs with the exact `adb` command to capture each |
 
 ## Self-tests
 
@@ -69,5 +69,5 @@ defaults, feature names, settings keys, thread name and SDK gate.
 
 Both tools accept `--dex FILE` (repeatable; overrides the default DEX set),
 `--boot`, `--trace`, `--all-methods`, `--quiet`; `prop-keys` also `--out`;
-`feature-audit` also `--out-dir` and `--reference`.  Set `$ACOS_DEXDUMP` to
+`feature-audit` also `--out-dir` and `--reference`.  Set `$RAYDO_DEXDUMP` to
 override the disassembler command.

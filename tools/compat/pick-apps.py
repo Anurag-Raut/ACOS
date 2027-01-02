@@ -166,7 +166,7 @@ def detect_framework(apk):
 def download(url, dest, timeout):
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_name(dest.name + ".part")
-    req = urllib.request.Request(url, headers={"User-Agent": "acos-compat-picker"})
+    req = urllib.request.Request(url, headers={"User-Agent": "raydo-compat-picker"})
     with urllib.request.urlopen(req, timeout=timeout) as resp, open(part, "wb") as out:
         shutil.copyfileobj(resp, out, length=1024 * 1024)
     return part

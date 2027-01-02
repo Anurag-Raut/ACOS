@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail-closed tests for tools/bench/acos_bench.py helpers.
+"""Fail-closed tests for tools/bench/raydo_bench.py helpers.
 
 Run: python3 tools/tests/test-bench-harness.py
 """
@@ -22,7 +22,7 @@ def load(name, path):
     return mod
 
 
-ab = load("acos_bench", os.path.join(REPO, "tools/bench/acos_bench.py"))
+ab = load("raydo_bench", os.path.join(REPO, "tools/bench/raydo_bench.py"))
 
 PASSES = FAILURES = 0
 

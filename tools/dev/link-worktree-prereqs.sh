@@ -17,16 +17,16 @@
 #
 # Idempotent: an existing, correct link or guard is left alone. A shared
 # prerequisite that does not exist is reported, not created (the test that
-# needs it then fails with its own remedy, see acos_test_support::require_prereq).
+# needs it then fails with its own remedy, see raydo_test_support::require_prereq).
 #
 # Env overrides:
-#   ACOS_SHARED_CACHE   shared cache to link from (default: the main checkout)
-#   ACOS_NO_GUARD_BUILD=1  do not build the guard here (report only)
+#   RAYDO_SHARED_CACHE   shared cache to link from (default: the main checkout)
+#   RAYDO_NO_GUARD_BUILD=1  do not build the guard here (report only)
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 MAIN_ROOT="$(bash "$ROOT/tools/dev/main-root.sh")"
-SHARED="${ACOS_SHARED_CACHE:-$MAIN_ROOT/.cache}"
+SHARED="${RAYDO_SHARED_CACHE:-$MAIN_ROOT/.cache}"
 mkdir -p "$ROOT/.cache" || exit 1
 
 status=0
@@ -53,7 +53,7 @@ if [ -e "$SHARED/refapp" ] && [ ! -e "$ROOT/.cache/refapp" ]; then
   ln -sfn "$SHARED/refapp" "$ROOT/.cache/refapp"
 fi
 
-# The pinned pasta (ADR-0030) is part of the product: acos_netd_ctl::pasta looks
+# The pinned pasta (ADR-0030) is part of the product: raydo_netd_ctl::pasta looks
 # at `<checkout>/libexec/pasta` (docs/INSTALL.md). `/libexec/` is git-ignored, so
 # a worktree gets it as a link to the shared pinned build, with nothing set by
 # hand (spike_net_boundary then finds it through the product's own lookup).
@@ -70,8 +70,8 @@ fi
 
 guard="$ROOT/.cache/arm64-guard/libacos_seccomp_guard.so"
 if [ ! -s "$guard" ]; then
-  if [ "${ACOS_NO_GUARD_BUILD:-0}" = 1 ]; then
-    echo "link-worktree-prereqs: $guard is missing (ACOS_NO_GUARD_BUILD=1, not built)" >&2
+  if [ "${RAYDO_NO_GUARD_BUILD:-0}" = 1 ]; then
+    echo "link-worktree-prereqs: $guard is missing (RAYDO_NO_GUARD_BUILD=1, not built)" >&2
     status=1
   elif [ -x "$ROOT/tools/build/build-arm64-guard.sh" ]; then
     echo "link-worktree-prereqs: building $guard (tools/build/build-arm64-guard.sh)" >&2

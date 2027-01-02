@@ -6,7 +6,7 @@ SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
 SYSROOT=""
 IN_JAR=""
 OUT_JAR=""
-WORK="${ACOS_FRAMEWORK_OVERLAY_WORK:-$ROOT/.cache/framework-overlay}"
+WORK="${RAYDO_FRAMEWORK_OVERLAY_WORK:-$ROOT/.cache/framework-overlay}"
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -29,7 +29,7 @@ fi
 [ -n "$OUT_JAR" ] || OUT_JAR="$IN_JAR"
 [ -f "$IN_JAR" ] || { echo "build-framework-overlay: missing jar: $IN_JAR" >&2; exit 1; }
 
-OVERLAY_VERSION="acos-framework-overlay/v7"
+OVERLAY_VERSION="raydo-framework-overlay/v7"
 jar_dex_has() {
     local name
     for name in $(unzip -Z1 "$IN_JAR" | grep -E '^classes[0-9]*\.dex$'); do

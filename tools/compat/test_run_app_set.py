@@ -138,7 +138,7 @@ class CompatClassificationTest(unittest.TestCase):
         bounds = "[0,0][10,10]"
         target = {"class": "android.view.View", "bounds": bounds,
                   "visible": True, "clickable": True}
-        # ACOS never matches these two, so they must not shift or add an index.
+        # Raydo never matches these two, so they must not shift or add an index.
         hidden = dict(target, visible=False, clickable=False)
         occluded = dict(target, occluded=True, clickable=False)
         self.assertEqual(mod.clickable_targets([hidden, occluded, target]),
@@ -205,7 +205,7 @@ class CompatClassificationTest(unittest.TestCase):
     def test_early_bad_outcome_destroys_kept_session(self):
         calls = []
 
-        def fake_run_cli(acos, args, env, timeout):
+        def fake_run_cli(raydo, args, env, timeout):
             calls.append(list(args))
             if args[0] == "inspect":
                 return 0, {"ok": True, "status": "pass", "result": {}}, "", False
@@ -217,7 +217,7 @@ class CompatClassificationTest(unittest.TestCase):
 
         entry = {"name": "x", "framework": "androidx"}
         with mock.patch.object(mod, "run_cli", side_effect=fake_run_cli):
-            result, code, _ = mod.run_app("acos", entry, Path("x.apk"), {}, 30, set())
+            result, code, _ = mod.run_app("raydo", entry, Path("x.apk"), {}, 30, set())
         self.assertEqual((result, code), ("degraded", "EMPTY_TREE"))
         self.assertIn(["session", "destroy", "--session", "s_cli", "--json"], calls)
 
@@ -374,7 +374,7 @@ class EndlessAnimationProofTest(unittest.TestCase):
         def sleep(seconds):
             clock[0] += seconds
 
-        def cli(_acos, args, _env, _timeout):
+        def cli(_raydo, args, _env, _timeout):
             calls.append(clock[0])
             if len(calls) == 1:
                 clock[0] += 1.5
@@ -387,7 +387,7 @@ class EndlessAnimationProofTest(unittest.TestCase):
                 mock.patch.object(mod, "run_cli", side_effect=cli), \
                 tempfile.TemporaryDirectory() as tmp:
             samples = mod.sample_endless_animation_frames(
-                "acos", {"ACOS_RUNTIME_DIR": tmp}, {"name": "x"}, 30)
+                "raydo", {"RAYDO_RUNTIME_DIR": tmp}, {"name": "x"}, 30)
         self.assertEqual(len(samples), 3)
         self.assertEqual(calls, [0.0, 2.5, 3.5])
         self.assertGreaterEqual(calls[-1] - calls[0],
@@ -1304,7 +1304,7 @@ class WebViewPixelHonestyTest(unittest.TestCase):
     def test_webview_candidate_requires_webview_marker(self):
         for name in ("android.webkit.WebView",
                      "com.reactnativecommunity.webview.RNCWebView",
-                     "dev.acos.AcosWebView",
+                     "dev.raydo.RaydoWebView",
                      "com.foo.Outer$SettingsWebView",
                      "com.app.WebViewImpl",
                      "com.app.CustomWebview",
@@ -2389,7 +2389,7 @@ class WebViewPixelHonestyTest(unittest.TestCase):
         node = {"class": "android.widget.Button", "text": "Start",
                 "bounds": "[0,0][10,10]", "visible": True, "clickable": True}
 
-        def fake_run_cli(acos, args, env, timeout):
+        def fake_run_cli(raydo, args, env, timeout):
             calls.append(list(args))
             if args[0] == "inspect":
                 return 0, {"ok": True, "status": "pass", "result": {}}, "", False
@@ -2407,9 +2407,9 @@ class WebViewPixelHonestyTest(unittest.TestCase):
 
         entry = {"name": "x", "framework": "androidx"}
         with tempfile.TemporaryDirectory() as tmp:
-            env = {"ACOS_RUNTIME_DIR": tmp}
+            env = {"RAYDO_RUNTIME_DIR": tmp}
             with mock.patch.object(mod, "run_cli", side_effect=fake_run_cli):
-                result = mod.run_app("acos", entry, Path("x.apk"), env, 30, set())
+                result = mod.run_app("raydo", entry, Path("x.apk"), env, 30, set())
         return result, calls
 
     def test_final_post_tap_placeholder_is_degraded(self):
@@ -2428,7 +2428,7 @@ class WebViewPixelHonestyTest(unittest.TestCase):
 
     def test_screenshot_path_is_unique_per_app_and_run(self):
         with tempfile.TemporaryDirectory() as tmp:
-            env = {"ACOS_RUNTIME_DIR": tmp}
+            env = {"RAYDO_RUNTIME_DIR": tmp}
             with mock.patch.object(mod.time, "time_ns", side_effect=[100, 200, 300]):
                 first = mod.screenshot_path(env, "Breezy Weather 6.2.2")
                 second = mod.screenshot_path(env, "Breezy Weather 6.2.2")
@@ -2443,12 +2443,12 @@ class WebViewPixelHonestyTest(unittest.TestCase):
         calls = []
         stale_seen = []
         with tempfile.TemporaryDirectory() as tmp:
-            env = {"ACOS_RUNTIME_DIR": tmp}
+            env = {"RAYDO_RUNTIME_DIR": tmp}
             with mock.patch.object(mod.time, "time_ns", return_value=1234):
                 stale = mod.screenshot_path(env, "x")
                 stale.write_bytes(b"stale")
 
-                def fake_run_cli(acos, args, env, timeout):
+                def fake_run_cli(raydo, args, env, timeout):
                     calls.append(list(args))
                     if args[0] == "inspect":
                         return 0, {"ok": True, "status": "pass", "result": {}}, "", False
@@ -2469,7 +2469,7 @@ class WebViewPixelHonestyTest(unittest.TestCase):
 
                 entry = {"name": "x", "framework": "androidx"}
                 with mock.patch.object(mod, "run_cli", side_effect=fake_run_cli):
-                    result = mod.run_app("acos", entry, Path("x.apk"), env, 30, set())
+                    result = mod.run_app("raydo", entry, Path("x.apk"), env, 30, set())
         self.assertEqual(result[0], "works")
         self.assertEqual(stale_seen, [False])
         self.assertTrue(any("--screenshot" in call for call in calls))
@@ -2526,7 +2526,7 @@ class CoveredTextStripTest(unittest.TestCase):
         self.assertEqual(unchecked, ["text 'No history' rect " + self.STRIP])
 
     def test_unitto_covered_strip_under_painted_later_view_is_ignored(self):
-        def cli(acos, args, env, timeout):
+        def cli(raydo, args, env, timeout):
             if "--screenshot" in args:
                 path = Path(args[args.index("--screenshot") + 1])
                 write_pixels_png(path, 300, 400, lambda x, y: (
@@ -2540,8 +2540,8 @@ class CoveredTextStripTest(unittest.TestCase):
         evidence = {}
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(mod, "run_cli", side_effect=cli):
-            outcome = mod.run_app("acos", {"name": "x"}, Path("x.apk"),
-                                  {"ACOS_RUNTIME_DIR": tmp}, 30, set(), evidence)
+            outcome = mod.run_app("raydo", {"name": "x"}, Path("x.apk"),
+                                  {"RAYDO_RUNTIME_DIR": tmp}, 30, set(), evidence)
         self.assertEqual(outcome[0], "works")
         self.assertNotIn("native_text_unchecked", evidence)
 
@@ -2640,7 +2640,7 @@ class CoveredTextStripTest(unittest.TestCase):
                      "window_id": "w1"}, **fields)
 
     def _run_app(self, tree):
-        def cli(acos, args, env, timeout):
+        def cli(raydo, args, env, timeout):
             if "--screenshot" in args:
                 write_png(Path(args[args.index("--screenshot") + 1]), 300, 400,
                           rect=(30, 210, 60, 240))
@@ -2651,8 +2651,8 @@ class CoveredTextStripTest(unittest.TestCase):
         evidence = {}
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(mod, "run_cli", side_effect=cli):
-            outcome = mod.run_app("acos", {"name": "x"}, Path("x.apk"),
-                                  {"ACOS_RUNTIME_DIR": tmp}, 30, set(), evidence)
+            outcome = mod.run_app("raydo", {"name": "x"}, Path("x.apk"),
+                                  {"RAYDO_RUNTIME_DIR": tmp}, 30, set(), evidence)
         return outcome, evidence
 
     def test_blank_text_under_row_and_transparent_overlay_never_works(self):
@@ -2713,7 +2713,7 @@ class TargetPollTest(unittest.TestCase):
         clock = FakeClock()
         calls = []
 
-        def fake_run_cli(acos, args, env, timeout):
+        def fake_run_cli(raydo, args, env, timeout):
             calls.append(list(args))
             if args[:2] == ["session", "observe"]:
                 if "--screenshot" in args:
@@ -2728,8 +2728,8 @@ class TargetPollTest(unittest.TestCase):
                 mock.patch.object(mod, "run_cli", side_effect=fake_run_cli), \
                 mock.patch.object(mod.time, "monotonic", clock.monotonic), \
                 mock.patch.object(mod.time, "sleep", clock.sleep):
-            outcome = mod.run_app("acos", {"name": "x"}, Path("x.apk"),
-                                  {"ACOS_RUNTIME_DIR": tmp}, 30, set(), evidence)
+            outcome = mod.run_app("raydo", {"name": "x"}, Path("x.apk"),
+                                  {"RAYDO_RUNTIME_DIR": tmp}, 30, set(), evidence)
         taps = [c for c in calls if c[:2] == ["session", "tap"]]
         return outcome, evidence, clock, taps
 
@@ -2778,11 +2778,11 @@ class SweepTest(unittest.TestCase):
             apk.write_bytes(name.encode())
             rows.append("%s\tClassic\t%s\t%s\tMIT" % (name, apk, mod.sha256_file(apk)))
         (tmp / "apps.tsv").write_text("\n".join(rows) + "\n")
-        (tmp / "acos").write_text("")
+        (tmp / "raydo").write_text("")
         pending = {name: list(results) for name, results in outcomes.items()}
         envs = []
 
-        def fake_run_app(acos, entry, apk, env, timeout, pids, evidence):
+        def fake_run_app(raydo, entry, apk, env, timeout, pids, evidence):
             envs.append(dict(env))
             result = pending[entry["name"]].pop(0)
             evidence["artifacts_dir"] = "%s-%d" % (entry["name"], len(envs))
@@ -2794,25 +2794,25 @@ class SweepTest(unittest.TestCase):
                 mock.patch.object(mod, "run_app", side_effect=fake_run_app), \
                 mock.patch.object(mod, "run_cli", side_effect=cli), \
                 mock.patch.dict(mod.os.environ, environ or {}), redirect_stdout(stdout):
-            for key in ("ACOS_BOOT_IMAGE_CACHE", "ACOS_ART_BOOT_IMAGE", "ACOS_SHARED_BOOT_IMAGE"):
+            for key in ("RAYDO_BOOT_IMAGE_CACHE", "RAYDO_ART_BOOT_IMAGE", "RAYDO_SHARED_BOOT_IMAGE"):
                 if key not in (environ or {}):
                     mod.os.environ.pop(key, None)
-            rc = mod.main(["--acos", str(tmp / "acos"), "--manifest", str(tmp / "apps.tsv"),
+            rc = mod.main(["--raydo", str(tmp / "raydo"), "--manifest", str(tmp / "apps.tsv"),
                            "--json-out", str(tmp / "out.json"), *flags])
         self.assertEqual(rc, 0)
         return json.loads((tmp / "out.json").read_text()), envs, stdout.getvalue()
 
-    # A fake `acos` that validates or builds the boot image, as `acos-art` does.
+    # A fake `raydo` that validates or builds the boot image, as `raydo-art` does.
     def _image_cli(self, launches):
-        def run_cli(acos, args, env, timeout):
+        def run_cli(raydo, args, env, timeout):
             result = {}
             if args[0] == "launch":
-                image = Path(env["ACOS_BOOT_IMAGE_CACHE"]) / "fixed-1/x86_64/boot.art"
+                image = Path(env["RAYDO_BOOT_IMAGE_CACHE"]) / "fixed-1/x86_64/boot.art"
                 state = "hit" if image.is_file() and image.read_bytes() == b"art" else "built"
                 launches.append((Path(args[1]).stem, state))
                 image.parent.mkdir(parents=True, exist_ok=True)
                 image.write_bytes(b"art")
-                frames = Path(env["ACOS_SERVE_ARTIFACTS"]) / str(len(launches)) / "art-frames"
+                frames = Path(env["RAYDO_SERVE_ARTIFACTS"]) / str(len(launches)) / "art-frames"
                 frames.mkdir(parents=True)
                 (frames / "session-exit.json").write_text("{}")
                 (frames / "live-session.json").write_text(json.dumps(
@@ -2836,8 +2836,8 @@ class SweepTest(unittest.TestCase):
         self.assertEqual([w["boot_image_cache"] for w in first["boot_image_warmups"]], ["built"])
         self.assertEqual([w["boot_image_cache"] for w in second["boot_image_warmups"]], ["hit"])
         envs += more
-        self.assertEqual({e["ACOS_BOOT_IMAGE_CACHE"] for e in envs}, {expected})
-        for key in ("ACOS_RUNTIME_DIR", "ACOS_CACHE_DIR", "ACOS_SERVE_ARTIFACTS"):
+        self.assertEqual({e["RAYDO_BOOT_IMAGE_CACHE"] for e in envs}, {expected})
+        for key in ("RAYDO_RUNTIME_DIR", "RAYDO_CACHE_DIR", "RAYDO_SERVE_ARTIFACTS"):
             self.assertNotEqual(envs[0][key], envs[-1][key])
             self.assertFalse(envs[0][key].startswith(expected))
 
@@ -2845,11 +2845,11 @@ class SweepTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             explicit = str(Path(tmp) / "mine")
             _doc, envs, _ = self._sweep(
-                tmp, {"A": ["works"]}, environ={"ACOS_BOOT_IMAGE_CACHE": explicit})
-        self.assertEqual(envs[0]["ACOS_BOOT_IMAGE_CACHE"], explicit)
+                tmp, {"A": ["works"]}, environ={"RAYDO_BOOT_IMAGE_CACHE": explicit})
+        self.assertEqual(envs[0]["RAYDO_BOOT_IMAGE_CACHE"], explicit)
 
     def test_failed_warmup_is_recorded_and_the_sweep_continues(self):
-        def run_cli(acos, args, env, timeout):
+        def run_cli(raydo, args, env, timeout):
             if args[0] == "launch":
                 return 1, {"ok": False, "status": "error",
                            "error": {"code": "APP_CRASHED", "message": "boom"}}, "", False
@@ -2876,11 +2876,11 @@ class SweepTest(unittest.TestCase):
         launches = []
         image_cli = self._image_cli(launches)
 
-        def run_cli(acos, args, env, timeout):
+        def run_cli(raydo, args, env, timeout):
             if args[0] == "launch" and Path(args[1]).stem == "A":
                 return 1, {"ok": False, "status": "error",
                            "error": {"code": "UNSUPPORTED_ABI"}}, "", False
-            return image_cli(acos, args, env, timeout)
+            return image_cli(raydo, args, env, timeout)
 
         with tempfile.TemporaryDirectory() as tmp:
             doc, _envs, _ = self._sweep(
@@ -2891,10 +2891,10 @@ class SweepTest(unittest.TestCase):
 
     def test_only_the_shared_fixed_image_is_warmed(self):
         for environ, warmups in (
-                ({"ACOS_ART_BOOT_IMAGE": "lz4"}, 0),
-                ({"ACOS_ART_BOOT_IMAGE": "shared-aslr"}, 0),
-                ({"ACOS_SHARED_BOOT_IMAGE": "/image"}, 0),
-                ({"ACOS_ART_BOOT_IMAGE": "shared-fixed"}, 1)):
+                ({"RAYDO_ART_BOOT_IMAGE": "lz4"}, 0),
+                ({"RAYDO_ART_BOOT_IMAGE": "shared-aslr"}, 0),
+                ({"RAYDO_SHARED_BOOT_IMAGE": "/image"}, 0),
+                ({"RAYDO_ART_BOOT_IMAGE": "shared-fixed"}, 1)):
             launches = []
             with self.subTest(environ=environ), tempfile.TemporaryDirectory() as tmp:
                 self._sweep(tmp, {"A": ["works"]}, environ=environ,
@@ -2999,7 +2999,7 @@ class FakeDaemon:
         self.live = self.pending = None
         self.log.append("stop")
 
-    def cli(self, acos, args, env, timeout):
+    def cli(self, raydo, args, env, timeout):
         def reply(**result):
             return 0, {"ok": True, "status": "pass", "result": result}, "", False
 
@@ -3035,7 +3035,7 @@ class PendingLaunchTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             (tmp / "A.apk").write_bytes(b"A")
-            (tmp / "acos").write_text("")
+            (tmp / "raydo").write_text("")
             (tmp / "apps.tsv").write_text("h\nA\tC\t%s\t\t\n" % (tmp / "A.apk"))
             with mock.patch.object(mod, "REPO", tmp), \
                     mock.patch.object(mod, "run_cli", daemon.cli), \
@@ -3043,10 +3043,10 @@ class PendingLaunchTest(unittest.TestCase):
                     mock.patch.dict(mod.os.environ, environ or {}), \
                     redirect_stdout(io.StringIO()):
                 if not environ:
-                    mod.os.environ.pop("ACOS_ART_BOOT_IMAGE", None)
-                mod.os.environ.pop("ACOS_SHARED_BOOT_IMAGE", None)
-                mod.os.environ.pop("ACOS_BOOT_IMAGE_CACHE", None)
-                mod.main(["--acos", str(tmp / "acos"), "--manifest", str(tmp / "apps.tsv"),
+                    mod.os.environ.pop("RAYDO_ART_BOOT_IMAGE", None)
+                mod.os.environ.pop("RAYDO_SHARED_BOOT_IMAGE", None)
+                mod.os.environ.pop("RAYDO_BOOT_IMAGE_CACHE", None)
+                mod.main(["--raydo", str(tmp / "raydo"), "--manifest", str(tmp / "apps.tsv"),
                           "--json-out", str(tmp / "out.json"), *flags])
             return json.loads((tmp / "out.json").read_text())
 
@@ -3059,7 +3059,7 @@ class PendingLaunchTest(unittest.TestCase):
 
     def test_retry_after_timeout_gets_a_fresh_launch(self):
         daemon = FakeDaemon(timeouts=1)
-        doc = self._sweep(daemon, "--retries", "1", environ={"ACOS_ART_BOOT_IMAGE": "lz4"})
+        doc = self._sweep(daemon, "--retries", "1", environ={"RAYDO_ART_BOOT_IMAGE": "lz4"})
         self.assertEqual(daemon.log[:3], ["timeout", "stop", "launch"])
         self.assertEqual((doc["apps"][0]["first_attempt_result"], doc["apps"][0]["result"]),
                          ("hang", "works"))
@@ -3072,7 +3072,7 @@ class PendingLaunchTest(unittest.TestCase):
             daemon.live, daemon.pending = daemon.pending, None
 
         doc = self._sweep(daemon, "--retries", "1", stop=broken_stop,
-                          environ={"ACOS_ART_BOOT_IMAGE": "lz4"})
+                          environ={"RAYDO_ART_BOOT_IMAGE": "lz4"})
         app = doc["apps"][0]
         self.assertEqual((app["result"], app["code"]), ("degraded", "SESSION_REUSED"))
         self.assertEqual(daemon.log, ["timeout", "reused", "destroy"])
@@ -3080,7 +3080,7 @@ class PendingLaunchTest(unittest.TestCase):
 
     def test_failed_destroy_restarts_the_daemon(self):
         daemon = FakeDaemon(timeouts=0, destroy_fails=1)
-        doc = self._sweep(daemon, environ={"ACOS_ART_BOOT_IMAGE": "lz4"})
+        doc = self._sweep(daemon, environ={"RAYDO_ART_BOOT_IMAGE": "lz4"})
         self.assertEqual(daemon.log, ["launch", "stop", "stop"])  # restart, then sweep end
         self.assertEqual(doc["apps"][0]["result"], "works")
 
@@ -3091,16 +3091,16 @@ class PendingLaunchTest(unittest.TestCase):
             self.assertTrue(mod.launch_may_be_pending(code, timed_out))
 
     def test_stop_daemon_finds_only_its_own_unreported_daemon(self):
-        def spawn(runtime, *args, program="acos"):
+        def spawn(runtime, *args, program="raydo"):
             return subprocess.Popen(
                 [program, "-c", "import time; time.sleep(60)", *args],
                 executable=sys.executable,
-                env=dict(os.environ, ACOS_RUNTIME_DIR=str(runtime)))
+                env=dict(os.environ, RAYDO_RUNTIME_DIR=str(runtime)))
 
         with tempfile.TemporaryDirectory() as tmp:
             mine, other = Path(tmp) / "mine", Path(tmp) / "other"
             procs = [spawn(mine, "serve"), spawn(other, "serve"), spawn(mine),
-                     spawn(mine, "serve", program="acos-netd")]
+                     spawn(mine, "serve", program="raydo-netd")]
             try:
                 self.assertEqual(mod.serve_pids(mine), {procs[0].pid})
                 mod.stop_daemon(set(), mine)
@@ -3115,7 +3115,7 @@ class PendingLaunchTest(unittest.TestCase):
 
 
 class MainFlowTest(unittest.TestCase):
-    """Run main() with a fake `acos` command. run_app is the real one."""
+    """Run main() with a fake `raydo` command. run_app is the real one."""
 
     BUTTON = {"class": "Button", "text": "Go", "bounds": "[0,0][40,40]", "visible": True,
               "clickable": True, "window_id": "w0"}
@@ -3136,7 +3136,7 @@ class MainFlowTest(unittest.TestCase):
                     return (0, 0, 0, 255) if x % 6 else (120, 0, 0, 255)
             return (255, 255, 255, 255)
 
-        def cli(acos, args, env, timeout):
+        def cli(raydo, args, env, timeout):
             if calls is not None:
                 calls.append(list(args))
             envs.append(dict(env))
@@ -3148,7 +3148,7 @@ class MainFlowTest(unittest.TestCase):
                     return None, None, "", True
                 state = result.pop("image", None)
                 if state:
-                    frames = Path(env["ACOS_SERVE_ARTIFACTS"]) / str(len(launches)) / "art-frames"
+                    frames = Path(env["RAYDO_SERVE_ARTIFACTS"]) / str(len(launches)) / "art-frames"
                     frames.mkdir(parents=True)
                     (frames / "session-exit.json").write_text("{}")
                     (frames / "live-session.json").write_text(json.dumps(
@@ -3180,7 +3180,7 @@ class MainFlowTest(unittest.TestCase):
         out = io.StringIO()
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
-            (tmp / "acos").write_text("")
+            (tmp / "raydo").write_text("")
             rows = ["h"]
             for name in names:
                 (tmp / (name + ".apk")).write_text(name)
@@ -3189,9 +3189,9 @@ class MainFlowTest(unittest.TestCase):
             with mock.patch.object(mod, "REPO", tmp), mock.patch.object(mod, "run_cli", cli), \
                     mock.patch.object(mod, "OBSERVATION_SETTLE_RETRIES", settle_retries), \
                     mock.patch.object(mod, "OBSERVATION_SETTLE_POLL_SECS", 0.0), \
-                    mock.patch.dict(mod.os.environ, environ or {"ACOS_ART_BOOT_IMAGE": "lz4"}), \
+                    mock.patch.dict(mod.os.environ, environ or {"RAYDO_ART_BOOT_IMAGE": "lz4"}), \
                     redirect_stdout(out):
-                mod.main(["--acos", str(tmp / "acos"), "--manifest", str(tmp / "apps.tsv"),
+                mod.main(["--raydo", str(tmp / "raydo"), "--manifest", str(tmp / "apps.tsv"),
                           "--json-out", str(tmp / "out.json"), *flags])
             doc = json.loads((tmp / "out.json").read_text())
         return doc, launches, envs, out.getvalue()
@@ -3518,7 +3518,7 @@ class MainFlowTest(unittest.TestCase):
         ink = [self.PAGE, (120, 220, 160, 250)]
         self.assertEqual(self._judge([web, host, dialog], ink)[0], ("works", "-"))
 
-    SHARED = {"ACOS_ART_BOOT_IMAGE": "shared-fixed"}
+    SHARED = {"RAYDO_ART_BOOT_IMAGE": "shared-fixed"}
 
     def test_attempt_that_builds_the_image_is_a_warmup_and_runs_again(self):
         states = {1: "timeout", 2: {"image": "built"}}
@@ -3571,14 +3571,14 @@ class MainFlowTest(unittest.TestCase):
                          (1, 0))
 
     def test_inherited_daemon_and_session_variables_are_removed(self):
-        inherited = {"ACOS_SESSION_SOCKET": "/owner.sock", "ACOS_NO_DAEMON": "1",
-                     "ACOS_ZYGOTE_SESSION": "/owner", "ACOS_ZYGOTE_SESSION_DATA_DIR": "/owner"}
+        inherited = {"RAYDO_SESSION_SOCKET": "/owner.sock", "RAYDO_NO_DAEMON": "1",
+                     "RAYDO_ZYGOTE_SESSION": "/owner", "RAYDO_ZYGOTE_SESSION_DATA_DIR": "/owner"}
         doc, _launches, envs, _out = self._main(
-            environ=dict(inherited, ACOS_ART_BOOT_IMAGE="lz4", ACOS_FONT_DIR="/fonts"))
+            environ=dict(inherited, RAYDO_ART_BOOT_IMAGE="lz4", RAYDO_FONT_DIR="/fonts"))
         self.assertEqual(doc["apps"][0]["result"], "works")
         for env in envs:
             self.assertFalse(set(inherited) & set(env))
-            self.assertEqual(env["ACOS_FONT_DIR"], "/fonts")
+            self.assertEqual(env["RAYDO_FONT_DIR"], "/fonts")
 
     def test_launch_that_keeps_earlier_app_data_is_rejected(self):
         keys = ("reused_live_session", "relaunch", "restarted_finished_task")
@@ -3747,7 +3747,7 @@ class CrashAttributionTest(unittest.TestCase):
         })
         ev2 = {}
         mod.record_envelope(ev2, {
-            "error": {"code": "APP_CRASHED", "details": {"reason": "ACOSLAUNCH " + payload}}
+            "error": {"code": "APP_CRASHED", "details": {"reason": "RAYDOLAUNCH " + payload}}
         }, "APP_CRASHED", "guest crashed")
         self.assertEqual(ev2["attribution_source"], "acoslaunch")
         self.assertEqual(ev2["failure_class"], "java.lang.IllegalStateException")
@@ -3780,7 +3780,7 @@ class CrashAttributionTest(unittest.TestCase):
 
             # Online classification via run_app
             live_ev = {}
-            def fake_run_cli(acos, args, env, timeout):
+            def fake_run_cli(raydo, args, env, timeout):
                 if args[0] == "inspect":
                     return 0, {"ok": True, "status": "pass", "result": {}}, "", False
                 if args[0] == "launch":
@@ -3797,7 +3797,7 @@ class CrashAttributionTest(unittest.TestCase):
                 return 0, {"ok": True, "status": "pass", "result": {}}, "", False
 
             with mock.patch.object(mod, "run_cli", side_effect=fake_run_cli):
-                result, code, _ = mod.run_app("acos", {"name": "demo"}, Path("x.apk"), {}, 30, set(), live_ev)
+                result, code, _ = mod.run_app("raydo", {"name": "demo"}, Path("x.apk"), {}, 30, set(), live_ev)
             self.assertEqual((result, code), ("crash", "APP_CRASHED"))
 
             # Offline --reclassify using an old hardcoded absolute prefix + stale wrong attribution
@@ -3886,7 +3886,7 @@ class CrashAttributionTest(unittest.TestCase):
             out_json = Path(tmp) / "out.json"
             with redirect_stdout(io.StringIO()):
                 rc = mod.main([
-                    "--acos", str(Path(tmp) / "no-acos"),
+                    "--raydo", str(Path(tmp) / "no-raydo"),
                     "--manifest", str(manifest),
                     "--json-out", str(out_json),
                 ])

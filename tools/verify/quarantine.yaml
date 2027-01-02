@@ -1,5 +1,5 @@
 version: 1
-schema: acos.workability-quarantine.v1
+schema: raydo.workability-quarantine.v1
 description: >-
   Temporary waivers for known workability failures. Each entry requires id,
   reason, owner, and expires (YYYY-MM-DD). Expired entries hard-fail the run;

@@ -8,7 +8,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-SEED = b"acos-fixture-debug-keystore-v1"
+SEED = b"raydo-fixture-debug-keystore-v1"
 SMALL_PRIMES = (
     3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71,
     73, 79, 83, 89, 97, 101, 103, 107, 109, 113, 127, 131, 137, 139, 149,
@@ -124,7 +124,7 @@ def generate(out_path, alias="androiddebugkey", password="android"):
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     pem = rsa_pkcs1_pem()
-    with tempfile.TemporaryDirectory(prefix="acos-debug-ks-") as td:
+    with tempfile.TemporaryDirectory(prefix="raydo-debug-ks-") as td:
         key_path = Path(td) / "key.pem"
         cert_path = Path(td) / "cert.pem"
         key_path.write_text(pem, encoding="ascii")

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Aggregate the K1 per-app reports into a stage funnel + ranked failure walls.
 
-Reads `$ACOS_K1_CORPUS/manifest.json` and every
-`$ACOS_K1_RUN/<package>/report.json` written by `k1-run.py`, then prints (and
+Reads `$RAYDO_K1_CORPUS/manifest.json` and every
+`$RAYDO_K1_RUN/<package>/report.json` written by `k1-run.py`, then prints (and
 writes) the corpus-level result.
 
 Usage:
@@ -40,36 +40,36 @@ STAGES = [
 ]
 
 # First-failure attribution. Keyed by an `error.code` (or a substring of the
-# code/message). `component` names the ACOS side that owns the wall; `fix` is
+# code/message). `component` names the Raydo side that owns the wall; `fix` is
 # the smallest plausible change with an AOSP reference where one exists. These
 # are the *hypotheses* the corpus supports, not verdicts: `K1.md` states which
 # ones were confirmed by reading the log/marker.
 WALLS = [
     (r"UNSUPPORTED_ABI|WRONG_ABI", "native linker / ABI gate",
-     "crates/acos-art/src/launch.rs (native-libs stage)"),
+     "crates/raydo-art/src/launch.rs (native-libs stage)"),
     (r"UNSUPPORTED_JAVA_API|UNSUPPORTED_ANDROID_API|UNSUPPORTED_FRAMEWORK",
      "framework shim missing an API",
-     "crates/acos-services (framework peer)"),
+     "crates/raydo-services (framework peer)"),
     (r"UNSUPPORTED_NATIVE_SYMBOL|UNSUPPORTED_JNI|JNI", "JNI/native symbol surface",
-     "crates/acos-jni + crates/acos-native-loader"),
+     "crates/raydo-jni + crates/raydo-native-loader"),
     (r"SEGFAULT|SIGSEGV|SIGABRT|SIGBUS|SIGILL", "guest crash (native)", "native loader / JNI dispatch"),
-    (r"SECCOMP|SANDBOX|LANDLOCK", "sandbox/seccomp policy", "crates/acos-seccomp-guard, crates/acos-sandbox"),
+    (r"SECCOMP|SANDBOX|LANDLOCK", "sandbox/seccomp policy", "crates/raydo-seccomp-guard, crates/raydo-sandbox"),
     (r"NO_LIVE_FRAME|NO_FRESH_FRAME|RENDER|GLES|EGL", "GL/rendering / frame production",
-     "crates/acos-render, crates/acos-gles"),
-    (r"WEBVIEW|android.webkit", "WebView provider", "crates/acos-services (webview peer)"),
+     "crates/raydo-render, crates/raydo-gles"),
+    (r"WEBVIEW|android.webkit", "WebView provider", "crates/raydo-services (webview peer)"),
     (r"SERVICE|BINDER|IContentProvider|ContentProvider", "missing system service",
-     "crates/acos-services"),
-    (r"SQLITE|ROOM|SQLite", "SQLite/framework database", "crates/acos-sqlite"),
-    (r"FONT|TEXT|TYPEFACE", "fonts/typography", "ACOS_FONT_DIR + crates/acos-render"),
-    (r"TIMEOUT|APP_NOT_RESPONDING|ANR", "wall-clock / main-thread stall", "crates/acos-art/watchdog.rs"),
-    (r"HOST_MEMORY_LIMIT|RESOURCE_LIMIT|RAM_GUARD", "host memory ceiling", "harness budget + crates/acos-art/cgroup.rs"),
+     "crates/raydo-services"),
+    (r"SQLITE|ROOM|SQLite", "SQLite/framework database", "crates/raydo-sqlite"),
+    (r"FONT|TEXT|TYPEFACE", "fonts/typography", "RAYDO_FONT_DIR + crates/raydo-render"),
+    (r"TIMEOUT|APP_NOT_RESPONDING|ANR", "wall-clock / main-thread stall", "crates/raydo-art/watchdog.rs"),
+    (r"HOST_MEMORY_LIMIT|RESOURCE_LIMIT|RAM_GUARD", "host memory ceiling", "harness budget + crates/raydo-art/cgroup.rs"),
     (r"GUEST_EXITED|GUEST_EXIT|NONZERO_EXIT|NO_ACTIVITY_RESUMED|CRASH", "guest process died",
-     "crates/acos-cli/src/failure.rs + the guest log"),
+     "crates/raydo-cli/src/failure.rs + the guest log"),
     (r"REQUIRES_GMS|PLAY_SERVICES|GoogleApi", "app needs Play Services (not an engine gap)",
      "out of scope: no GMS target"),
-    (r"UNSUPPORTED_RN|react", "React Native driver", "crates/acos-runtime/src/rn_session.rs"),
+    (r"UNSUPPORTED_RN|react", "React Native driver", "crates/raydo-runtime/src/rn_session.rs"),
     (r"FLUTTER", "Flutter engine (not modelled)", "out of scope"),
-    (r"APK_|AXML|ARSC|SIGNING", "static APK parsing", "crates/acos-apk"),
+    (r"APK_|AXML|ARSC|SIGNING", "static APK parsing", "crates/raydo-apk"),
     (r"HARNESS_TIMEOUT", "harness budget hit (first-frame 20 s)", "tools/compat/k1-run.py"),
 ]
 
@@ -91,9 +91,9 @@ def classify(code, message):
 
 
 def read_session_exit(run_root, pkg):
-    """The ART guest's own exit record (written by acos-art, not by the harness).
+    """The ART guest's own exit record (written by raydo-art, not by the harness).
 
-    `acos serve` names the session itself, so the artefacts directory is found
+    `raydo serve` names the session itself, so the artefacts directory is found
     by globbing `art-sessions/*/art-frames`.
     """
     import glob as _glob
@@ -127,7 +127,7 @@ CRASH_MSG_RE = re.compile(r'"message":"((?:[^"\\]|\\.)*)"')
 
 
 def crash_summary(rec):
-    """Pull the app-level exception out of the guest's ACOSLAUNCH crash line."""
+    """Pull the app-level exception out of the guest's RAYDOLAUNCH crash line."""
     if not rec:
         return None, None, None
     raw = rec.get("guest_crash") or ""
@@ -225,9 +225,9 @@ def stage_of(rep, first_failure_step=None):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--corpus", default=os.environ.get("ACOS_K1_CORPUS",
+    ap.add_argument("--corpus", default=os.environ.get("RAYDO_K1_CORPUS",
                                                        str(MAIN_ROOT / ".cache/corpus/k1")))
-    ap.add_argument("--run", default=os.environ.get("ACOS_K1_RUN",
+    ap.add_argument("--run", default=os.environ.get("RAYDO_K1_RUN",
                                                     str(MAIN_ROOT / ".cache/k1/runs")))
     ap.add_argument("--json", default="results/compat/k1-results.json")
     ap.add_argument("--markdown", action="store_true")
