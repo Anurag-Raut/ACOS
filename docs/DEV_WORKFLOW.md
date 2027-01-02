@@ -154,6 +154,57 @@ Reports use the `raydo.workability.v1` schema at
 convert `FAIL` into `QUARANTINED`. Raw logs and per-scenario artifacts stay
 under `.cache/verify/`.
 
+## 4b. Release benchmarks for Android simulators
+
+Run this comparison for each release candidate as part of the
+[release metrics checklist](../results/metrics/README.md#release-checklist).
+Use the [v0.12.0 report](../results/handoff/V012-SIMULATOR-BENCH/REPORT.md) for the
+input versions, APK checksums, and commands.
+
+| Workload | Record for each runtime |
+|---|---|
+| Counter APK | Launch readiness, idle PSS and anonymous plus shared memory at one and five instances, and the memory increase per extra instance |
+| APKSim public Compose app APK | Launch readiness and idle PSS with one instance |
+| 76 CTS 14 utility tests | Exact test outcomes and wall time with one and four workers |
+| 32 public Compose and Views tests | Exact test outcomes with one and four workers, including runner errors |
+
+1. Run the previous Raydo release and the candidate on the same Linux Host.
+   Alternate their order across repeats. Use the same APK bytes, CPU affinity, and render settings.
+2. Use the pinned APKSim and droidsim versions from the last comparison.
+   If a workload or simulator version changes, measure both Raydo builds and both simulators again.
+   Record the runtime versions, APK checksums, Host, and timing endpoints.
+   Note whether each test timer includes APK installation.
+3. Run each arm in its own guarded scope. Use an exclusive ART lock for the run.
+   Collect at least 20 launch samples per build and three memory cohorts.
+   Report p50, p95, and spread. Use the first instance in each Counter cohort for launch timing.
+   Repeat each CTS worker configuration at least three times.
+4. Compare the candidate with the previous Raydo release.
+   Rerun timing or memory regressions above the noise floor before review.
+   Use the larger of 5% and the observed run-to-run spread as the
+   [noise floor](../BENCHMARKS.md#2-methodology-rules).
+   Investigate any test that passed on the baseline and now fails, skips, or lacks a result.
+5. Fix confirmed regressions or record the maintainer's decision in the release PR.
+   Use APKSim and droidsim results to identify gaps for future work.
+   Report timing deltas only for matching endpoints and memory deltas only for matching metrics.
+   Compare only complete runs with zero failures and the same passed and skipped test IDs.
+
+Use the runner below for one block of the Counter arm.
+Run four five-sample blocks per Raydo build, alternating the order within each pair.
+Set the binary and APK paths and give each block its own output path.
+Set a CPU list that selects the same four physical cores for every arm.
+
+```sh
+RAYDO_ART_MEM_MAX=768M tools/art-runtime/run-exclusive.sh --task SIMMETRICS --exclusive -- \
+  tools/guard/guarded.sh --mem 6G --time 300 -- taskset -c "$BENCH_CPUS" \
+  python3 tools/bench/compare-android-simulators.py launch raydo \
+  --binary "$RAYDO_BIN" --apk "$COUNTER_APK" \
+  --parallel 5 --rounds 5 --out .cache/sim-bench/candidate-counter-1
+```
+
+If an input is unavailable, record the blocked arm and the missing input.
+Use the full upstream suite when investigating test coverage or throughput.
+Keep its results with the raw evidence. Use the fixed workloads above for the release trend.
+
 ## 5. Checking AOSP sources before guessing
 
 Before reverse-engineering Android framework or Binder wire formats, inspect the local read-only AOSP `android-14.0.0_r75` checkout (`.cache/aosp/`, recreated with `tools/fetch/fetch-aosp-reference.sh`; see [`AOSP_REFERENCE.md`](AOSP_REFERENCE.md)) and [`IMAGE_ABI_NOTEBOOK.md`](IMAGE_ABI_NOTEBOOK.md).

@@ -120,3 +120,7 @@ Every new release `vX.Y.Z` must, in its release PR:
    `inherited from <last gated release> (not re-run; …)` — never copy old numbers as new ones.
 4. If the emulator baseline is re-measured (host, kernel, emulator or image changed), update the
    emulator column and its source.
+5. Run the [Android simulator release benchmarks](../../docs/DEV_WORKFLOW.md#4b-release-benchmarks-for-android-simulators).
+   Record the candidate, previous Raydo release, APKSim, and Google droidsim in one linked report.
+   Include Raydo's release-over-release changes in launch time, memory, and test outcomes.
+   Identify any blocked arm and its cause. Keep raw evidence outside Git.

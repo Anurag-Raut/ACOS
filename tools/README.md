@@ -118,7 +118,7 @@ python3 tools/tests/test-workability.py
 | Script | What it does |
 |---|---|
 | `tools/bench/metrics.sh` | Wraps `tools/bench/run-metrics.py` in a host-wide ART lock and `guarded.sh` when not already inside one, then forwards all arguments. |
-| `tools/bench/compare-android-simulators.py` | Measures launch, memory, and instrumentation for Raydo, APKSim, and Google's droidsim. See the [v0.12.0 comparison](../results/handoff/V012-SIMULATOR-BENCH/REPORT.md) for commands and results. |
+| `tools/bench/compare-android-simulators.py` | Measures launch, memory, and instrumentation for Raydo, APKSim, and Google's droidsim. Use the [release benchmark procedure](../docs/DEV_WORKFLOW.md#4b-release-benchmarks-for-android-simulators). |
 | `tools/bench/isolated/run.sh` | Runs `tools/bench/metrics.sh` in a resource-allocated Docker container (24 CPUs, 40 GiB, private cgroup namespace, delegated cgroup subtree). Sets `RAYDO_METRICS_ISOLATION=container` so the gate uses local cgroup signals instead of host loadavg/MemAvailable. Set `RAYDO_ISO_TMPFS=.cache/metrics` to keep the scratch files in memory when another program uses the disk. |
 | `tools/bench/isolated/entrypoint.sh` | Delegates a container-local cgroup subtree to the host user and drops privileges before starting the metrics wrapper. |
 | `tools/bench/isolated/systemd-run` | Minimal `systemd-run --user --scope` shim for the container; creates cgroup v2 scopes and applies memory, PID and OOM properties. |
